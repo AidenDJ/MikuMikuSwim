@@ -425,8 +425,8 @@ namespace MikuPlayerReplacer
 
         private static RectTransform NewRect(string name, Transform parent)
         {
-            GameObject go = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = (RectTransform)go.transform;
+            GameObject go = MmsObjects.NewRectObject(name);
+            RectTransform rt = MmsObjects.AsRect(go.transform);
             rt.SetParent(parent, false);
             rt.localScale = Vector3.one;
             return rt;
@@ -601,6 +601,15 @@ namespace MikuPlayerReplacer
 
         private void SetLastGroup(uGUI_InputGroup group)
         {
+#if ANDROID_PORT
+            // The native backing field is generated as a public property; the
+            // setter itself is private and managed reflection cannot see fields.
+            if (_module != null)
+            {
+                _module._lastGroup_k__BackingField = group;
+            }
+            return;
+#else
             if (!_lastGroupLookupDone)
             {
                 _lastGroupLookupDone = true;
@@ -617,6 +626,7 @@ namespace MikuPlayerReplacer
             {
                 _lastGroupField.SetValue(_module, group);
             }
+#endif
         }
 
         private void RestoreInteraction()
@@ -685,7 +695,12 @@ namespace MikuPlayerReplacer
         {
             try
             {
-                Vector2 mouse = Input.mousePosition;
+                Vector2 mouse;
+                bool clicked;
+                if (!PointerQuery(out mouse, out clicked))
+                {
+                    return;
+                }
                 bool overAgree = Contains(_agreeRect, mouse);
                 bool overRefuse = Contains(_refuseRect, mouse);
                 bool overToggle = Contains(_toggleRow, mouse);
@@ -718,7 +733,7 @@ namespace MikuPlayerReplacer
                     }
                 }
 
-                if (!Input.GetMouseButtonDown(0))
+                if (!clicked)
                 {
                     return;
                 }
@@ -740,6 +755,22 @@ namespace MikuPlayerReplacer
             {
                 LogWarning("Notice pointer error: " + e.Message);
             }
+        }
+
+        /// <summary>
+        /// The pointer position in screen pixels and whether it went down this
+        /// frame. The PC reads the legacy mouse; the Android build has that
+        /// backend disabled and reads the Input System pointer instead.
+        /// </summary>
+        private static bool PointerQuery(out Vector2 position, out bool pressed)
+        {
+#if ANDROID_PORT
+            return AndroidInput.TryPointer(out position, out pressed);
+#else
+            position = Input.mousePosition;
+            pressed = Input.GetMouseButtonDown(0);
+            return true;
+#endif
         }
 
         private void SetDontShow(bool value)

@@ -10,6 +10,10 @@ using HarmonyLib;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.Rendering;
+#if ANDROID_PORT
+using Il2CppInterop.Runtime.Attributes;
+using UnityEngine.UI;
+#endif
 
 namespace MikuPlayerReplacer
 {
@@ -23,8 +27,23 @@ namespace MikuPlayerReplacer
         // PMX inherit-rotation link, remapped to the imported bone order.
         public bool InheritsRotation;
         public bool IkControl;
+        // The PMX gives this bone a simulated (mode 1/2) rigid body. MMD moves it
+        // through that body, so the strand solver must keep it even when the
+        // authored chain is very short (an ahoge is two tiny bones).
+        public bool PhysicsDriven;
         public int InheritParent = -1;
         public float InheritRatio;
+        // PMX bone tail as a direction from the bone, in model space (already
+        // unit-scaled). MMD cloth rigs give a whole skirt panel one bone each
+        // and one rigid body each; the tail is the only length such a bone has,
+        // so the strand solver needs it to simulate a single-segment panel.
+        public Vector3 Tail;
+        // Auto-generated lattice rigs (one simulated body per skirt link) leave
+        // the tail as a token few-millimetre offset that points nowhere. Their
+        // joints connect each body to the ring above and below it, so the
+        // lowest joined neighbour is the direction that piece of cloth hangs.
+        public Vector3 GraphTail;
+        public bool HasGraphTail;
     }
 
     internal sealed class MaterialData
@@ -32,6 +51,11 @@ namespace MikuPlayerReplacer
         public string Name;
         public string Texture;
         public int Cull;
+        // MMD multiplies the diffuse map by this tint, and a diffuse alpha below
+        // one draws the material translucent (glass, ribbons, some hair tips).
+        public Color Diffuse = Color.white;
+        public float Alpha = 1f;
+       
     }
 
     // What the PDA page shows for one toggleable material.
@@ -59,6 +83,10 @@ namespace MikuPlayerReplacer
     internal sealed class ModelData
     {
         public bool PreserveYybHairLayout;
+        // The PMX carries an authored MMD hair rig (simulated bodies joined to
+        // hair bones). Its own chains drive the hair; the synthetic long-shell
+        // rebuild must not re-weight them onto head-bound bundles.
+        public bool HasNativeHairPhysics;
         public readonly List<BoneData> Bones = new List<BoneData>();
         public readonly List<MaterialData> Materials = new List<MaterialData>();
         public readonly List<MeshData> Meshes = new List<MeshData>();
@@ -125,6 +153,18 @@ namespace MikuPlayerReplacer
                         md.Uvs[v] = new Vector2(br.ReadSingle(), br.ReadSingle());
 
                         BoneWeight bw = new BoneWeight();
+#if ANDROID_PORT
+                        // IL2CPP-interop BoneWeight only keeps the backing fields:
+                        // the property setters are stripped from the mobile metadata.
+                        bw.m_BoneIndex0 = br.ReadInt32();
+                        bw.m_BoneIndex1 = br.ReadInt32();
+                        bw.m_BoneIndex2 = br.ReadInt32();
+                        bw.m_BoneIndex3 = br.ReadInt32();
+                        bw.m_Weight0 = br.ReadSingle();
+                        bw.m_Weight1 = br.ReadSingle();
+                        bw.m_Weight2 = br.ReadSingle();
+                        bw.m_Weight3 = br.ReadSingle();
+#else
                         bw.boneIndex0 = br.ReadInt32();
                         bw.boneIndex1 = br.ReadInt32();
                         bw.boneIndex2 = br.ReadInt32();
@@ -133,6 +173,7 @@ namespace MikuPlayerReplacer
                         bw.weight1 = br.ReadSingle();
                         bw.weight2 = br.ReadSingle();
                         bw.weight3 = br.ReadSingle();
+#endif
                         md.Weights[v] = bw;
                     }
 
@@ -179,7 +220,7 @@ namespace MikuPlayerReplacer
         public const string PluginGuid = "com.miku.subnautica.playerreplacer";
         // MMS = MikuMikuSwim: the mod's short name, also the PDA tab label.
         public const string PluginName = "MMS";
-        public const string PluginVersion = "0.1.2";
+        public const string PluginVersion = "0.1.4";
 
         // ---- configuration ----
         private ConfigEntry<float> _scale;
@@ -199,6 +240,7 @@ namespace MikuPlayerReplacer
         private ConfigEntry<bool> _tightenCuffs;
         private ConfigEntry<bool> _hideHeadsetMic;
         private ConfigEntry<bool> _useGameShader;
+        private ConfigEntry<bool> _respectModelAlpha;
         private ConfigEntry<float> _emissionFill;
         private ConfigEntry<float> _highlightGlow;
         private ConfigEntry<string> _glowMaterials;
@@ -255,6 +297,22 @@ namespace MikuPlayerReplacer
         private ConfigEntry<bool> _verbose;
         private ConfigEntry<bool> _glowTest;
         private ConfigEntry<float> _showcase;
+#if ANDROID_PORT
+        // Android has no F5, so the view mode is persisted and restored here. The
+        // PC build keeps its original F5-only cycling and config layout.
+        private ConfigEntry<int> _cameraView;
+        private ConfigEntry<bool> _performanceLog;
+
+        internal static bool PerformanceLogEnabled
+        {
+            get
+            {
+                MikuPlayerReplacerPlugin plugin = _instanceBox as MikuPlayerReplacerPlugin;
+                return plugin != null && plugin._performanceLog != null
+                    && plugin._performanceLog.Value;
+            }
+        }
+#endif
         private ConfigEntry<float> _thirdPersonDistance;
         private ConfigEntry<float> _thirdPersonHeight;
         private ConfigEntry<float> _thirdPersonSide;
@@ -291,6 +349,11 @@ namespace MikuPlayerReplacer
         // Materials whose texture paints them semi-transparent. Indexed like
         // _data.Materials; true means "draw with alpha blending, not a hard cutout".
         private bool[] _blendFlags;
+#if ANDROID_PORT
+        // Kept textures found dead in the dictionary and decoded again. Non-zero
+        // means something between two builds unloaded them (see ProtectAsset).
+        private int _textureReloads;
+#endif
 
         // ---- model catalog ----
         // True while the active model was converted from a PMX at runtime, which turns
@@ -351,6 +414,23 @@ namespace MikuPlayerReplacer
         private Renderer[] _previewRenderers;
         private int[] _previewLayers;
         private ShadowCastingMode[] _previewShadows;
+#if ANDROID_PORT
+        // The phone build renders through URP, where Camera.Render() - the call
+        // at the end of TickPreview - draws nothing: no exception, no warning,
+        // just an empty texture. That is why the PDA preview stayed blank on
+        // device. The pipeline does render an enabled camera that has a target
+        // texture, so on Android TickPreview only sets the rig up, leaves it
+        // standing and turns the camera on; the page turns it off again after
+        // the engine has drawn its one frame (EndPreviewFrame below).
+        internal bool PreviewEngineDriven;
+        private bool _previewRigHeld;
+        private bool _previewRigHeldStandalone;
+        private Renderer[] _previewHeldRenderers;
+        private int _previewHeldCount;
+        private Light _previewHeldLight;
+        private bool _previewHeldFog;
+        private int _previewEngineLogsLeft = 3;
+#endif
 
         // Standalone preview of the model highlighted in the PDA list. It is built
         // from the parsed mesh data in its rest (T) pose and never touches the worn
@@ -392,6 +472,13 @@ namespace MikuPlayerReplacer
         // model does not pay for the scan again.
         private readonly Dictionary<string, bool[]> _blendCache =
             new Dictionary<string, bool[]>(StringComparer.OrdinalIgnoreCase);
+        // Per-material alpha-test threshold produced by the same scan as the blend
+        // flags. 0.5 for sheets that really carry a transparent mask (decal
+        // backgrounds, hair cards), a near-zero value for everything else, so a
+        // sheet whose paint sits at alpha 0.35 is not clipped into holes.
+        private readonly Dictionary<string, float[]> _cutoffCache =
+            new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+        private float[] _pendingCutoffs;
         // Set when the alpha scan threw: the all-cutout result of a failed scan
         // must not be cached, or every later switch to that model inherits it.
         private bool _blendScanFailed;
@@ -611,6 +698,10 @@ namespace MikuPlayerReplacer
         // camera is moved at the very end of the frame; the character model itself
         // never moves.
         private int _viewMode;
+#if ANDROID_PORT
+        // Last mode whose camera offset was actually in effect, for the log line.
+        private int _loggedViewApplied = -1;
+#endif
         // Shoulder view: the model keeps its own heading instead of turning with the
         // camera. _modelYaw is that heading in world degrees (where the model is
         // actually looking, i.e. the movement direction); _faceDetach fades that
@@ -787,6 +878,13 @@ namespace MikuPlayerReplacer
             // Bind local rotation of every joint, so the chain can be put back to the
             // authored pose the moment hair physics is switched off.
             public Quaternion[] RestLocalRot;
+            // Broadphase, refilled at the start of every collision pass: one
+            // bounding sphere for the whole strand and the capsules/slices it
+            // can reach. The per-sample loops then only test what is reachable.
+            public Vector3 SphereCentre;
+            public float SphereRadius;
+            public int[] ActiveCaps;
+            public int ActiveCapCount;
         }
 
         private readonly List<ClothChain> _clothChains = new List<ClothChain>();
@@ -837,8 +935,59 @@ namespace MikuPlayerReplacer
                 return;
             }
             MikuPlayerReplacerPlugin plugin = (MikuPlayerReplacerPlugin)box;
-            plugin.Tick();
-            plugin.FrameLate();
+#if ANDROID_PORT
+            // Timed from the performance probe: Tick and this first retarget pass
+            // run inside the game's own Player.LateUpdate, outside the late slot,
+            // so the "late=" figure alone understates the mod's frame cost.
+            bool probe = PerformanceProbe.Enabled;
+            if (probe)
+            {
+                PerformanceProbe.BeginPump();
+            }
+#endif
+            // A managed exception must never escape into the native Player.LateUpdate
+            // detour: CoreCLR aborts the whole process when one crosses that
+            // boundary (seen on Android as SIGABRT in libcoreclr).
+            try
+            {
+                plugin.Tick();
+            }
+            catch (Exception e)
+            {
+                plugin.LogPumpError("Tick", e);
+            }
+#if ANDROID_PORT
+            if (probe)
+            {
+                PerformanceProbe.Split(PerformanceProbe.Tick);
+            }
+#endif
+            try
+            {
+                plugin.FrameLate();
+            }
+            catch (Exception e)
+            {
+                plugin.LogPumpError("FrameLate", e);
+            }
+#if ANDROID_PORT
+            if (probe)
+            {
+                PerformanceProbe.Split(PerformanceProbe.FirstPass);
+                PerformanceProbe.MarkPump();
+            }
+#endif
+        }
+
+        private int _pumpErrorCount;
+
+        private void LogPumpError(string where, Exception e)
+        {
+            _pumpErrorCount++;
+            if (_pumpErrorCount <= 5)
+            {
+                Logger.LogError("Pump " + where + " failed (#" + _pumpErrorCount + "): " + e);
+            }
         }
 
         // Second retarget, called from LateRetargetHost at the very end of LateUpdate.
@@ -855,7 +1004,15 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            ((MikuPlayerReplacerPlugin)box).FrameLateLate();
+            MikuPlayerReplacerPlugin plugin = (MikuPlayerReplacerPlugin)box;
+            try
+            {
+                plugin.FrameLateLate();
+            }
+            catch (Exception e)
+            {
+                plugin.LogPumpError("FrameLateLate", e);
+            }
         }
 
         private void FrameLateLate()
@@ -875,10 +1032,75 @@ namespace MikuPlayerReplacer
                 // so the held tool can be rebuilt from the model's hand.
                 AdjustMovedItem();
                 UpdateAdaptiveHeldIk();
+#if ANDROID_PORT
+                PerformanceProbe.Split(PerformanceProbe.Tail);
+#endif
             }
             finally
             {
                 _latePass = false;
+            }
+        }
+
+        /// <summary>
+        /// Spreads the wrist's roll over the forearm with the model's own MMD
+        /// twist group (手捩 and the 手捩1/2/3 helpers). The retarget sets the
+        /// hand's world rotation from the game hand, so without this the entire
+        /// wrist articulation - which reaches 180 degrees on the suit - is
+        /// absorbed by the hand joint alone and the skin folds there. The twist
+        /// bone sits on the forearm axis, so turning it cannot move the hand;
+        /// the hand's world rotation is written back unchanged, which leaves the
+        /// remainder of the roll in its local rotation. The angle is measured
+        /// from the elbow-relative rotation, so it does not depend on how much
+        /// of it the twist bone already carries this frame (no feedback).
+        /// </summary>
+        private void ApplyWristTwist(ArmRest rest)
+        {
+            if (rest == null || rest.WristTwist == null || rest.WristTwistHand == null ||
+                rest.WristTwistElbow == null)
+            {
+                return;
+            }
+            try
+            {
+                Transform elbow = rest.WristTwistElbow;
+                Transform hand = rest.WristTwistHand;
+                Quaternion handWorld = hand.rotation;
+                Quaternion relative = Quaternion.Inverse(elbow.rotation) * handWorld;
+                Quaternion extra = relative * Quaternion.Inverse(rest.WristLocal);
+                float theta = SignedTwist(extra, rest.WristTwistAxis);
+                float share = rest.WristTwistShare;
+                rest.WristTwist.localRotation =
+                    Quaternion.AngleAxis(theta * share, rest.WristTwistAxis);
+                if (rest.WristTwistHelpers != null && rest.WristTwistRatios != null)
+                {
+                    int n = Mathf.Min(rest.WristTwistHelpers.Length, rest.WristTwistRatios.Length);
+                    for (int i = 0; i < n; i++)
+                    {
+                        Transform helper = rest.WristTwistHelpers[i];
+                        if (helper != null)
+                        {
+                            helper.localRotation = Quaternion.AngleAxis(
+                                theta * rest.WristTwistRatios[i], rest.WristTwistAxis);
+                        }
+                    }
+                }
+                // 手捩 is the hand's parent, so its new rotation moved the hand's
+                // frame. The hand sits on the rotation axis, so only its rotation
+                // moved: put the solved world rotation back, which also hands the
+                // remaining (1 - share) of the roll to the hand's local rotation.
+                hand.rotation = handWorld;
+                if (_verbose.Value && Time.unscaledTime >= rest.WristTwistLogNext)
+                {
+                    rest.WristTwistLogNext = Time.unscaledTime + 1f;
+                    Logger.LogInfo(string.Format(
+                        "Wrist twist: hand roll vs bind {0:F0} deg, twist bone takes {1:F0} deg",
+                        theta, theta * share));
+                }
+            }
+            catch (Exception)
+            {
+                // A rig change mid-frame must never take the whole pass down.
             }
         }
 
@@ -1786,6 +2008,12 @@ namespace MikuPlayerReplacer
                     && (itemParent == left || itemParent.IsChildOf(left)));
         }
 
+        // Il2CppInterop's class injector treats every value type as supported but
+        // cannot resolve a native class for our own managed struct, so the `out`
+        // parameters make the whole component fail to register on IL2CPP.
+#if ANDROID_PORT
+        [HideFromIl2Cpp]
+#endif
         private bool TryPalmAnchor(string side, bool useFirstPerson,
             out PalmAnchor game, out PalmAnchor model)
         {
@@ -2886,7 +3114,7 @@ namespace MikuPlayerReplacer
                 return;
             }
             float pitchUp = Mathf.Asin(Mathf.Clamp(forward.normalized.y, -1f, 1f))
-                * Mathf.Rad2Deg;
+                * MmsMath.Rad2Deg;
 
             // The seaglide's own aim pose already points the head at the camera,
             // so adding the camera pitch on top made the head fall back far too
@@ -2911,8 +3139,8 @@ namespace MikuPlayerReplacer
                 bodyDir.y = 0f;
                 if (viewDir.sqrMagnitude > 1e-6f && bodyDir.sqrMagnitude > 1e-6f)
                 {
-                    float bodyYaw = Mathf.Atan2(bodyDir.x, bodyDir.z) * Mathf.Rad2Deg;
-                    float viewYaw = Mathf.Atan2(viewDir.x, viewDir.z) * Mathf.Rad2Deg;
+                    float bodyYaw = Mathf.Atan2(bodyDir.x, bodyDir.z) * MmsMath.Rad2Deg;
+                    float viewYaw = Mathf.Atan2(viewDir.x, viewDir.z) * MmsMath.Rad2Deg;
                     yawAngle = Mathf.Clamp(
                         Mathf.DeltaAngle(bodyYaw, viewYaw) * amount, -60f, 60f);
                 }
@@ -2957,6 +3185,25 @@ namespace MikuPlayerReplacer
         // ---- retargeting ----
         private BonePair[] _pairs;
         private Quaternion[] _deltas;
+        // Distinct source skinned meshes and their current inverse rotation, one
+        // entry per mesh; BonePair.SmrIndex points into these.
+        private Transform[] _smrTransforms;
+        private Quaternion[] _smrInv;
+        // Source world rotations rebuilt from localRotation in parent-first order.
+        // Reading rotation from a bone the Animator has just written is the most
+        // expensive call in the whole mod on the phone and, worse, it got slower
+        // the longer the session ran (4 ms of the retarget after a minute, 26 ms
+        // after three). The chain relations are fixed, so the same world rotation
+        // can be composed from the local ones, which cost a fraction of that and
+        // do not degrade.
+        private Quaternion[] _sourceWorld;
+        private Transform[] _sourceRoots = new Transform[0];
+        private Quaternion[] _sourceRootWorld = new Quaternion[0];
+        // The reconstruction is verified against the real world rotation once per
+        // model; if the chains do not reproduce it (a mirrored bone, an animated
+        // bone between two pairs), the loop falls back to world reads for good.
+        private bool _sourceLocalOk;
+        private bool _sourceLocalChecked;
         // Pose crossfade. Equipping or holstering a tool switches the game's
         // animation state in a single frame, so copying the new pose straight
         // onto the model snapped the whole body (most obvious with the seaglide).
@@ -3012,6 +3259,24 @@ namespace MikuPlayerReplacer
             // double-counted when we write absolute world rotations every frame.
             public Quaternion TargetRestRot;
             public int Depth;
+            // Derived once at build time. Reading them live means marshalling a
+            // string through Il2CppInterop (Transform.name) for every bone of
+            // every pass, and re-deriving the same answer every frame.
+            public int SmrIndex;
+            public string Name;
+            public int ArmSide;
+            public bool Distal;
+            // Source chain, resolved once at build time so the per-frame loop can
+            // read localRotation (one call, no parent walk) instead of rotation
+            // (one call that has to rebuild the whole ancestor chain of a bone
+            // the Animator has just written). SourceParentPair is the index of the
+            // nearest ancestor pair, -1 when the chain hangs off a fixed root,
+            // -2 when it could not be resolved and world reads must be used.
+            // SourceParentRest is the rotation from that reference down to
+            // Source.parent, SourceRootIndex picks the root to read once a pass.
+            public int SourceParentPair;
+            public Quaternion SourceParentRest;
+            public int SourceRootIndex;
         }
 
         /// <summary>
@@ -3081,6 +3346,19 @@ namespace MikuPlayerReplacer
             public Transform ArmTwist;
             public Transform[] ArmTwistHelpers;
             public float[] ArmTwistRatios;
+            // MMD wrist twist group: 手捩 (the hand's parent, sitting between the
+            // elbow and the hand) plus the 手捩1/2/3 children of the elbow that
+            // inherit a fraction of its rotation. The retarget pins the hand to
+            // the game hand, so on a model with this group the whole wrist roll
+            // otherwise lands inside the hand joint and folds the wrist skin.
+            public Transform WristTwist;
+            public Transform WristTwistElbow;
+            public Transform WristTwistHand;
+            public Vector3 WristTwistAxis;   // forearm axis in the elbow's frame
+            public float WristTwistShare;
+            public Transform[] WristTwistHelpers;
+            public float[] WristTwistRatios;
+            public float WristTwistLogNext;
             // Grip-anchored IK frame, in the hand bone's own local space. The
             // old solve pinned the wrists together, which forced the model's
             // shorter palm and different bind wrist to make up the difference -
@@ -3473,6 +3751,14 @@ namespace MikuPlayerReplacer
                 "Build the model materials from the game's own suit material (MarmosetUBER). " +
                 "This is the recommended path: the game shader follows Subnautica's ambient " +
                 "light, so surfaces out of direct sunlight do not turn black.");
+            _respectModelAlpha = Config.Bind("Rendering", "RespectModelAlpha", true,
+                "Draw a material translucent when the PMX gives it a diffuse alpha between " +
+                "0 and 1, which is how MMD treats it: an author's 0.4 stays 40% opaque. " +
+                "A material at 0 is an optional part MMD hides until a material morph " +
+                "shows it; this mod has no material morphs, so such parts (the swimsuit's " +
+                "bikini and leg ribbons, for example) are drawn solid instead of vanishing. " +
+                "The alpha channel of the texture alone never makes a material translucent; " +
+                "it only masks pixels out. Turn this off to draw every material solid.");
             _emissionFill = Config.Bind("Rendering", "EmissionFill", 0.12f,
                 new ConfigDescription(
                     "Faint glow over the whole model: feeds this fraction of the albedo " +
@@ -3536,6 +3822,19 @@ namespace MikuPlayerReplacer
                 "Tint every model material with red emission to verify the mesh is visible.");
             _showcase = Config.Bind("Debug", "ShowcaseDistance", 0f,
                 "Debug: push the model this many metres in front of the camera so it can be inspected.");
+#if ANDROID_PORT
+            _performanceLog = Config.Bind("Debug", "PerformanceLog", false,
+                "Log frame rate and the CPU cost of the mod's late pass every 5 " +
+                "seconds. Off during normal play.");
+            _cameraView = Config.Bind("View", "CameraView", 0,
+                new ConfigDescription(
+                    "Camera view to start in: 0 = first person, 1 = shoulder (third " +
+                    "person), 2 = second person (in front). The view button on the PDA " +
+                    "model page or a two-finger hold cycle it in game and write the new " +
+                    "mode back here.",
+                    new AcceptableValueRange<int>(0, 2)));
+            _viewMode = Mathf.Clamp(_cameraView.Value, 0, 2);
+#endif
             _thirdPersonDistance = Config.Bind("View", "ThirdPersonDistance", 3.0f,
                 new ConfigDescription(
                     "How far from the player the camera sits in third person (the shoulder " +
@@ -3666,12 +3965,42 @@ namespace MikuPlayerReplacer
             bool tabPage = TryPatch(harmony, typeof(PdaInitializePatch), "uGUI_PDA.Initialize");
             TryPatch(harmony, typeof(PdaTooltipPatch), "uGUI_PDA.CacheToolbarTooltips");
             TryPatch(harmony, typeof(PdaTabSpritePatch), "SpriteManager.Get");
+#if ANDROID_PORT
+            // IL2CPP's Harmony detour of this getter aborts the process: the
+            // method returns a UnityEngine object, and the native->managed
+            // trampoline throws a NullReferenceException the first time the
+            // game reads it (seen at scene load). The second-person camera it
+            // serves is a PC-only extra, so leave the original getter alone.
+            Logger.LogInfo("Second-person forward patch skipped on Android.");
+#else
             TryPatch(harmony, typeof(PlayerForwardReferencePatch), "PlayerController.forwardReference");
+#endif
             bool movePatch = TryPatch(harmony, typeof(GroundMotorSecondPersonPatch), "GroundMotor.UpdateMove")
                 & TryPatch(harmony, typeof(UnderwaterMotorSecondPersonPatch), "UnderwaterMotor.UpdateMove");
             TryPatch(harmony, typeof(ArmsControllerSecondPersonPatch), "ArmsController.Update");
             TryPatch(harmony, typeof(PlayerDamageSoundsPatch), "PlayerDamageSounds.OnTakeDamage");
+#if ANDROID_PORT
+            // The mobile build renders through URP, which never fires
+            // Camera.onPreCull, so the late retarget pass hangs off the render
+            // loop instead (see AndroidLateHook.cs).
+            bool lateHook = TryPatch(harmony, typeof(AndroidLateTick.RenderLoopPatch),
+                "RenderPipelineManager.DoRenderLoop_Internal");
+            // The console's entry on the phone: one extra row in the pause menu.
+            bool pauseRow = TryPatch(harmony, typeof(InGameMenuAwakePatch),
+                "IngameMenu.Awake");
+#endif
+#if ANDROID_PORT
+            // IL2CPP kills the process when this detour is entered from
+            // GroundMotor.UpdateMove: the native->managed trampoline wraps the
+            // asset argument with Il2CppObjectPool.Get and the pointer it gets
+            // is 0x88 (observed with the interop pointer guard), which
+            // il2cpp_object_get_class dereferences as an object and faults.
+            // The jump grunt is cosmetic, so leave PlayFMODAsset untouched on
+            // Android until the marshalling is understood.
+            Logger.LogInfo("Jump sound patch skipped on Android.");
+#else
             TryPatch(harmony, typeof(PlayerJumpSoundPatch), "Utils.PlayFMODAsset");
+#endif
             TryPatch(harmony, typeof(BreathingSoundPatch), "BreathingSound.UpdateSound");
             // The first-run notice is created from the start screen, which is the
             // first scene that survives; the plugin component itself is gone by then.
@@ -3682,7 +4011,18 @@ namespace MikuPlayerReplacer
             PdaModelTab.Enabled = setTabs && tabList && tabPage;
             Logger.LogInfo("Harmony patches applied (Player.LateUpdate=" + setTabs
                 + ", PDA tab=" + (tabList && tabPage)
-                + ", second-person movement=" + movePatch + ").");
+                + ", second-person movement=" + movePatch
+#if ANDROID_PORT
+                + ", late pass=" + lateHook
+                + ", pause row=" + pauseRow
+#endif
+                + ").");
+
+            // Third-party guards. They are reflection-only and dormant unless
+            // SuitLib or The Prototype is installed; see CompatShims.cs. Install
+            // after our own patches so a foreign failure cannot mask them.
+            CompatShims.Install(Logger, Config, harmony, MarkConfigDirty);
+            CompatShims.ReportPathRisk(Logger, !setTabs || !movePatch || !tabList || !tabPage);
 
             // Persist key/config migrations now instead of waiting for the first
             // PDA close. Saves stay off for the high-frequency slider writes.
@@ -3698,7 +4038,7 @@ namespace MikuPlayerReplacer
             }
             catch (Exception e)
             {
-                Logger.LogWarning("Could not patch " + what + ": " + e.Message);
+                Logger.LogWarning("Could not patch " + what + ": " + e);
                 return false;
             }
         }
@@ -4052,7 +4392,25 @@ namespace MikuPlayerReplacer
                 }
                 Logger.LogInfo("Automatic secondary parts: hair="+hairParts+", clothes="+clothParts
                     +", accessories="+accessoryParts+", native rigid bodies="+pmx.RigidBodies.Count
+                    +", joints="+pmx.Joints.Count+", native hair physics="+pristine.HasNativeHairPhysics
                     +", physics metadata="+pmx.PhysicsMetadataAvailable);
+                // MMD's material tint. Logged by name so a mis-shaded part can be
+                // checked from the log instead of a screenshot.
+                List<string> tints = new List<string>();
+                for (int i = 0; i < pristine.Materials.Count; i++)
+                {
+                    MaterialData md = pristine.Materials[i];
+                    Color c = md.Diffuse;
+                    if (c.r < 0.999f || c.g < 0.999f || c.b < 0.999f || md.Alpha < 0.999f)
+                    {
+                        tints.Add(string.Format("{0}=({1:F2},{2:F2},{3:F2},{4:F2})",
+                            md.Name, c.r, c.g, c.b, md.Alpha));
+                    }
+                }
+                if (tints.Count > 0)
+                {
+                    Logger.LogInfo("PMX material tints: " + string.Join(", ", tints.ToArray()));
+                }
                 if(pmx.PhysicsMetadataError!=null) Logger.LogWarning("Optional PMX physics metadata ignored: "+pmx.PhysicsMetadataError);
                 _modelCache[cacheKey] = pristine;
             }
@@ -4172,6 +4530,7 @@ namespace MikuPlayerReplacer
         {
             ModelData dst = new ModelData();
             dst.PreserveYybHairLayout = src.PreserveYybHairLayout;
+            dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
             dst.ArmPoseBaked = src.ArmPoseBaked;
             for (int i = 0; i < src.Bones.Count; i++)
             {
@@ -4646,7 +5005,8 @@ namespace MikuPlayerReplacer
                     for (int i = 0; i < data.Materials.Count; i++)
                     {
                         bool blended = blend != null && i < blend.Length && blend[i];
-                        materials.Add(CreateMaterial(data.Materials[i], blended));
+                        materials.Add(CreateMaterial(data.Materials[i], blended,
+                            CutoffFor(id, i)));
                         materialNames.Add(data.Materials[i].Name ?? "");
                     }
                     _previewMaterialNames = materialNames;
@@ -4657,7 +5017,15 @@ namespace MikuPlayerReplacer
 
                 GameObject rootGo = new GameObject("Miku_PreviewModel");
                 rootGo.layer = PdaModelTab.PreviewLayer;
+#if ANDROID_PORT
+                // The Android preview is drawn on a layer the world camera can
+                // see, so the copy stands on its own stage far below the map.
+                // Nothing else reads _previewRoot's position: the preview camera
+                // frames it from its own transform.
+                rootGo.transform.position = PdaModelTab.PreviewStage;
+#else
                 rootGo.transform.position = Vector3.zero;
+#endif
                 rootGo.transform.rotation = Quaternion.identity;
                 root = rootGo.transform;
 
@@ -5058,15 +5426,199 @@ namespace MikuPlayerReplacer
             }
             try
             {
+#if ANDROID_PORT
+                // Chosen by measured glyph coverage, not by name: see
+                // CreateBestUiFont. A family the device does not have is silently
+                // replaced by the system default, which on a Traditional-Chinese
+                // game build carries no Simplified glyphs at all.
+                _uiFont = CreateBestUiFont();
+#else
                 _uiFont = Font.CreateDynamicFontFromOSFont(
                     new string[] { "Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "Arial Unicode MS" },
                     16);
+#endif
             }
             catch (Exception)
             {
                 _uiFont = null;
             }
         }
+
+#if ANDROID_PORT
+        // Every Chinese character the MMS panel can draw, used to pick the font by
+        // measured coverage instead of by name. Font.CreateDynamicFontFromOSFont
+        // does not fail for a family the device does not have: it returns a font
+        // named after the first requested family and renders whatever the system
+        // falls back to, so the name says nothing about which glyphs the panel will
+        // actually get. Measured on the HONOR 30 Lite, the name list this replaces
+        // ("Noto Sans CJK SC" first) does resolve to a font with full coverage - but
+        // that is a property of that device's font set, not of the name, so the
+        // choice is now made by counting the glyphs the labels need.
+        internal const string UiGlyphSample =
+            "模型隐藏头发裙摆物理碰撞控制台开关语言中文英文设置预览关闭" +
+            "第一人称显示双马尾恢复默认值正在加载在当前视角不可见未命名材质勾选" +
+            "拖动立即生效页调整刷新内置音效屏蔽主角受伤痛呼跳跃喘气水下换建" +
+            "点长按秒轻开关轻点" +
+            "当打开或在这也可以改使用须知本模组不附带任何前阅读并遵守该自带" +
+            "中条款署名要求否修改商用禁止等事项版权与许可归其作者不再下次" +
+            "启动直接进入游戏同意拒绝我点击会退出无已原版总替换后状态";
+
+        private static bool CjkFamilyName(string name, out int score)
+        {
+            score = 0;
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+            string n = name.ToLowerInvariant();
+            if (n.IndexOf("cjk", StringComparison.Ordinal) >= 0) score += 4;
+            if (n.IndexOf("han", StringComparison.Ordinal) >= 0) score += 3;
+            if (n.IndexOf("harmony", StringComparison.Ordinal) >= 0) score += 3;
+            if (n.IndexOf("noto", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("droid", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("misans", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("hei", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("song", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("ming", StringComparison.Ordinal) >= 0) score += 2;
+            if (n.IndexOf("source", StringComparison.Ordinal) >= 0) score += 1;
+            if (n.IndexOf("sans", StringComparison.Ordinal) >= 0) score += 1;
+            if (n.IndexOf("mono", StringComparison.Ordinal) >= 0) score -= 2;
+            return score > 0;
+        }
+
+        // The plugin's own Logger is a protected instance member and this runs
+        // from a static context, so it goes through the shared MMS source.
+        private static void UiFontLog(string message, bool warning)
+        {
+            BepInEx.Logging.ManualLogSource log =
+                BepInEx.Logging.Logger.CreateLogSource("MMS");
+            if (warning)
+            {
+                log.LogWarning(message);
+            }
+            else
+            {
+                log.LogInfo(message);
+            }
+        }
+
+
+        private static int MissingGlyphs(Font font, string sample)
+        {
+            if (font == null)
+            {
+                return -1;
+            }
+            int missing = 0;
+            for (int i = 0; i < sample.Length; i++)
+            {
+                if (!font.HasCharacter(sample[i]))
+                {
+                    missing++;
+                }
+            }
+            return missing;
+        }
+
+        private static Font CreateBestUiFont()
+        {
+            System.Text.StringBuilder summary = null;
+            try
+            {
+                string[] installed = Font.GetOSInstalledFontNames();
+                if (installed != null && installed.Length > 0)
+                {
+                    int[] rank = new int[installed.Length];
+                    int candidates = 0;
+                    for (int i = 0; i < installed.Length; i++)
+                    {
+                        int s;
+                        if (CjkFamilyName(installed[i], out s))
+                        {
+                            rank[i] = s;
+                            candidates++;
+                        }
+                    }
+                    summary = new System.Text.StringBuilder();
+                    summary.Append(installed.Length).Append(" installed, ")
+                        .Append(candidates).Append(" CJK candidate(s)");
+                    // Most promising family first, then fall down the list. Ten
+                    // probes is enough on every device seen; each is one typeface
+                    // load, and a full sweep of 200+ fonts would stall start-up.
+                    for (int tested = 0; tested < 10; tested++)
+                    {
+                        int best = -1;
+                        for (int i = 0; i < installed.Length; i++)
+                        {
+                            if (rank[i] > 0 && (best < 0 || rank[i] > rank[best]))
+                            {
+                                best = i;
+                            }
+                        }
+                        if (best < 0)
+                        {
+                            break;
+                        }
+                        rank[best] = 0;
+                        Font f = null;
+                        try
+                        {
+                            f = Font.CreateDynamicFontFromOSFont(installed[best], 16);
+                        }
+                        catch (Exception)
+                        {
+                            f = null;
+                        }
+                        int missing = MissingGlyphs(f, UiGlyphSample);
+                        summary.Append(" [").Append(installed[best]).Append(": ")
+                            .Append(missing < 0 ? "failed" : missing + " missing").Append(']');
+                        if (missing == 0)
+                        {
+                            UiFontLog("UI font: " + summary + ".", false);
+                            UiFontLog("UI font: using '" + installed[best] + "'.", false);
+                            return f;
+                        }
+                        if (f != null)
+                        {
+                            UnityEngine.Object.Destroy(f);
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                UiFontLog("UI font: enumeration failed (" + e.Message + ").", true);
+            }
+            string[] wanted = { "Noto Sans CJK SC", "Noto Sans CJK TC", "Noto Sans SC",
+                "Noto Sans TC", "Droid Sans Fallback", "sans-serif" };
+            Font fallback = null;
+            try
+            {
+                fallback = Font.CreateDynamicFontFromOSFont(wanted, 16);
+            }
+            catch (Exception)
+            {
+                fallback = null;
+            }
+            string firstMissing = "";
+            if (fallback != null)
+            {
+                for (int i = 0; i < UiGlyphSample.Length && firstMissing.Length < 12; i++)
+                {
+                    if (!fallback.HasCharacter(UiGlyphSample[i]))
+                    {
+                        firstMissing += UiGlyphSample[i];
+                    }
+                }
+            }
+            UiFontLog("UI font: no installed family covers the labels ("
+                + (summary != null ? summary.ToString() : "no font list")
+                + "); fallback '" + (fallback != null ? fallback.name : "null")
+                + "' missing " + MissingGlyphs(fallback, UiGlyphSample)
+                + ", e.g. " + firstMissing, true);
+            return fallback;
+        }
+#endif
 
         private void PrewarmUiFont()
         {
@@ -5102,11 +5654,19 @@ namespace MikuPlayerReplacer
                 // the console 13/15/16/17 and the first-run notice 12-27. Reserve
                 // every size up front so the first press of F2 or the notice does
                 // not stall on glyph generation.
-                int[] sizes = new int[] { 12, 13, 14, 15, 16, 17, 18, 19, 20, 27 };
+                // 26/28/32/40 are the Android console (AndroidConsole.Sizes):
+                // 15-17 px desktop sizes are unreadable on a phone.
+                int[] sizes = new int[] { 12, 13, 14, 15, 16, 17, 18, 19, 20, 27,
+                    26, 28, 32, 40 };
                 for (int si = 0; si < sizes.Length; si++)
                 {
                     _uiFont.RequestCharactersInTexture(Text, sizes[si], FontStyle.Normal);
                 }
+                // The console's title, section headings and buttons are bold.
+                _uiFont.RequestCharactersInTexture(Text, 32, FontStyle.Bold);
+                _uiFont.RequestCharactersInTexture(Text, 40, FontStyle.Bold);
+                _uiFont.RequestCharactersInTexture(UiText.PrewarmAscii, 32, FontStyle.Bold);
+                _uiFont.RequestCharactersInTexture(UiText.PrewarmAscii, 40, FontStyle.Bold);
                 // The notice's title and buttons are bold; dynamic fonts keep a
                 // separate set of glyphs per style.
                 _uiFont.RequestCharactersInTexture(ConsentDialogHost.PrewarmText, 20,
@@ -5353,7 +5913,7 @@ namespace MikuPlayerReplacer
             RestoreMask();
             if (_gameBodyRenderers.Count == 0 && _maleGeo != null)
             {
-                _maleGeo.GetComponentsInChildren(true, _gameBodyRenderers);
+                _gameBodyRenderers.AddRange(_maleGeo.GetComponentsInChildren<Renderer>(true));
             }
             for (int i = 0; i < _gameBodyRenderers.Count; i++)
             {
@@ -5508,8 +6068,7 @@ namespace MikuPlayerReplacer
         }
 
         internal void SaveConfigIfDirty()
-        {
-            if (!_configDirty)
+        {            if (!_configDirty)
             {
                 return;
             }
@@ -6128,7 +6687,7 @@ namespace MikuPlayerReplacer
             }
 
             float radius = Mathf.Max(bounds.extents.magnitude, 0.05f);
-            float tanV = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float tanV = Mathf.Tan(cam.fieldOfView * 0.5f * MmsMath.Deg2Rad);
             float dist;
             if (standalone)
             {
@@ -6201,10 +6760,20 @@ namespace MikuPlayerReplacer
             cam.backgroundColor = Color.clear;
             if (fill != null)
             {
+#if ANDROID_PORT
+                // Over the camera's shoulder, but as a position: the Android key
+                // light is a point light that travels with the preview camera
+                // (see PdaModelTab.EnsureRig), so the doll on the Default layer
+                // stays lit while the rest of that layer, ten kilometres away,
+                // stays out of its range.
+                fill.transform.position = camPos
+                    + camRot * new Vector3(1.2f, 1.6f, 0.6f);
+#else
                 // Key light from over the camera's shoulder so the face is never
                 // lost in its own shadow.
                 fill.transform.rotation =
                     Quaternion.Euler(35f, cam.transform.eulerAngles.y + 25f, 0f);
+#endif
             }
 
             int count = renderers.Length;
@@ -6248,6 +6817,92 @@ namespace MikuPlayerReplacer
                     r.shadowCastingMode = ShadowCastingMode.On;
                 }
             }
+#if ANDROID_PORT
+            if (PreviewEngineDriven)
+            {
+                // Hand the frame to the render pipeline instead of calling
+                // Camera.Render(). Everything set above - layer, enabled state,
+                // pose, target texture - is left standing on purpose: the engine
+                // draws the camera after LateUpdate, and EndPreviewFrame puts the
+                // renderers back on the frame after that.
+                RenderSettings.fog = false;
+                if (fill != null)
+                {
+                    fill.enabled = true;
+                }
+                _previewRigHeld = true;
+                _previewRigHeldStandalone = standalone;
+                _previewHeldRenderers = renderers;
+                _previewHeldCount = count;
+                _previewHeldLight = fill;
+                _previewHeldFog = fog;
+                if (_previewEngineLogsLeft > 0)
+                {
+                    // Says what the pipeline was asked to draw. Without it an
+                    // empty preview cannot be told apart from a camera aimed at
+                    // nothing.
+                    _previewEngineLogsLeft--;
+                    int onLayer = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (renderers[i] != null && renderers[i].gameObject.layer
+                            == PdaModelTab.PreviewLayer)
+                        {
+                            onLayer++;
+                        }
+                    }
+                    // In-frustum and shader support separate "nothing reached the
+                    // camera" from "the camera was pointed elsewhere" and from
+                    // "the material cannot draw on this device" - three failures
+                    // that all show up as an empty texture.
+                    string view = "?";
+                    string material = "?";
+                    try
+                    {
+                        Vector3 vp = cam.WorldToViewportPoint(bounds.center);
+                        view = vp.z > 0f && vp.x > -0.1f && vp.x < 1.1f
+                            && vp.y > -0.1f && vp.y < 1.1f ? "in" : "out";
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    try
+                    {
+                        Material first = null;
+                        for (int i = 0; i < count && first == null; i++)
+                        {
+                            if (renderers[i] != null)
+                            {
+                                first = renderers[i].sharedMaterial;
+                            }
+                        }
+                        if (first != null && first.shader != null)
+                        {
+                            material = first.shader.name + " supported="
+                                + first.shader.isSupported;
+                        }
+                        else
+                        {
+                            material = "none";
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    Logger.LogInfo("Preview engine frame: " + count + " renderer(s), "
+                        + onLayer + " on layer " + PdaModelTab.PreviewLayer
+                        + ", bounds size " + bounds.size.ToString("F2")
+                        + " " + view + " frustum"
+                        + ", material " + material
+                        + ", camera " + camPos.ToString("F2")
+                        + " looking at " + target.ToString("F2")
+                        + ", dist " + dist.ToString("F2")
+                        + ", fov " + cam.fieldOfView.ToString("F1") + ".");
+                }
+                cam.enabled = true;
+                return;
+            }
+#endif
             RenderSettings.fog = false;
             if (fill != null)
             {
@@ -6299,6 +6954,52 @@ namespace MikuPlayerReplacer
                 }
             }
         }
+
+#if ANDROID_PORT
+        /// <summary>
+        /// Undoes what the engine-driven branch of TickPreview left standing.
+        /// Called by the page on the frame after the pipeline drew the preview
+        /// camera, so exactly one frame is rendered per redraw and the worn
+        /// model is not left on the preview layer.
+        /// </summary>
+        internal void EndPreviewFrame()
+        {
+            if (!_previewRigHeld)
+            {
+                return;
+            }
+            _previewRigHeld = false;
+            RenderSettings.fog = _previewHeldFog;
+            if (_previewHeldLight != null)
+            {
+                _previewHeldLight.enabled = false;
+            }
+            Renderer[] renderers = _previewHeldRenderers;
+            if (renderers != null && _previewLayers != null && _previewShadows != null)
+            {
+                for (int i = 0; i < _previewHeldCount
+                    && i < renderers.Length
+                    && i < _previewLayers.Length
+                    && i < _previewShadows.Length; i++)
+                {
+                    Renderer r = renderers[i];
+                    if (r == null)
+                    {
+                        continue;
+                    }
+                    r.gameObject.layer = _previewLayers[i];
+                    r.shadowCastingMode = _previewShadows[i];
+                    if (_previewRigHeldStandalone)
+                    {
+                        r.enabled = false;
+                    }
+                }
+            }
+            _previewHeldRenderers = null;
+            _previewHeldCount = 0;
+            _previewHeldLight = null;
+        }
+#endif
 
         private int _previewProbeLeft = 2;
 
@@ -6377,6 +7078,14 @@ namespace MikuPlayerReplacer
             try
             {
                 MmsConsole.EnsureHost();
+#if ANDROID_PORT
+                // No physical keyboard: three fingers held down cycle the camera
+                // view. Two fingers belong to the game itself (the move stick and
+                // the look area), so nothing of ours listens to them, and the
+                // console is reached from the pause menu instead of a gesture.
+                HandleTouchShortcut();
+                HandleDebugFiles();
+#else
                 if (!MmsConsole.IsCapturing)
                 {
                     if (Input.GetKeyDown(_consoleKeyCode))
@@ -6388,6 +7097,7 @@ namespace MikuPlayerReplacer
                         OpenModelTab();
                     }
                 }
+#endif
             }
             catch (Exception e)
             {
@@ -6606,7 +7316,7 @@ namespace MikuPlayerReplacer
         private SourceMap GatherSources(Transform pv, Transform male)
         {
             SourceMap map = new SourceMap();
-            male.GetComponentsInChildren(true, map.GameBodyRenderers);
+            map.GameBodyRenderers.AddRange(male.GetComponentsInChildren<Renderer>(true));
 
             SkinnedMeshRenderer[] all = pv.GetComponentsInChildren<SkinnedMeshRenderer>(true);
             List<SkinnedMeshRenderer> valid = new List<SkinnedMeshRenderer>();
@@ -6786,6 +7496,29 @@ namespace MikuPlayerReplacer
         // materials / textures
         // ------------------------------------------------------------------
 
+#if ANDROID_PORT
+        /// <summary>
+        /// Takes a runtime-created texture or material out of the game's asset
+        /// garbage collection. Subnautica periodically calls
+        /// Resources.UnloadUnusedAssets ("PerformGarbageAndAssetCollection" in the
+        /// log); on IL2CPP that pass cannot follow the plugin's managed
+        /// dictionaries, so as soon as the model is torn down the only native
+        /// reference to its materials and textures is gone and the pass frees
+        /// them. The dictionaries then keep dead handles, which is why toggling
+        /// the master switch off and back on rebuilt the materials against dead
+        /// textures: CreateGameMaterial saw "no texture", left the dive suit's
+        /// atlas on _MainTex and skipped the glow channel. An explicit Destroy of
+        /// a protected object still frees it, so ownership is unchanged.
+        /// </summary>
+        private static void ProtectAsset(UnityEngine.Object obj)
+        {
+            if (obj != null)
+            {
+                obj.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            }
+        }
+#endif
+
         private static bool IsGameSuitMaterial(Material material)
         {
             return material != null && material.shader != null
@@ -6821,9 +7554,23 @@ namespace MikuPlayerReplacer
             if (!_useGameShader.Value || !IsGameSuitMaterial(_suitBaseMat) || _materials == null)
                 return false;
             if (_materials.Count != _data.Materials.Count) return true;
+#if ANDROID_PORT
+            int dead = 0;
+            int other = 0;
+            for (int i = 0; i < _materials.Count; i++)
+            {
+                if (_materials[i] == null) dead++;
+                else if (!IsGameSuitMaterial(_materials[i])) other++;
+            }
+            if (dead == 0 && other == 0) return false;
+            Logger.LogInfo("Materials: " + dead + " unloaded by the game, " + other
+                + " on another shader; rebuilding the set.");
+            return true;
+#else
             for (int i = 0; i < _materials.Count; i++)
                 if (!IsGameSuitMaterial(_materials[i])) return true;
             return false;
+#endif
         }
 
         private void EnsureMaterials(SourceMap sources)
@@ -6831,7 +7578,16 @@ namespace MikuPlayerReplacer
             CaptureSuitTemplate(sources);
             if (_materials != null)
             {
+#if ANDROID_PORT
+                if (!MaterialSetNeedsGameShader())
+                {
+                    Logger.LogInfo("Materials: reusing " + _materials.Count
+                        + " existing material(s) for '" + (_currentModelId ?? "") + "'.");
+                    return;
+                }
+#else
                 if (!MaterialSetNeedsGameShader()) return;
+#endif
                 // A preview may have been built before a game template existed.
                 // Keep its decoded textures and alpha classification, but rebuild
                 // its incompatible materials instead of silently adopting Standard.
@@ -6898,11 +7654,22 @@ namespace MikuPlayerReplacer
             // once per model, so remember whose materials these are.
             _materialModelId = _currentModelId ?? "";
             _materials = new List<Material>(_data.Materials.Count);
+#if ANDROID_PORT
+            int reloadsBefore = _textureReloads;
+#endif
             for (int i = 0; i < _data.Materials.Count; i++)
             {
                 bool blend = _blendFlags != null && i < _blendFlags.Length && _blendFlags[i];
-                _materials.Add(CreateMaterial(_data.Materials[i], blend));
+                _materials.Add(CreateMaterial(_data.Materials[i], blend,
+                    CutoffFor(_materialModelId, i)));
             }
+#if ANDROID_PORT
+            if (_textureReloads != reloadsBefore)
+            {
+                Logger.LogInfo("Materials: " + (_textureReloads - reloadsBefore)
+                    + " texture(s) had been unloaded since the last build and were decoded again.");
+            }
+#endif
             _blendStateLogged = false;
             LogBlendState(_materials, _blendFlags, _materialModelId);
         }
@@ -7158,26 +7925,79 @@ namespace MikuPlayerReplacer
                 return cached;
             }
             bool[] blend = ClassifyTranslucentMaterials();
+            // The PMX diffuse alpha is the one translucency switch MMD has: 0.4
+            // draws at 40%. Texture alpha never turns a material translucent here
+            // - see ClassifyTranslucentMaterials.
+            //
+            // Zero is different. MMD models ship optional parts at alpha 0 and
+            // show them through a material morph; this mod plays the game's own
+            // animations and has no material-morph UI, so hiding such a part just
+            // deletes it from the outfit (the swimsuit's bikini, under-suit and
+            // leg ribbons are all authored at 0). Drawing those solid is the only
+            // behaviour that leaves the model looking like its own inventory.
+            if (_respectModelAlpha == null || _respectModelAlpha.Value)
+            {
+                for (int i = 0; i < blend.Length && i < data.Materials.Count; i++)
+                {
+                    float alpha = data.Materials[i].Alpha;
+                    if (alpha > 0.05f && alpha < 0.999f)
+                    {
+                        blend[i] = true;
+                    }
+                }
+            }
             if (!_blendScanFailed)
             {
                 _blendCache[key] = blend;
+                if (_pendingCutoffs != null && _pendingCutoffs.Length == data.Materials.Count)
+                {
+                    _cutoffCache[key] = _pendingCutoffs;
+                }
             }
             return blend;
         }
 
         /// <summary>
-        /// Flags the materials whose own texture area is painted semi-transparent, so
-        /// they can be drawn with alpha blending instead of a 0.5 cutout. MMD models
-        /// put transparency in the alpha channel of the diffuse map, and cutting that
-        /// at 0.5 turned every soft sleeve or skirt panel into a ragged, noisy hole
-        /// pattern. The alpha is sampled at the UVs of each material's own triangles:
-        /// atlases pack translucent cloth right next to fully opaque parts, so a
-        /// texture-wide average would make the opaque parts translucent as well.
+        /// Alpha-test threshold chosen for a material by the texture scan. Falls
+        /// back to the plain 0.5 MMD mask when the model has not been scanned yet
+        /// (or the scan failed).
+        /// </summary>
+        private float CutoffFor(string modelId, int index)
+        {
+            float[] cut;
+            if (index >= 0 && _cutoffCache.TryGetValue(modelId ?? "", out cut) &&
+                cut != null && index < cut.Length)
+            {
+                return cut[index];
+            }
+            return 0.5f;
+        }
+
+        /// <summary>
+        /// Decides, per material, how its texture alpha is used. MMD has no
+        /// "texture alpha makes a material translucent" switch: the diffuse alpha
+        /// alone decides blending, and the texture alpha only masks pixels out. So
+        /// this scan no longer flags anything as blended (authored alpha does that,
+        /// in GetBlendFlags); it picks the alpha-test threshold instead. A sheet
+        /// whose sampled texels really contain transparent areas (decal
+        /// backgrounds, hair cards) keeps the usual 0.5 mask, while a sheet whose
+        /// paint sits in the middle of the alpha range - the NT arm covers are at
+        /// 0.25-0.35 for every texel, the costume arm item at 0.35 - is opaque
+        /// cloth in MMD and must not be clipped into holes or blended into a ghost.
+        /// The alpha is sampled at the UVs of each material's own triangles:
+        /// atlases pack cloth right next to fully opaque parts, so a texture-wide
+        /// average would misjudge the parts.
         /// </summary>
         private bool[] ClassifyTranslucentMaterials()
         {
             int count = _data.Materials.Count;
             bool[] blend = new bool[count];
+            float[] cutoff = new float[count];
+            for (int i = 0; i < count; i++)
+            {
+                cutoff[i] = 0.5f;
+            }
+            _pendingCutoffs = cutoff;
             _blendScanFailed = false;
             try
             {
@@ -7279,55 +8099,50 @@ namespace MikuPlayerReplacer
                     }
                 }
 
-                List<string> blended = new List<string>();
+                List<string> masked = new List<string>();
+                List<string> solid = new List<string>();
+                List<string> overlays = new List<string>();
                 List<string> fallback = new List<string>();
-                // Per-texture cache: the same sheet is shared by several materials.
-                Dictionary<string, bool> softTexture = new Dictionary<string, bool>();
                 for (int i = 0; i < count; i++)
                 {
                     string file = _data.Materials[i].Texture;
-                    bool soft = false;
-                    if (!string.IsNullOrEmpty(file))
+                    if (taken[i] == 0)
                     {
-                        if (!softTexture.TryGetValue(file, out soft))
-                        {
-                            soft = TextureMostlyTranslucent(file);
-                            softTexture[file] = soft;
-                        }
+                        // Nothing could be sampled (no texture, or the alpha read
+                        // failed). Clipping at 0.5 without knowing the sheet is what
+                        // erases solid paint, so draw it solid.
+                        cutoff[i] = 0.04f;
+                        fallback.Add(string.Format("{0}[{1} unread -> solid]",
+                            _data.Materials[i].Name, file));
+                        continue;
                     }
                     if (taken[i] < 64)
                     {
                         // A decal or a hair card can be a handful of triangles, which
-                        // says nothing about the texture behind it. Defaulting those to
-                        // cutout turned soft-alpha sheets into hard-edged, noisy
-                        // silhouettes. Fall back to the texture-wide alpha mix.
-                        if (soft)
-                        {
-                            blend[i] = true;
-                            blended.Add(_data.Materials[i].Name);
-                        }
-                        // Logged at info level: these are the materials that only the
-                        // sheet-wide test can classify, and getting that test wrong is
-                        // what makes a translucent panel render as black-and-white
-                        // speckle. One line per model keeps the answer in the log.
-                        fallback.Add(string.Format("{0}[{1} samples={2} soft={3} -> {4}]",
-                            _data.Materials[i].Name, file, taken[i], soft,
-                            blend[i] ? "blend" : "cutout"));
+                        // says nothing about the texture behind it. Keep the plain 0.5
+                        // mask (the sheet-wide test misjudged those, and the material
+                        // is small either way).
+                        fallback.Add(string.Format("{0}[{1} samples={2} -> mask]",
+                            _data.Materials[i].Name, file, taken[i]));
                         continue;
                     }
+                    int zero = 0;
                     int partial = 0;
                     int peak = 0;
                     int peakCount = -1;
                     for (int a = 0; a < 256; a++)
                     {
-                        if (a >= 16 && a <= 240)
+                        if (a < 8)
+                        {
+                            zero += hist[i][a];
+                        }
+                        else if (a < 248)
                         {
                             partial += hist[i][a];
                             // The mode has to be taken inside the translucent band.
                             // Over the whole range the winner is often alpha=0 - the
                             // unused corners of an atlas - and that made a material
-                            // with a wide semi-transparent area look like a cutout
-                            // again (the skirt panels on the 10th model).
+                            // with a wide semi-transparent area look like a cutout.
                             if (hist[i][a] > peakCount)
                             {
                                 peakCount = hist[i][a];
@@ -7335,34 +8150,62 @@ namespace MikuPlayerReplacer
                             }
                         }
                     }
-                    float frac = (float)partial / taken[i];
+                    float zeroFrac = (float)zero / taken[i];
+                    float partialFrac = (float)partial / taken[i];
+                    // Real transparent areas plus a minority of mid-alpha paint: a
+                    // masked sheet (decal background, hair card). Clip at 0.5.
+                    // Mid-alpha paint over most of the sampled area: an opaque cloth
+                    // whose alpha channel is leftover paint (NT arm covers, the
+                    // costume arm item). MMD draws it solid, so clip almost nothing -
+                    // blending it is what turned the arms and hair see-through.
+                    bool mask = zeroFrac >= 0.02f && partialFrac < 0.5f;
+                    // A shadow, blush or similar soft overlay is painted with its
+                    // whole strength in the alpha channel and a tint in the RGB
+                    // (YYB's HairShadow sheet is flat red-orange). Drawing such a
+                    // material solid paints that tint at full strength - the
+                    // reported red hair shadow. MMD blends it, so hand the alpha
+                    // to the blend state and let the sheet fade out. Cloth whose
+                    // alpha is leftover paint never reaches zero coverage and has
+                    // no name like these, so it keeps the solid path.
+                    float opaqueFrac = (float)(taken[i] - zero - partial) / taken[i];
+                    bool overlay = !mask && partialFrac >= 0.5f && opaqueFrac <= 0.35f
+                        && IsSoftOverlayName(_data.Materials[i].Name);
+                    if (overlay)
+                    {
+                        blend[i] = true;
+                        cutoff[i] = 0.04f;
+                    }
+                    else
+                    {
+                        cutoff[i] = mask ? 0.5f : 0.04f;
+                    }
                     if (_verbose.Value)
                     {
                         Logger.LogInfo(string.Format(
-                            "Translucency: {0} frac={1:F0}% peak={2} soft={3} ({4})",
-                            _data.Materials[i].Name, frac * 100f, peak, soft,
-                            frac >= 0.30f && peak >= 64 || soft ? "blend" : "cutout"));
+                            "Texture alpha: {0} zero={1:F0}% partial={2:F0}% peak={3} -> {4} (cutoff {5:F2})",
+                            _data.Materials[i].Name, zeroFrac * 100f, partialFrac * 100f,
+                            peak, overlay ? "overlay" : (mask ? "mask" : "solid"), cutoff[i]));
                     }
-                    // The UV sample can miss narrow alpha bands: the 10th model's
-                    // q203/q301 panels landed almost entirely on opaque texels even
-                    // though their sheets are soft-alpha. Trust the sheet as well.
-                    blend[i] = (frac >= 0.30f && peak >= 64) || soft;
-                    if (blend[i])
-                    {
-                        blended.Add(_data.Materials[i].Name);
-                    }
+                    (overlay ? overlays : (mask ? masked : solid)).Add(_data.Materials[i].Name);
                 }
-                if (blended.Count > 0)
+                if (masked.Count > 0)
                 {
-                    Logger.LogInfo("Translucent materials (alpha blended): " + string.Join(", ", blended.ToArray()));
+                    Logger.LogInfo("Texture alpha masks (cutoff 0.5): "
+                        + string.Join(", ", masked.ToArray()));
                 }
-                else
+                if (solid.Count > 0)
                 {
-                    Logger.LogInfo("Translucent materials: none.");
+                    Logger.LogInfo("Texture alpha ignored (solid, painted alpha): "
+                        + string.Join(", ", solid.ToArray()));
+                }
+                if (overlays.Count > 0)
+                {
+                    Logger.LogInfo("Texture alpha overlays (blended): "
+                        + string.Join(", ", overlays.ToArray()));
                 }
                 if (fallback.Count > 0)
                 {
-                    Logger.LogInfo("Alpha fallback (too few triangles): "
+                    Logger.LogInfo("Texture alpha fallback (too few triangles): "
                         + string.Join(", ", fallback.ToArray()));
                 }
             }
@@ -7377,71 +8220,21 @@ namespace MikuPlayerReplacer
         }
 
         /// <summary>
-        /// Texture-wide alpha mix, used when a material has too few triangles to
-        /// classify. Textures that are mostly soft alpha (cloth, hair cards, decals)
-        /// must be blended, not cut out.
+        /// Material names MMD authors give the soft overlay layers: hair and eye
+        /// shadows, blush. Their sheets carry a tint in the RGB and the opacity
+        /// in the alpha channel, so they are only correct when blended.
         /// </summary>
-        private bool TextureMostlyTranslucent(string file)
+        private static bool IsSoftOverlayName(string name)
         {
-            try
-            {
-                Texture2D tex = LoadTexture(file);
-                if (tex == null)
-                {
-                    // Nothing to sample: the material draws with Unity's default
-                    // white texture, so blending and cutout look the same.
-                    return false;
-                }
-                if (!tex.isReadable)
-                {
-                    // No alpha information at all. Drawing a soft-alpha sheet as a
-                    // 0.5 cutout is exactly the failure seen as black-and-white
-                    // speckle, so assume the sheet is translucent.
-                    Logger.LogWarning("Alpha unreadable for '" + file
-                        + "': drawing this material as translucent.");
-                    return true;
-                }
-                int mw;
-                int mh;
-                Color32[] px = GetAlphaPixels(tex, 128, out mw, out mh);
-                if (px == null)
-                {
-                    return false;
-                }
-                int opaque = 0;
-                int partial = 0;
-                int total = 0;
-                for (int y = 0; y < mh; y += 2)
-                {
-                    int row = y * mw;
-                    for (int x = 0; x < mw; x += 2)
-                    {
-                        int a = px[row + x].a;
-                        total++;
-                        if (a > 240)
-                        {
-                            opaque++;
-                        }
-                        else if (a > 15)
-                        {
-                            partial++;
-                        }
-                    }
-                }
-                // The sheet is soft when most of it is not fully opaque and its
-                // semi-transparent area is larger than its opaque area. The old
-                // "partial > 25% of the sheet" test sat right on the line for q3.png
-                // of the 10th model (25-33% depending on how the copy was made), so a
-                // harmless change in sampling flipped a translucent sheet to a hard
-                // cutout. Comparing the two areas against each other is what the
-                // decision actually means, and it does not sit on a boundary.
-                return total > 0 && opaque * 4 < total &&
-                       partial * 10 >= total && partial > opaque;
-            }
-            catch (Exception)
+            if (string.IsNullOrEmpty(name))
             {
                 return false;
             }
+            string lower = name.ToLowerInvariant();
+            return lower.Contains("shadow") || name.Contains("影")
+                || lower.Contains("cheek") || name.Contains("チーク")
+                || lower.Contains("blush") || name.Contains("頬")
+                || name.Contains("腮红") || name.Contains("脸颊");
         }
 
         private void LogShaderTextures(Shader shader)
@@ -7544,10 +8337,27 @@ namespace MikuPlayerReplacer
             return set != null && set.Contains(name.Trim());
         }
 
-        private Material CreateGameMaterial(MaterialData md, bool isDecal, bool blend)
+        // MMD's material colour is a multiplier on the diffuse texture. The old
+        // path forced white, so every recoloured part (a pink bodysuit, a green
+        // wing, the coloured eye highlights) came out with its texture's base
+        // colour instead of the artist's tint. Opaque materials keep alpha 1 and
+        // are clipped; blended ones carry the authored diffuse alpha, as MMD does.
+        private static Color TintColor(MaterialData md, bool blend)
+        {
+            Color tint = md.Diffuse;
+            tint.a = blend ? Mathf.Clamp01(md.Alpha) : 1f;
+            return tint;
+        }
+
+        private Material CreateGameMaterial(MaterialData md, bool isDecal, bool blend, float cutoff)
         {
             Material m = new Material(_suitBaseMat);
             m.name = "Miku_" + md.Name;
+#if ANDROID_PORT
+            // See ProtectAsset: the master switch keeps the materials alive while
+            // the character is hidden, and the game's asset GC must not take them.
+            ProtectAsset(m);
+#endif
 
             Texture2D tex = LoadTexture(md.Texture);
             if (tex != null)
@@ -7564,7 +8374,7 @@ namespace MikuPlayerReplacer
 
             if (m.HasProperty("_Color"))
             {
-                m.SetColor("_Color", Color.white);
+                m.SetColor("_Color", TintColor(md, blend));
             }
             // The suit's normal/spec maps are atlas-specific; drop them so they do not
             // draw suit panel lines across the character.
@@ -7663,7 +8473,10 @@ namespace MikuPlayerReplacer
             }
             if (m.HasProperty("_Cutoff"))
             {
-                m.SetFloat("_Cutoff", 0.5f);
+                // Per-material threshold from the texture scan: a real transparent
+                // mask clips at 0.5, painted mid-alpha cloth clips at almost nothing
+                // so it draws solid the way MMD draws it.
+                m.SetFloat("_Cutoff", cutoff);
             }
             if (blend)
             {
@@ -7854,7 +8667,7 @@ namespace MikuPlayerReplacer
             }
         }
 
-        private Material CreateMaterial(MaterialData md, bool blend)
+        private Material CreateMaterial(MaterialData md, bool blend, float cutoff)
         {
             bool isDecal = md.Name != null && md.Name.IndexOf("No01", StringComparison.OrdinalIgnoreCase) >= 0;
             if (isDecal)
@@ -7864,7 +8677,7 @@ namespace MikuPlayerReplacer
 
             if (_useGameShader.Value && IsGameSuitMaterial(_suitBaseMat))
             {
-                return CreateGameMaterial(md, isDecal, blend);
+                return CreateGameMaterial(md, isDecal, blend, cutoff);
             }
 
             // The "01" is a flat sticker that should always read as the texture does; the
@@ -7882,6 +8695,9 @@ namespace MikuPlayerReplacer
 
             Material m = new Material(shader);
             m.name = "Miku_" + md.Name;
+#if ANDROID_PORT
+            ProtectAsset(m);
+#endif
 
             try
             {
@@ -7921,13 +8737,14 @@ namespace MikuPlayerReplacer
                 }
             }
 
+            Color tint = TintColor(md, blend);
             if (m.HasProperty("_Color"))
             {
-                m.SetColor("_Color", Color.white);
+                m.SetColor("_Color", tint);
             }
             if (m.HasProperty("_BaseColor"))
             {
-                m.SetColor("_BaseColor", Color.white);
+                m.SetColor("_BaseColor", tint);
             }
             if (m.HasProperty("_Glossiness"))
             {
@@ -7947,7 +8764,7 @@ namespace MikuPlayerReplacer
             }
             if (m.HasProperty("_Cutoff"))
             {
-                m.SetFloat("_Cutoff", 0.5f);
+                m.SetFloat("_Cutoff", cutoff);
             }
 
             if (isDecal)
@@ -8646,10 +9463,17 @@ namespace MikuPlayerReplacer
                     float w = ranked[i].Value / total;
                     switch (i)
                     {
+#if ANDROID_PORT
+                        case 0: outWeight.m_BoneIndex0 = ranked[i].Key; outWeight.m_Weight0 = w; break;
+                        case 1: outWeight.m_BoneIndex1 = ranked[i].Key; outWeight.m_Weight1 = w; break;
+                        case 2: outWeight.m_BoneIndex2 = ranked[i].Key; outWeight.m_Weight2 = w; break;
+                        default: outWeight.m_BoneIndex3 = ranked[i].Key; outWeight.m_Weight3 = w; break;
+#else
                         case 0: outWeight.boneIndex0 = ranked[i].Key; outWeight.weight0 = w; break;
                         case 1: outWeight.boneIndex1 = ranked[i].Key; outWeight.weight1 = w; break;
                         case 2: outWeight.boneIndex2 = ranked[i].Key; outWeight.weight2 = w; break;
                         default: outWeight.boneIndex3 = ranked[i].Key; outWeight.weight3 = w; break;
+#endif
                     }
                 }
                 md.Weights[vi] = outWeight;
@@ -8861,7 +9685,21 @@ namespace MikuPlayerReplacer
             Texture2D cached;
             if (_textures.TryGetValue(file, out cached))
             {
+#if ANDROID_PORT
+                if (cached != null)
+                {
+                    return cached;
+                }
+                // A dead handle: the object was unloaded after it was decoded.
+                // Handing it back made every material that uses this texture skip
+                // _MainTex and keep the suit's atlas, so decode it again.
+                _textures.Remove(file);
+                _textureReloads++;
+                Logger.LogWarning("Texture '" + file
+                    + "' was unloaded by the game; decoding it again.");
+#else
                 return cached;
+#endif
             }
 
             List<string> paths = TextureCandidates(file);
@@ -8904,25 +9742,58 @@ namespace MikuPlayerReplacer
             tex.wrapMode = _textureRepeat ? TextureWrapMode.Repeat : TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Bilinear;
             tex.anisoLevel = 4;
+#if ANDROID_PORT
+            ProtectAsset(tex);
+#endif
             _textures[file] = tex;
             return tex;
         }
 
-        private static Texture2D DecodeTexture(string path)
+        private Texture2D DecodeTexture(string path)
         {
             try
             {
                 byte[] bytes = File.ReadAllBytes(path);
+                string ext = Path.GetExtension(path);
+                bool mmdFormat = string.Equals(ext, ".tga", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".bmp", StringComparison.OrdinalIgnoreCase) ||
+                    // Unity's own loader reports success on DDS but hands back
+                    // an 8x8 placeholder, so the plugin decoder must run first.
+                    string.Equals(ext, ".dds", StringComparison.OrdinalIgnoreCase);
+                // MMD textures are usually BMP/TGA. Unity's image loader nominally
+                // understands TGA too, but on these files it hands back a readable
+                // placeholder-sized texture instead of the real sheet, which hides
+                // the alpha channel the whole translucency pass depends on. Decode
+                // MMD formats with the plain byte decoder first and only let Unity
+                // try when that decoder does not understand the variant.
+                if (mmdFormat)
+                {
+                    Texture2D decoded = TextureDecoder.Decode(bytes);
+                    if (_verbose.Value)
+                    {
+                        Logger.LogInfo("Decode " + Path.GetFileName(path) + " bytes=" + bytes.Length
+                            + " (MMD) -> "
+                            + (decoded == null ? "failed" : decoded.width + "x" + decoded.height));
+                    }
+                    if (decoded != null)
+                    {
+                        return decoded;
+                    }
+                }
                 Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, true, false);
-                if (tex.LoadImage(bytes))
+                bool unityLoaded = tex.LoadImage(bytes);
+                if (_verbose.Value)
+                {
+                    Logger.LogInfo("Decode " + Path.GetFileName(path) + " bytes=" + bytes.Length
+                        + " (Unity) LoadImage=" + unityLoaded
+                        + " size=" + tex.width + "x" + tex.height);
+                }
+                if (unityLoaded)
                 {
                     return tex;
                 }
-                // Unity's decoder only knows PNG/JPG/EXR; MMD textures are often
-                // BMP or TGA.
-                Texture2D decoded = TextureDecoder.Decode(bytes);
                 Destroy(tex);
-                return decoded;
+                return TextureDecoder.Decode(bytes);
             }
             catch (Exception)
             {
@@ -9237,6 +10108,86 @@ namespace MikuPlayerReplacer
                     Logger.LogInfo(string.Format(
                         "Arm twist {0}: {1} helpers at {2}", side, helpers.Count,
                         string.Join(", ", ratios.ConvertAll(r => r.ToString("F2")).ToArray())));
+                }
+
+                // MMD wrist twist group (手捩). Detected from the bone graph and
+                // the PMX inherit link, not by name, so any model rigged the MMD
+                // way gets it: the hand's parent sits between the elbow and the
+                // hand, and the helpers are children of the elbow that inherit a
+                // share of that bone's rotation.
+                Transform wristParent = bones[ei].parent;
+                int wristTwistIdx = -1;
+                for (int bi = 0; bi < bones.Length && wristParent != null; bi++)
+                {
+                    if (bones[bi] == wristParent)
+                    {
+                        wristTwistIdx = bi;
+                        break;
+                    }
+                }
+                if (wristTwistIdx >= 0 && wristTwistIdx != mi && wristTwistIdx != ui &&
+                    bones[wristTwistIdx].parent == bones[mi])
+                {
+                    Vector3 forearm = bones[ei].position - bones[mi].position;
+                    Vector3 handOffset = bones[ei].position - bones[wristTwistIdx].position;
+                    float forearmLen = forearm.magnitude;
+                    // The twist bone may only spin the hand about the forearm
+                    // axis. Anything off that line would swing the hand out of
+                    // the grip, so the group is only used when the hand sits on
+                    // the twist bone's axis (the standard MMD layout).
+                    float lever = forearmLen > 1e-6f
+                        ? Vector3.Cross(handOffset, forearm / forearmLen).magnitude : 1f;
+                    if (forearmLen > 1e-6f && handOffset.sqrMagnitude > 1e-10f &&
+                        lever <= forearmLen * 0.05f)
+                    {
+                        // Rotation share for the twist bone itself: it sits about
+                        // half way down the forearm, so it takes half the roll and
+                        // the helpers spread the rest towards the hand. The total
+                        // is preserved: the hand keeps world-side rotation and its
+                        // local rotation absorbs the remainder.
+                        float mid = 0f;
+                        Vector3 elbowToTwist = bones[wristTwistIdx].position - bones[mi].position;
+                        if (elbowToTwist.sqrMagnitude > 1e-10f)
+                        {
+                            mid = Mathf.Clamp01(Vector3.Dot(elbowToTwist, forearm)
+                                / (forearmLen * forearmLen));
+                        }
+                        rest.WristTwist = bones[wristTwistIdx];
+                        rest.WristTwistElbow = bones[mi];
+                        rest.WristTwistHand = bones[ei];
+                        rest.WristTwistAxis =
+                            (Quaternion.Inverse(bones[mi].rotation) * forearm).normalized;
+                        rest.WristTwistShare = mid > 0.05f ? mid : 0.5f;
+                        List<Transform> wHelpers = new List<Transform>();
+                        List<float> wRatios = new List<float>();
+                        for (int bi = 0; bi < _data.Bones.Count && bi < bones.Length; bi++)
+                        {
+                            BoneData bd = _data.Bones[bi];
+                            if (bi == wristTwistIdx || !bd.InheritsRotation ||
+                                bd.InheritParent != wristTwistIdx || bones[bi] == null ||
+                                bones[bi].parent != bones[mi])
+                            {
+                                continue;
+                            }
+                            wHelpers.Add(bones[bi]);
+                            wRatios.Add(Mathf.Clamp01(bd.InheritRatio));
+                        }
+                        rest.WristTwistHelpers = wHelpers.ToArray();
+                        rest.WristTwistRatios = wRatios.ToArray();
+                        Logger.LogInfo(string.Format(
+                            "Wrist twist {0}: '{1}' share {2:F2}, {3} helpers at {4}, lever {5:F1}%",
+                            side, _data.Bones[wristTwistIdx].Name, rest.WristTwistShare,
+                            wHelpers.Count,
+                            string.Join(", ", wRatios.ConvertAll(r => r.ToString("F2")).ToArray()),
+                            100f * lever / forearmLen));
+                    }
+                    else
+                    {
+                        Logger.LogInfo(string.Format(
+                            "Wrist twist {0}: 手捩-style bone sits off the forearm axis "
+                            + "(lever {1:F1}%); left undriven.", side,
+                            forearmLen > 1e-6f ? 100f * lever / forearmLen : -1f));
+                    }
                 }
 
                 // Grip calibration. Each rig's palm frame is built from its own
@@ -9590,6 +10541,37 @@ namespace MikuPlayerReplacer
 
             pairList.Sort((a, b) => a.Depth.CompareTo(b.Depth));
             _pairs = pairList.ToArray();
+
+            // Every pair reads its source rotation through one of a few skinned
+            // meshes; index them so each mesh-space inverse is taken once a frame
+            // instead of once per bone. Done after the sort because it renumbers.
+            List<Transform> smrList = new List<Transform>(4);
+            for (int i = 0; i < _pairs.Length; i++)
+            {
+                Transform smr = _pairs[i].SmrTransform;
+                int index = -1;
+                for (int j = 0; j < smrList.Count; j++)
+                {
+                    if (ReferenceEquals(smrList[j], smr))
+                    {
+                        index = j;
+                        break;
+                    }
+                }
+                if (index < 0)
+                {
+                    index = smrList.Count;
+                    smrList.Add(smr);
+                }
+                BonePair p = _pairs[i];
+                p.SmrIndex = index;
+                _pairs[i] = p;
+            }
+            _smrTransforms = smrList.ToArray();
+            _smrInv = new Quaternion[_smrTransforms.Length];
+
+            BuildSourceChains();
+
             _deltas = new Quaternion[_pairs.Length];
             _prevPoseRot = new Quaternion[_pairs.Length];
             _prevSourceValid = false;
@@ -9771,6 +10753,12 @@ namespace MikuPlayerReplacer
         {
             _standardHairPlan=null; _standardHairBones=null;
             if(_data.PreserveYybHairLayout || _headBone==null || headIndex<0) return;
+            // An authored MMD physics rig (rigid bodies + joints on the hair
+            // bones) already moves every strand the artist built. Re-weighting
+            // those vertices onto synthetic eight-segment bundles discarded that
+            // rig, and any shell the bundle scan missed stayed welded to the
+            // head - the "part of the hair does not sway" failure.
+            if(_data.HasNativeHairPhysics) return;
             MeshData md=null;
             foreach(MeshData mesh in _data.Meshes) if(mesh.Role==MeshData.RoleHead) { md=mesh; break; }
             if(md==null) return;
@@ -9784,7 +10772,11 @@ namespace MikuPlayerReplacer
                 BoneWeight w=md.Weights[v];
                 MarkStandardHairBone(w.boneIndex0,w.weight0); MarkStandardHairBone(w.boneIndex1,w.weight1);
                 MarkStandardHairBone(w.boneIndex2,w.weight2); MarkStandardHairBone(w.boneIndex3,w.weight3);
+#if ANDROID_PORT
+                md.Weights[v]=new BoneWeight { m_BoneIndex0=headIndex,m_Weight0=1f };
+#else
                 md.Weights[v]=new BoneWeight { boneIndex0=headIndex,weight0=1f };
+#endif
             }
             _standardHairPlan=plan;
             Logger.LogInfo("YYB reference hair: "+plan.Roots.Length+" bundles, "+plan.VertexCount+" vertices; eight segments per bundle.");
@@ -10074,6 +11066,18 @@ namespace MikuPlayerReplacer
                     }
                 }
                 _hairVisibleMask = visible;
+            }
+
+            // The PMX ships simulated bodies and joints for its hair: every
+            // strand already has an authored chain (BuildImportedHairRig binds
+            // those bones). The mesh-derived bundle solver is only the fallback
+            // for models without MMD physics. Running it here re-weighted hair
+            // that the native rig drives and then simulated only the shells its
+            // scan happened to find, which is what left parts of the hair stiff.
+            if (_imported && _data.HasNativeHairPhysics)
+            {
+                Logger.LogInfo("Hair physics: native PMX rig in use; skipping synthetic bundles.");
+                return;
             }
 
             // More joints than the old five: the tail needs to bend along its length
@@ -10383,6 +11387,16 @@ namespace MikuPlayerReplacer
                     }
 
                     BoneWeight bw = new BoneWeight();
+#if ANDROID_PORT
+                    bw.m_BoneIndex0 = boneIdx[0];
+                    bw.m_Weight0 = boneW[0] / total;
+                    bw.m_BoneIndex1 = boneIdx[1];
+                    bw.m_Weight1 = boneW[1] / total;
+                    bw.m_BoneIndex2 = boneIdx[2];
+                    bw.m_Weight2 = boneW[2] / total;
+                    bw.m_BoneIndex3 = boneIdx[3];
+                    bw.m_Weight3 = boneW[3] / total;
+#else
                     bw.boneIndex0 = boneIdx[0];
                     bw.weight0 = boneW[0] / total;
                     bw.boneIndex1 = boneIdx[1];
@@ -10391,6 +11405,7 @@ namespace MikuPlayerReplacer
                     bw.weight2 = boneW[2] / total;
                     bw.boneIndex3 = boneIdx[3];
                     bw.weight3 = boneW[3] / total;
+#endif
                     md.Weights[v] = bw;
                     if (clothVerts != null)
                     {
@@ -10611,7 +11626,7 @@ namespace MikuPlayerReplacer
             const int Sectors = 8;
             const int Segments = 3;
             const int Bins = Segments + 1;
-            float step = Mathf.PI * 2f / Sectors;
+            float step = MmsMath.PI * 2f / Sectors;
 
             // Centre of each height slice, per angular sector.
             Vector3[,] joint = new Vector3[Sectors, Bins];
@@ -10813,6 +11828,16 @@ namespace MikuPlayerReplacer
                 int c1 = b1 == 0 ? hipsIndex : boneBase + i1 * Segments + (b1 - 1);
 
                 BoneWeight bw = new BoneWeight();
+#if ANDROID_PORT
+                bw.m_BoneIndex0 = a0;
+                bw.m_Weight0 = (1f - af) * (1f - vf);
+                bw.m_BoneIndex1 = a1;
+                bw.m_Weight1 = (1f - af) * vf;
+                bw.m_BoneIndex2 = c0;
+                bw.m_Weight2 = af * (1f - vf);
+                bw.m_BoneIndex3 = c1;
+                bw.m_Weight3 = af * vf;
+#else
                 bw.boneIndex0 = a0;
                 bw.weight0 = (1f - af) * (1f - vf);
                 bw.boneIndex1 = a1;
@@ -10821,6 +11846,7 @@ namespace MikuPlayerReplacer
                 bw.weight2 = af * (1f - vf);
                 bw.boneIndex3 = c1;
                 bw.weight3 = af * vf;
+#endif
                 md.Weights[v] = bw;
             }
 
@@ -11027,8 +12053,12 @@ namespace MikuPlayerReplacer
             int clothesBones = 0;
             for (int i = 0; i < n; i++)
             {
-                string name = _data.Bones[i].Name;
-                if (_data.Bones[i].IkControl || PmxConverter.MotionKind(_data.Bones[i]) == 0
+                // A lattice link has no cloth-like name of its own (fs1_0,
+                // fs2_11...), so the name classifier leaves it unsimulated. Its
+                // joint graph does say what it is, so it is taken anyway.
+                bool graphTail = _data.Bones[i].PhysicsDriven && _data.Bones[i].HasGraphTail;
+                if (_data.Bones[i].IkControl
+                    || (PmxConverter.MotionKind(_data.Bones[i]) == 0 && !graphTail)
                     || _standardHairBones!=null && _standardHairBones[i])
                 {
                     continue;
@@ -11115,11 +12145,11 @@ namespace MikuPlayerReplacer
                     }
                 }
 
-                // One bone has no direction to aim at; two is the shortest chain
-                // that does. MMD fringes are often just 髪 / 髪先 pairs.
+                // Two bones is the shortest chain with a direction of its own;
+                // a single bone is accepted only when MMD simulates it through a
+                // rigid body, and then its PMX tail points the segment.
                 bool lightStrand;
-                if (strand.Count >= 2 &&
-                    AddImportedHairChain(strand, bones, made, out lightStrand))
+                if (AddImportedHairChain(strand, bones, made, out lightStrand))
                 {
                     made++;
                     if (lightStrand)
@@ -11171,7 +12201,14 @@ namespace MikuPlayerReplacer
                     && (current.position - previous.position).sqrMagnitude < 0.000004f)
                     chain.RemoveAt(k);
             }
-            if (chain.Count < 2) return false;
+            // MMD cloth rigs put one bone - and one rigid body - on each skirt
+            // panel, with every panel hanging straight off the hips. Those are
+            // legitimate single-segment strands; the bone's PMX tail gives the
+            // segment its length. Only bones MMD simulates (mode 1/2 bodies) are
+            // taken, so a rigid one-bone accessory cannot start swaying.
+            bool single = chain.Count == 1;
+            if (single && !_data.Bones[chain[0]].PhysicsDriven) return false;
+            if (chain.Count < 1) return false;
             int segments = chain.Count;
             Transform[] chainBones = new Transform[segments];
             for (int k = 0; k < segments; k++)
@@ -11195,8 +12232,25 @@ namespace MikuPlayerReplacer
             {
                 joint[k] = chainBones[k].position;
             }
-            Vector3 tail = chainBones[segments - 1].position -
-                           chainBones[segments - 2].position;
+            bool graphTail = single && _data.Bones[chain[0]].HasGraphTail;
+            Vector3 tail;
+            if (single)
+            {
+                // The panel's length and direction come from the joint graph when
+                // there is one (auto-generated lattice rigs give the bone a
+                // meaningless millimetre tail), otherwise from the PMX tail. Both
+                // are model-space offsets, which are also the bone's rest-local
+                // space here (imported bones start with identity rotations), so
+                // they can go through the bone transform to follow the container.
+                Vector3 offset = graphTail
+                    ? _data.Bones[chain[0]].GraphTail
+                    : _data.Bones[chain[0]].Tail;
+                tail = chainBones[0].TransformPoint(offset) - chainBones[0].position;
+            }
+            else
+            {
+                tail = chainBones[segments - 1].position - chainBones[segments - 2].position;
+            }
             float tailLen = tail.magnitude;
             if (tailLen < 1e-4f)
             {
@@ -11224,19 +12278,39 @@ namespace MikuPlayerReplacer
             string rootName = _data.Bones[chain[0]].Name;
             bool hair = PmxConverter.IsSecondaryHair(_data.Bones[chain[0]]);
             bool skirt = PmxConverter.IsSecondarySkirt(_data.Bones[chain[0]]);
+            // A lattice link is cloth whether or not its name says so.
             // Checked after the skirt: "petticoat" contains "coat".
-            bool clothes = !hair && !skirt && PmxConverter.IsSecondaryClothes(_data.Bones[chain[0]]);
+            bool clothes = !hair && !skirt
+                && (graphTail || PmxConverter.IsSecondaryClothes(_data.Bones[chain[0]]));
             light = hair && (PmxConverter.MotionKind(_data.Bones[chain[0]]) & PmxConverter.MotionLightHair) != 0;
+            // MMD itself simulates these bones through rigid bodies. Its own
+            // joints and springs are the authority on whether a chain moves, so
+            // the geometric filters below must not reject a strand the author
+            // rigged - a two-bone ahoge is only ~2 cm long and used to stay
+            // welded to the skull, which is the "some hair does not sway" bug.
+            bool physicsDriven = false;
+            for (int k = 0; k < chain.Count; k++)
+            {
+                BoneData source = _data.Bones[chain[k]];
+                if (source.PhysicsDriven)
+                {
+                    physicsDriven = true;
+                    break;
+                }
+            }
             float minTotal = hair ? (light ? 0.03f : 0.12f) : 0.02f;
-            if (total < minTotal)
+            if (!physicsDriven)
             {
-                return false;
+                if (total < minTotal)
+                {
+                    return false;
+                }
+                if (hair && !light && total < 0.30f)
+                {
+                    return false;
+                }
             }
-            if (hair && !light && total < 0.30f)
-            {
-                return false;
-            }
-            if (hair && !light && _headBone != null)
+            if (!physicsDriven && hair && !light && _headBone != null)
             {
                 // Even a long bone chain is scalp hair if it never leaves the
                 // skull: a bob or a hair cap that follows the head round. Only a
@@ -11331,6 +12405,15 @@ namespace MikuPlayerReplacer
                     ch.AirGravityScale = 1.8f;
                     ch.AirDampScale = 2.6f;
                 }
+            }
+            if (single && ch.MaxLag <= 0f)
+            {
+                // A one-segment panel has no bend spring to catch it after a
+                // sudden stop, so it can flip past its authored angle and stay
+                // there. The leash is the only limit: a fraction of the panel's
+                // own length, never more.
+                float lagMax = Mathf.Max(0.5f, _container.lossyScale.x);
+                ch.MaxLag = Mathf.Clamp(total * 0.6f, 0.01f * lagMax, 0.06f * lagMax);
             }
             ch.Bones = chainBones;
             ch.RestLocal = new Vector3[bins];
@@ -12203,6 +13286,7 @@ namespace MikuPlayerReplacer
         private void ResolveClothCollision(ClothChain ch)
         {
             int joints = ch.Points.Length;
+            SelectSlicesFor(ch);
             for (int i = 1; i < joints; i++)
             {
                 // The last simulated point is the strand tip and has no bone of
@@ -12263,6 +13347,112 @@ namespace MikuPlayerReplacer
             }
         }
 
+        // Body volume whose geometry this strand can reach this pass, in one
+        // place. The per-sample test in PushSampleOutOfBody already rejects far
+        // capsules and slices, but it still runs once per sample per collider -
+        // tens of thousands of tests a frame on a full skirt, which was most of
+        // the frame time on the phone. The strand gets one bounding sphere for
+        // the whole pass, so the same rejection is decided once per chain, and
+        // the per-sample loops only see what it can actually touch.
+        private void SelectSlicesFor(ClothChain ch)
+        {
+            _activeSlices.Clear();
+            ch.ActiveCapCount = 0;
+            int joints = ch.Points.Length;
+            if (joints < 2)
+            {
+                return;
+            }
+            float minX = ch.Points[1].x, maxX = minX;
+            float minY = ch.Points[1].y, maxY = minY;
+            float minZ = ch.Points[1].z, maxZ = minZ;
+            for (int i = 2; i < joints; i++)
+            {
+                Vector3 p = ch.Points[i];
+                if (p.x < minX) minX = p.x; else if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y; else if (p.y > maxY) maxY = p.y;
+                if (p.z < minZ) minZ = p.z; else if (p.z > maxZ) maxZ = p.z;
+            }
+            float cx = (minX + maxX) * 0.5f;
+            float cy = (minY + maxY) * 0.5f;
+            float cz = (minZ + maxZ) * 0.5f;
+            float hx = maxX - minX, hy = maxY - minY, hz = maxZ - minZ;
+            // Half the box diagonal, plus room for the shell offsets, the pad and
+            // one frame of motion, so the filter can only ever be generous.
+            float radius = Mathf.Sqrt(hx * hx + hy * hy + hz * hz) * 0.5f + 0.25f;
+            ch.SphereCentre = new Vector3(cx, cy, cz);
+            ch.SphereRadius = radius;
+
+            // Capsules. All of them are fitted to the same body, but a skirt only
+            // ever reaches the hips and the legs, and a fringe strand only the
+            // head, so most of the per-sample tests were for capsules the strand
+            // cannot touch.
+            if (ch.ActiveCaps == null || ch.ActiveCaps.Length < _colliders.Count)
+            {
+                ch.ActiveCaps = new int[Mathf.Max(1, _colliders.Count)];
+            }
+            int caps = _colliders.Count;
+            for (int c = 0; c < caps; c++)
+            {
+                ClothCollider col = _colliders[c];
+                if (CapsuleReaches(col, cx, cy, cz, radius))
+                {
+                    ch.ActiveCaps[ch.ActiveCapCount++] = c;
+                }
+            }
+
+            // Slices.
+            int count = _bodySlices.Count;
+            for (int e = 0; e < count; e++)
+            {
+                BodySlices el = _bodySlices[e];
+                if (!el.Pose.Valid || el.Bound <= 0f)
+                {
+                    continue;
+                }
+                // Arms and legs are optional, and a skirt never collides with the
+                // arm stacks at all: deciding it here keeps them out of the
+                // per-sample loop instead of testing and skipping them there.
+                if (el.Limb && !_limbCollisionActive)
+                {
+                    continue;
+                }
+                if (el.Arm && ch.Cloth)
+                {
+                    continue;
+                }
+                float dx = cx - el.Pose.Ox, dy = cy - el.Pose.Oy, dz = cz - el.Pose.Oz;
+                float reach = radius + el.Bound;
+                if (dx * dx + dy * dy + dz * dz > reach * reach)
+                {
+                    continue;
+                }
+                _activeSlices.Add(el);
+            }
+        }
+
+        // Distance from a point to the capsule's segment, against its radius.
+        private static bool CapsuleReaches(ClothCollider col, float px, float py, float pz,
+            float reach)
+        {
+            float ax = col.B.x - col.A.x;
+            float ay = col.B.y - col.A.y;
+            float az = col.B.z - col.A.z;
+            float qx = px - col.A.x;
+            float qy = py - col.A.y;
+            float qz = pz - col.A.z;
+            float len2 = ax * ax + ay * ay + az * az;
+            float t = len2 > 1e-8f ? (qx * ax + qy * ay + qz * az) / len2 : 0f;
+            if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
+            float dx = qx - ax * t;
+            float dy = qy - ay * t;
+            float dz = qz - az * t;
+            float r = col.Radius + reach;
+            return dx * dx + dy * dy + dz * dz <= r * r;
+        }
+
+        private readonly List<BodySlices> _activeSlices = new List<BodySlices>();
+
         // Offset of the visible shell centre from a joint, in world space.
         private static Vector3 ShellOffset(ClothChain ch, int boneIndex)
         {
@@ -12304,18 +13494,35 @@ namespace MikuPlayerReplacer
 
         // Push one cloth shell sample out of the body volume. pointIndex is only
         // used to pick a sane direction when the sample lands dead centre.
+        //
+        // Scalars, not Vector3: this is the innermost loop of the whole mod on
+        // the phone (a few thousand samples per frame, each against several
+        // capsules and ring stacks), and every Vector3 operator or Mathf helper
+        // in it is a managed call that is paid in full there, while the
+        // arithmetic itself is a handful of instructions.
         private Vector3 PushSampleOutOfBody(ClothChain ch, int pointIndex, int boneIndex,
             float pad, Vector3 sample)
         {
-            for (int c = 0; c < _colliders.Count; c++)
+            float sx = sample.x, sy = sample.y, sz = sample.z;
+#if ANDROID_PORT
+            PerformanceProbe.AddWork(ch.ActiveCapCount + _activeSlices.Count);
+#endif
+            for (int a = 0; a < ch.ActiveCapCount; a++)
             {
-                ClothCollider col = _colliders[c];
-                Vector3 axis = col.B - col.A;
-                float t = axis.sqrMagnitude > 1e-8f
-                    ? Mathf.Clamp01(Vector3.Dot(sample - col.A, axis) / axis.sqrMagnitude)
-                    : 0f;
-                Vector3 nearest = col.A + axis * t;
-                Vector3 d = sample - nearest;
+                ClothCollider col = _colliders[ch.ActiveCaps[a]];
+                float ax = col.B.x - col.A.x;
+                float ay = col.B.y - col.A.y;
+                float az = col.B.z - col.A.z;
+                float qx = sx - col.A.x;
+                float qy = sy - col.A.y;
+                float qz = sz - col.A.z;
+                float len2 = ax * ax + ay * ay + az * az;
+                float t = 0f;
+                if (len2 > 1e-8f)
+                {
+                    t = (qx * ax + qy * ay + qz * az) / len2;
+                    if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
+                }
                 // Skirt and coat chains get a wider shell on the legs only: the
                 // panel vertices are offset inside the bone line, so the capsule
                 // has to start pushing before the skin reaches the simulated joint.
@@ -12325,58 +13532,63 @@ namespace MikuPlayerReplacer
                     clearance = ch.Margin;
                 }
                 float radius = col.Radius + clearance;
-                float m2 = d.sqrMagnitude;
+                float dx = qx - ax * t;
+                float dy = qy - ay * t;
+                float dz = qz - az * t;
+                float m2 = dx * dx + dy * dy + dz * dz;
                 if (m2 >= radius * radius)
                 {
                     continue;
                 }
-                float m = Mathf.Sqrt(m2);
-                Vector3 push;
-                if (m > 1e-5f)
+                if (m2 > 1e-10f)
                 {
-                    push = d / m;
+                    float k = radius / Mathf.Sqrt(m2);
+                    sx = sx - dx + dx * k;
+                    sy = sy - dy + dy * k;
+                    sz = sz - dz + dz * k;
                 }
                 else
                 {
                     // Dead centre: push towards the modelled pose, which is
                     // always on the outside of the body.
-                    push = ch.Root.TransformPoint(ch.RestLocal[pointIndex]) - nearest;
-                    push = push.sqrMagnitude > 1e-8f
-                        ? push.normalized
-                        : ch.Root.up;
+                    float nx = col.A.x + ax * t;
+                    float ny = col.A.y + ay * t;
+                    float nz = col.A.z + az * t;
+                    Vector3 push = ch.Root.TransformPoint(ch.RestLocal[pointIndex])
+                        - new Vector3(nx, ny, nz);
+                    if (push.sqrMagnitude > 1e-8f)
+                    {
+                        push = push.normalized;
+                    }
+                    else
+                    {
+                        push = ch.Root.up;
+                    }
+                    sx = nx + push.x * radius;
+                    sy = ny + push.y * radius;
+                    sz = nz + push.z * radius;
                 }
-                sample = nearest + push * radius;
             }
-            for (int e = 0; e < _bodySlices.Count; e++)
+            // Only what SelectSlicesFor kept for this strand and pass; the
+            // per-sample bound test below still applies, because the strand
+            // sphere is coarser than an individual sample.
+            for (int e = 0; e < _activeSlices.Count; e++)
             {
-                BodySlices el = _bodySlices[e];
-                if (!el.Pose.Valid || el.Bound <= 0f)
-                {
-                    continue;
-                }
-                // Arms and legs are optional: the switch leaves the head/torso
-                // colliders alone so hair can still be blocked by the body.
-                if (el.Limb && !_limbCollisionActive)
-                {
-                    continue;
-                }
-                // Skirts and coat panels do not use the arm stacks. The hands
-                // rest inside the skirt at the sides of the thighs, so every
-                // swim stroke drove the hem out with the hand and straight back
-                // into the thigh, and the two colliders fought frame after
-                // frame. Hair and accessories still collide with the arms.
-                if (el.Arm && ch.Cloth)
-                {
-                    continue;
-                }
+                BodySlices el = _activeSlices[e];
                 // Cheap rejection: the stack cannot reach this sample.
-                if ((sample - el.Pose.Origin).sqrMagnitude > el.Bound * el.Bound)
+                float dx = sx - el.Pose.Ox;
+                float dy = sy - el.Pose.Oy;
+                float dz = sz - el.Pose.Oz;
+                float bound = el.Bound;
+                if (dx * dx + dy * dy + dz * dz > bound * bound)
                 {
                     continue;
                 }
+                sample = new Vector3(sx, sy, sz);
                 PushOutOfSlices(ch, pointIndex, el, pad, ref sample);
+                sx = sample.x; sy = sample.y; sz = sample.z;
             }
-            return sample;
+            return new Vector3(sx, sy, sz);
         }
 
         // Push one cloth shell sample out of a body ring stack. Everything is in
@@ -12391,7 +13603,16 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Vector3 local = el.Pose.ToLocal(sample);
+            // Everything below is scalars read straight out of the stack, so the
+            // pose struct is never copied and no Vector3 operator is called.
+            float sx = sample.x, sy = sample.y, sz = sample.z;
+            float ly = el.Pose.W10 * sx + el.Pose.W11 * sy + el.Pose.W12 * sz
+                + el.Pose.W13;
+            float lx = el.Pose.W00 * sx + el.Pose.W01 * sy + el.Pose.W02 * sz
+                + el.Pose.W03;
+            float lz = el.Pose.W20 * sx + el.Pose.W21 * sy + el.Pose.W22 * sz
+                + el.Pose.W23;
+
             float margin = pad;
             if (el.Leg && ch.Cloth)
             {
@@ -12409,45 +13630,56 @@ namespace MikuPlayerReplacer
             }
 
             int count = el.Frames.Length;
+            float step = el.Step;
+            float cap = el.Cap;
             // Slice centres sit half a step inside the measured span, so the
             // first and last half slices are full radius and only the space
             // beyond the span (the caps) fades out.
-            float s = (local.y - el.Y0) / el.Step - 0.5f;
+            float s = (ly - el.Y0) / step - 0.5f;
             float fade = 1f;
             if (s < -0.5f)
             {
-                float d = -(s + 0.5f) * el.Step;
-                if (el.Cap <= 1e-5f || d >= el.Cap)
+                float d = -(s + 0.5f) * step;
+                if (cap <= 1e-5f || d >= cap)
                 {
                     return;
                 }
-                fade = Mathf.Sqrt(1f - (d / el.Cap) * (d / el.Cap));
+                float f = d / cap;
+                fade = Mathf.Sqrt(1f - f * f);
                 s = 0f;
             }
             else if (s > count - 0.5f)
             {
-                float d = (s - (count - 0.5f)) * el.Step;
-                if (el.Cap <= 1e-5f || d >= el.Cap)
+                float d = (s - (count - 0.5f)) * step;
+                if (cap <= 1e-5f || d >= cap)
                 {
                     return;
                 }
-                fade = Mathf.Sqrt(1f - (d / el.Cap) * (d / el.Cap));
+                float f = d / cap;
+                fade = Mathf.Sqrt(1f - f * f);
                 s = count - 1;
             }
-            else
+            else if (s > count - 1f)
             {
-                s = Mathf.Clamp(s, 0f, count - 1f);
+                s = count - 1f;
+            }
+            else if (s < 0f)
+            {
+                s = 0f;
             }
 
-            int k0 = Mathf.Clamp(Mathf.FloorToInt(s), 0, count - 1);
-            int k1 = Mathf.Min(k0 + 1, count - 1);
-            float frac = Mathf.Clamp01(s - k0);
+            int k0 = (int)s;
+            if (k0 > count - 1) k0 = count - 1;
+            int k1 = k0 + 1;
+            if (k1 > count - 1) k1 = count - 1;
+            float frac = s - k0;
+            if (frac < 0f) frac = 0f; else if (frac > 1f) frac = 1f;
             Vector3 f0 = el.Frames[k0];
             Vector3 f1 = el.Frames[k1];
-            float cx = Mathf.Lerp(f0.x, f1.x, frac);
-            float cz = Mathf.Lerp(f0.z, f1.z, frac);
-            float rx = Mathf.Lerp(el.Radii[k0].x, el.Radii[k1].x, frac) * fade;
-            float rz = Mathf.Lerp(el.Radii[k0].y, el.Radii[k1].y, frac) * fade;
+            float cx = f0.x + (f1.x - f0.x) * frac;
+            float cz = f0.z + (f1.z - f0.z) * frac;
+            float rx = (el.Radii[k0].x + (el.Radii[k1].x - el.Radii[k0].x) * frac) * fade;
+            float rz = (el.Radii[k0].y + (el.Radii[k1].y - el.Radii[k0].y) * frac) * fade;
             if (rx <= 1e-4f || rz <= 1e-4f)
             {
                 return;
@@ -12455,8 +13687,8 @@ namespace MikuPlayerReplacer
             rx += margin;
             rz += margin;
 
-            float dx = local.x - cx;
-            float dz = local.z - cz;
+            float dx = lx - cx;
+            float dz = lz - cz;
             float ux = dx / rx;
             float uz = dz / rz;
             float u2 = ux * ux + uz * uz;
@@ -12494,8 +13726,12 @@ namespace MikuPlayerReplacer
                     nz = (ld.z / rz) / lu;
                 }
             }
-            local = new Vector3(cx + nx * rx, local.y, cz + nz * rz);
-            sample = el.Pose.ToWorld(local);
+            float wx = cx + nx * rx;
+            float wz = cz + nz * rz;
+            sample = new Vector3(
+                el.Pose.L00 * wx + el.Pose.L01 * ly + el.Pose.L02 * wz + el.Pose.L03,
+                el.Pose.L10 * wx + el.Pose.L11 * ly + el.Pose.L12 * wz + el.Pose.L13,
+                el.Pose.L20 * wx + el.Pose.L21 * ly + el.Pose.L22 * wz + el.Pose.L23);
         }
 
         // Ocean surface height in world space, cached for the frame. NaN when no
@@ -12540,6 +13776,66 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Rigid-segment constraint, run several times per chain per frame. Written
+        /// with scalar math on purpose: under Il2CppInterop every UnityEngine
+        /// operator and property (Vector3 subtraction, .magnitude, the multiply)
+        /// is a marshalled call of the order of a microsecond, so the idiomatic
+        /// Vector3 form of this loop cost more than the whole collision pass.
+        /// System.Math.Sqrt is a CoreCLR intrinsic and stays in managed code.
+        /// </summary>
+        private static void ConstrainLengths(ClothChain ch, int passes)
+        {
+            Vector3[] pts = ch.Points;
+            float[] lengths = ch.Length;
+            int joints = pts.Length;
+            for (int pass = 0; pass < passes; pass++)
+            {
+                float ax = pts[0].x;
+                float ay = pts[0].y;
+                float az = pts[0].z;
+                for (int i = 1; i < joints; i++)
+                {
+                    Vector3 b = pts[i];
+                    float bx = b.x;
+                    float by = b.y;
+                    float bz = b.z;
+                    float dx = bx - ax;
+                    float dy = by - ay;
+                    float dz = bz - az;
+                    float len = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                    if (len > 1e-5f)
+                    {
+                        float k = lengths[i - 1] / len;
+                        ax += dx * k;
+                        ay += dy * k;
+                        az += dz * k;
+                        pts[i] = new Vector3(ax, ay, az);
+                    }
+                    else
+                    {
+                        ax = bx;
+                        ay = by;
+                        az = bz;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// q * v without the marshalled UnityEngine operator, same numbers.
+        /// </summary>
+        private static Vector3 QuatRotate(Quaternion q, float vx, float vy, float vz)
+        {
+            float tx = 2f * (q.y * vz - q.z * vy);
+            float ty = 2f * (q.z * vx - q.x * vz);
+            float tz = 2f * (q.x * vy - q.y * vx);
+            return new Vector3(
+                vx + q.w * tx + (q.y * tz - q.z * ty),
+                vy + q.w * ty + (q.z * tx - q.x * tz),
+                vz + q.w * tz + (q.x * ty - q.y * tx));
         }
 
         private void SimulateCloth(float dt)
@@ -12679,9 +13975,22 @@ namespace MikuPlayerReplacer
                 // and gravity are all per joint, because a point that has risen above
                 // the water line is dry cloth: it falls with real gravity and the air
                 // hardly slows it, while the submerged part below still floats.
+                // Scalar on purpose, like ConstrainLengths: each Vector3 operator,
+                // .magnitude and Mathf.Sin here is a marshalled call otherwise, and
+                // this loop runs over every joint of every strand every frame. The
+                // per-chain factors are hoisted so the config entries are read once
+                // per strand instead of once per joint.
+                float flowBase = _hairFlow.Value * ch.FlowScale * sway * dt;
+                float gravityBase = ch.GravityScale * sway * dt * dt;
+                float dampScale = ch.DampingScale * dt;
+                float phase = ch.FlowPhase;
                 for (int i = 1; i < joints; i++)
                 {
                     float w = (float)i / (joints - 1);
+                    Vector3 p = ch.Points[i];
+                    float px = p.x;
+                    float py = p.y;
+                    float pz = p.z;
                     float air = 0f;
                     if (surfaceOn)
                     {
@@ -12694,57 +14003,80 @@ namespace MikuPlayerReplacer
                             // A 5 cm band around the waterline so a hem sweeping
                             // through the surface crossfades instead of snapping.
                             const float band = 0.05f;
-                            air = Mathf.Clamp01(
-                                (ch.Points[i].y - (waterY - band)) / (2f * band));
+                            air = (py - (waterY - band)) / (2f * band);
+                            if (air < 0f) air = 0f; else if (air > 1f) air = 1f;
                         }
                     }
-                    float dampValue = Mathf.Lerp(waterDamp, chainAirDamp, air);
-                    float damp = Mathf.Exp(-dampValue * ch.DampingScale * dt);
-                    float dampAlong = Mathf.Exp(-dampValue * ch.DampingScale
-                        * Mathf.Lerp(0.3f, 0.85f, air) * dt);
-                    Vector3 gravity = Vector3.down
-                        * (Mathf.Lerp(waterGravity, chainAirGravity, air)
-                            * ch.GravityScale * sway * dt * dt);
+                    float dampValue = waterDamp + (chainAirDamp - waterDamp) * air;
+                    float damp = (float)Math.Exp(-dampValue * dampScale);
+                    float dampAlong = (float)Math.Exp(
+                        -dampValue * dampScale * (0.3f + 0.55f * air));
+                    float g = gravityBase * (waterGravity + (chainAirGravity - waterGravity) * air);
                     float flowShare = 1f - air;
-                    Vector3 dir = ch.Points[i] - ch.Points[i - 1];
-                    if (dir.sqrMagnitude > 1e-10f)
+
+                    // Segment direction; straight down when the points coincide.
+                    float ox = ch.Points[i - 1].x;
+                    float oy = ch.Points[i - 1].y;
+                    float oz = ch.Points[i - 1].z;
+                    float dx = px - ox;
+                    float dy = py - oy;
+                    float dz = pz - oz;
+                    float dirLen2 = dx * dx + dy * dy + dz * dz;
+                    if (dirLen2 > 1e-10f)
                     {
-                        dir.Normalize();
+                        float inv = 1f / (float)Math.Sqrt(dirLen2);
+                        dx *= inv;
+                        dy *= inv;
+                        dz *= inv;
                     }
                     else
                     {
-                        dir = Vector3.down;
+                        dx = 0f;
+                        dy = -1f;
+                        dz = 0f;
                     }
 
-                    Vector3 vel = ch.Points[i] - ch.Prev[i];
-                    float along = Vector3.Dot(vel, dir);
-                    Vector3 velAcross = vel - dir * along;
-                    vel = dir * (along * dampAlong) + velAcross * damp;
-                    ch.Prev[i] = ch.Points[i];
+                    Vector3 prev = ch.Prev[i];
+                    float vx = px - prev.x;
+                    float vy = py - prev.y;
+                    float vz = pz - prev.z;
+                    float along = vx * dx + vy * dy + vz * dz;
+                    // Along-strand motion keeps more of the frame than the sideways
+                    // part, which is what makes hair slip through the water.
+                    float stepX = dx * (along * dampAlong) + (vx - dx * along) * damp;
+                    float stepY = dy * (along * dampAlong) + (vy - dy * along) * damp - g;
+                    float stepZ = dz * (along * dampAlong) + (vz - dz * along) * damp;
+                    ch.Prev[i] = p;
 
                     // A slow travelling wave down the strand. Each joint is pushed a
                     // little later than the one above it, so the tail ripples instead
                     // of swinging as a single piece; the w^1.5 ramp keeps the scalp end
                     // still. Still water is never quite still, which is why the hair
                     // keeps drifting while the player floats.
-                    float ripple = Mathf.Sqrt(w) * w;
-                    Vector3 flow = new Vector3(
-                        Mathf.Sin(t * 1.1f + ch.FlowPhase - i * 0.55f),
-                        0.5f * Mathf.Sin(t * 0.83f + ch.FlowPhase * 1.7f - i * 0.41f),
-                        0.7f * Mathf.Cos(t * 0.95f + ch.FlowPhase * 1.3f - i * 0.63f))
-                        * (_hairFlow.Value * ch.FlowScale * sway * flowShare * ripple * dt);
-
-                    Vector3 step = vel + gravity + flow;
-                    // Safety net for hard turns and the first frames after a scene load:
-                    // the constraint passes feed corrections back as velocity, and an
-                    // uncapped whip can fling a joint across the screen. 12 cm per frame
-                    // is over 7 m/s at 60 fps, far beyond any swimming motion.
-                    if (step.sqrMagnitude > 0.0144f)
+                    float flowAmp = flowBase * flowShare * ((float)Math.Sqrt(w) * w);
+                    if (flowAmp != 0f)
                     {
-                        step = step.normalized * 0.12f;
+                        stepX += (float)Math.Sin(t * 1.1f + phase - i * 0.55f) * flowAmp;
+                        stepY += 0.5f * (float)Math.Sin(
+                            t * 0.83f + phase * 1.7f - i * 0.41f) * flowAmp;
+                        stepZ += 0.7f * (float)Math.Cos(
+                            t * 0.95f + phase * 1.3f - i * 0.63f) * flowAmp;
                     }
-                    ch.Vel[i] = step;
-                    ch.Points[i] += step;
+
+                    // Safety net for hard turns and the first frames after a scene
+                    // load: the constraint passes feed corrections back as velocity,
+                    // and an uncapped whip can fling a joint across the screen. 12 cm
+                    // per frame is over 7 m/s at 60 fps, far beyond any swim motion.
+                    float stepLen2 = stepX * stepX + stepY * stepY + stepZ * stepZ;
+                    if (stepLen2 > 0.0144f)
+                    {
+                        float k = 0.12f / (float)Math.Sqrt(stepLen2);
+                        stepX *= k;
+                        stepY *= k;
+                        stepZ *= k;
+                    }
+                    ch.Vel[i] = new Vector3(stepX, stepY, stepZ);
+                    ch.Points[i] = new Vector3(px + stepX, py + stepY, pz + stepZ);
                 }
                 ch.Points[0] = ch.Root.TransformPoint(ch.RestLocal[0]);
 
@@ -12800,18 +14132,7 @@ namespace MikuPlayerReplacer
 
                 // Keep the segments rigid. Three passes: with eight joints per tail,
                 // two leave visible kinks when the soft tip is pushed around.
-                for (int pass = 0; pass < 3; pass++)
-                {
-                    for (int i = 1; i < joints; i++)
-                    {
-                        Vector3 d = ch.Points[i] - ch.Points[i - 1];
-                        float len = d.magnitude;
-                        if (len > 1e-5f)
-                        {
-                            ch.Points[i] = ch.Points[i - 1] + d * (ch.Length[i - 1] / len);
-                        }
-                    }
-                }
+                ConstrainLengths(ch, 3);
 
                 // Fringe and sideburns only get a short leash: anything that has
                 // drifted further than MaxLag from the pose the head alone
@@ -12836,6 +14157,15 @@ namespace MikuPlayerReplacer
                 // turns rigidly with the hips because only the lag is clamped.
                 if (ch.Cloth && maxLag > 0f && _skirtLeash != null)
                     maxLag *= Mathf.Max(0f, _skirtLeash.Value);
+                // Both leash branches need every rest joint in world space. The
+                // root matrix is read once and the transform is inlined: a
+                // TransformPoint call per joint is a marshalled call per joint.
+                Matrix4x4 rootM = ch.Light || ch.MaxLag > 0f
+                    ? ch.Root.localToWorldMatrix
+                    : new Matrix4x4();
+                float m00 = rootM.m00, m01 = rootM.m01, m02 = rootM.m02, m03 = rootM.m03;
+                float m10 = rootM.m10, m11 = rootM.m11, m12 = rootM.m12, m13 = rootM.m13;
+                float m20 = rootM.m20, m21 = rootM.m21, m22 = rootM.m22, m23 = rootM.m23;
                 if (ch.Light)
                 {
                     // A light strand is not bent at all: the clamped offset of its
@@ -12847,36 +14177,73 @@ namespace MikuPlayerReplacer
                     // sway 0 the offset is zero and the points land exactly on the
                     // model's own pose.
                     Vector3 rootPos = ch.Points[0];
-                    Vector3 rigidTip = ch.Root.TransformPoint(ch.RestLocal[tip]);
-                    Vector3 delta = ch.Points[tip] - rigidTip;
-                    float mag = delta.magnitude;
+                    Vector3 restTip = ch.RestLocal[tip];
+                    float rx = m00 * restTip.x + m01 * restTip.y + m02 * restTip.z + m03;
+                    float ry = m10 * restTip.x + m11 * restTip.y + m12 * restTip.z + m13;
+                    float rz = m20 * restTip.x + m21 * restTip.y + m22 * restTip.z + m23;
+                    float dx = ch.Points[tip].x - rx;
+                    float dy = ch.Points[tip].y - ry;
+                    float dz = ch.Points[tip].z - rz;
+                    float mag = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
                     if (mag > maxLag)
                     {
-                        delta *= maxLag / mag;
+                        float k = maxLag / mag;
+                        dx *= k;
+                        dy *= k;
+                        dz *= k;
                     }
-                    Vector3 from = rigidTip - rootPos;
-                    Vector3 to = from + delta;
-                    ch.Swing = from.sqrMagnitude > 1e-8f && to.sqrMagnitude > 1e-8f
-                        ? Quaternion.FromToRotation(from.normalized, to.normalized)
-                        : Quaternion.identity;
+                    float fx = rx - rootPos.x;
+                    float fy = ry - rootPos.y;
+                    float fz = rz - rootPos.z;
+                    float tx = fx + dx;
+                    float ty = fy + dy;
+                    float tz = fz + dz;
+                    float fromLen2 = fx * fx + fy * fy + fz * fz;
+                    float toLen2 = tx * tx + ty * ty + tz * tz;
+                    if (fromLen2 > 1e-8f && toLen2 > 1e-8f)
+                    {
+                        float fi = 1f / (float)Math.Sqrt(fromLen2);
+                        float ti = 1f / (float)Math.Sqrt(toLen2);
+                        ch.Swing = Quaternion.FromToRotation(
+                            new Vector3(fx * fi, fy * fi, fz * fi),
+                            new Vector3(tx * ti, ty * ti, tz * ti));
+                    }
+                    else
+                    {
+                        ch.Swing = Quaternion.identity;
+                    }
+                    Quaternion swingRot = ch.Swing;
+                    float px0 = rootPos.x;
+                    float py0 = rootPos.y;
+                    float pz0 = rootPos.z;
                     for (int i = 1; i < joints; i++)
                     {
-                        Vector3 rigid = ch.Root.TransformPoint(ch.RestLocal[i]);
-                        ch.Points[i] = rootPos + ch.Swing * (rigid - rootPos);
+                        Vector3 rest = ch.RestLocal[i];
+                        float gx = m00 * rest.x + m01 * rest.y + m02 * rest.z + m03 - px0;
+                        float gy = m10 * rest.x + m11 * rest.y + m12 * rest.z + m13 - py0;
+                        float gz = m20 * rest.x + m21 * rest.y + m22 * rest.z + m23 - pz0;
+                        Vector3 turned = QuatRotate(swingRot, gx, gy, gz);
+                        ch.Points[i] = new Vector3(px0 + turned.x, py0 + turned.y,
+                            pz0 + turned.z);
                     }
                 }
                 else if (ch.MaxLag > 0f)
                 {
                     for (int i = 1; i < joints; i++)
                     {
-                        Vector3 rigid = ch.Root.TransformPoint(ch.RestLocal[i]);
-                        Vector3 delta = ch.Points[i] - rigid;
-                        float mag = delta.magnitude;
-                        if (mag > maxLag)
+                        Vector3 rest = ch.RestLocal[i];
+                        float rx = m00 * rest.x + m01 * rest.y + m02 * rest.z + m03;
+                        float ry = m10 * rest.x + m11 * rest.y + m12 * rest.z + m13;
+                        float rz = m20 * rest.x + m21 * rest.y + m22 * rest.z + m23;
+                        Vector3 p = ch.Points[i];
+                        float dx = p.x - rx;
+                        float dy = p.y - ry;
+                        float dz = p.z - rz;
+                        float mag2 = dx * dx + dy * dy + dz * dz;
+                        if (mag2 > maxLag * maxLag)
                         {
-                            ch.Points[i] = maxLag > 0f
-                                ? rigid + delta * (maxLag / mag)
-                                : rigid;
+                            float k = maxLag / (float)Math.Sqrt(mag2);
+                            ch.Points[i] = new Vector3(rx + dx * k, ry + dy * k, rz + dz * k);
                         }
                     }
                 }
@@ -12893,7 +14260,18 @@ namespace MikuPlayerReplacer
                 bool collide = !ch.Light && (ch.Skirt ? skirtOn : hairCollide);
                 if (collide && (_colliders.Count > 0 || _bodySlices.Count > 0))
                 {
+#if ANDROID_PORT
+                    // The cloth shell needs every joint's world rotation, which has
+                    // to be read back out of the bones just written. Measured: ~1 ms
+                    // per frame for all 179 joints, so the reads are not the cost -
+                    // the solver and the collision pass are.
+                    long stampShell = PerformanceProbe.Stamp();
                     PrepareShellOffsets(ch);
+                    PerformanceProbe.Add(PerformanceProbe.Shell,
+                        PerformanceProbe.Since(stampShell));
+#else
+                    PrepareShellOffsets(ch);
+#endif
                     // Two rounds: pushing one joint out of a leg pulls its neighbour
                     // back in through the length constraint, and one pass left the
                     // next panel just inside the thigh. Skirt and coat panels get a
@@ -12903,17 +14281,15 @@ namespace MikuPlayerReplacer
                     int rounds = ch.Cloth ? 3 : 2;
                     for (int round = 0; round < rounds; round++)
                     {
+#if ANDROID_PORT
+                        long stampColl = PerformanceProbe.Stamp();
+#endif
                         ResolveClothCollision(ch);
-                        for (int i = 1; i < joints; i++)
-                        {
-                            Vector3 d = ch.Points[i] - ch.Points[i - 1];
-                            float len = d.magnitude;
-                            if (len > 1e-5f)
-                            {
-                                ch.Points[i] = ch.Points[i - 1] +
-                                    d * (ch.Length[i - 1] / len);
-                            }
-                        }
+#if ANDROID_PORT
+                        PerformanceProbe.Add(PerformanceProbe.Coll,
+                            PerformanceProbe.Since(stampColl));
+#endif
+                        ConstrainLengths(ch, 1);
                     }
                     if (ch.Cloth)
                     {
@@ -12924,7 +14300,14 @@ namespace MikuPlayerReplacer
                         // next frame's simulation. Hair does not need this: a few
                         // millimetres deeper into the skull is invisible, whereas
                         // skirt panels clipping through a leg are not.
+#if ANDROID_PORT
+                        long stampColl2 = PerformanceProbe.Stamp();
+#endif
                         ResolveClothCollision(ch);
+#if ANDROID_PORT
+                        PerformanceProbe.Add(PerformanceProbe.Coll,
+                            PerformanceProbe.Since(stampColl2));
+#endif
                     }
                 }
 
@@ -12936,10 +14319,15 @@ namespace MikuPlayerReplacer
                 // tip, where the ringing is visible.
                 for (int i = 1; i < joints; i++)
                 {
-                    float w = (float)i / (joints - 1);
-                    Vector3 corrected = ch.Points[i] - (ch.Prev[i] + ch.Vel[i]);
-                    float keep = Mathf.Lerp(0.25f, 0.04f, w);
-                    ch.Prev[i] = ch.Points[i] - (ch.Vel[i] + corrected * keep);
+                    float keep = 0.25f + (0.04f - 0.25f) * ((float)i / (joints - 1));
+                    Vector3 p = ch.Points[i];
+                    Vector3 v = ch.Vel[i];
+                    Vector3 prev = ch.Prev[i];
+                    float cx = p.x - (prev.x + v.x);
+                    float cy = p.y - (prev.y + v.y);
+                    float cz = p.z - (prev.z + v.z);
+                    ch.Prev[i] = new Vector3(p.x - (v.x + cx * keep),
+                        p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
 
                 // Point the bones along the simulated segments, relative to the pose the
@@ -12994,6 +14382,9 @@ namespace MikuPlayerReplacer
                         ch.HasRoll = true;
                     }
                 }
+#if ANDROID_PORT
+                long stampPose = PerformanceProbe.Stamp();
+#endif
                 for (int i = 0; i < ch.Bones.Length; i++)
                 {
                     Transform b = ch.Bones[i];
@@ -13082,6 +14473,10 @@ namespace MikuPlayerReplacer
                     b.rotation = target * ch.RestAimToBone[i];
                     prevAim = aim;
                 }
+#if ANDROID_PORT
+                PerformanceProbe.Add(PerformanceProbe.Pose,
+                    PerformanceProbe.Since(stampPose));
+#endif
             }
 
             if (_verbose.Value && Time.unscaledTime >= _nextHairLog)
@@ -14619,7 +16014,7 @@ namespace MikuPlayerReplacer
                 q = new Quaternion(-q.x, -q.y, -q.z, -q.w);
             }
             float along = q.x * axis.x + q.y * axis.y + q.z * axis.z;
-            float angle = 2f * Mathf.Atan2(Mathf.Abs(along), q.w) * Mathf.Rad2Deg;
+            float angle = 2f * Mathf.Atan2(Mathf.Abs(along), q.w) * MmsMath.Rad2Deg;
             return along < 0f ? -angle : angle;
         }
 
@@ -14851,6 +16246,51 @@ namespace MikuPlayerReplacer
         {
             Inventory inv = Inventory.main;
             return inv != null && inv.quickSlots != null && inv.quickSlots.heldItem != null;
+        }
+
+        private static Animator _flareAnimator;
+        private Quaternion[] _externalBodyBeforeIk;
+        private int _externalBodyFrame = -1;
+        private float _nextExternalBodyTrace;
+        private int _externalBodyTraceCount;
+        private static int _flareParam = -1;
+
+        /// <summary>
+        /// True while the game's player animator is in the "holding_flare" pose. Nothing
+        /// in vanilla sets it from a quick-slot item; The Prototype sets it while its
+        /// propulsion gloves pull the right hand onto a world IK target. In that state the
+        /// arms are posed by someone else, so MMS must not treat the player as
+        /// empty-handed: the detached heading would turn the body away from the camera
+        /// while the hand stays pinned forward, and borrowing the camera rotation for the
+        /// swim stroke then swings the view.
+        /// </summary>
+        internal static bool HoldingFlareActive()
+        {
+            Player player = Player.main;
+            if (player == null)
+            {
+                return false;
+            }
+            Animator animator = player.playerAnimator;
+            if (animator == null)
+            {
+                return false;
+            }
+            if (!ReferenceEquals(animator, _flareAnimator))
+            {
+                _flareAnimator = animator;
+                _flareParam = -1;
+                AnimatorControllerParameter[] parameters = animator.parameters;
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    if (parameters[i].nameHash == Animator.StringToHash("holding_flare"))
+                    {
+                        _flareParam = parameters[i].nameHash;
+                        break;
+                    }
+                }
+            }
+            return _flareParam != -1 && animator.GetBool(_flareParam);
         }
 
         /// <summary>
@@ -15157,7 +16597,7 @@ namespace MikuPlayerReplacer
                 if (d.sqrMagnitude > 1e-8f)
                 {
                     d.Normalize();
-                    srcArmPitch = Mathf.Asin(d.y) * Mathf.Rad2Deg;
+                    srcArmPitch = Mathf.Asin(d.y) * MmsMath.Rad2Deg;
                 }
             }
             float mdlArmPitch = 0f;
@@ -15167,7 +16607,7 @@ namespace MikuPlayerReplacer
                 if (d.sqrMagnitude > 1e-8f)
                 {
                     d.Normalize();
-                    mdlArmPitch = Mathf.Asin(d.y) * Mathf.Rad2Deg;
+                    mdlArmPitch = Mathf.Asin(d.y) * MmsMath.Rad2Deg;
                 }
             }
             float srcAimLift = 0f;
@@ -15217,7 +16657,7 @@ namespace MikuPlayerReplacer
                     if (d.sqrMagnitude > 1e-8f)
                     {
                         vPitch = Mathf.Asin(Mathf.Clamp(d.normalized.y, -1f, 1f))
-                            * Mathf.Rad2Deg;
+                            * MmsMath.Rad2Deg;
                     }
                 }
                 if (mdlHand != null)
@@ -15304,6 +16744,19 @@ namespace MikuPlayerReplacer
                     target, source);
             }
 
+            // A rig without a 腰 bone (TdaArlvitHiroMikuWater) has its pelvis as
+            // 下半身, a sibling of 上半身 rather than an ancestor. The game still
+            // rotates hips through the swim transition, so without this pair the
+            // pelvis keeps its bind pose while the spine and both thighs take
+            // absolute game rotations: the belly tears apart where its SDEF
+            // vertices bridge 上半身 and 下半身. Drive the pelvis from the same
+            // hips the spine hangs off.
+            if (!boneIndexByName.ContainsKey("hips"))
+            {
+                AddPair(list, sources, bones, depths, boneIndexByName, targetRest,
+                    "lower_body", "hips");
+            }
+
             for (int s = 0; s < 2; s++)
             {
                 string side = s == 0 ? "L" : "R";
@@ -15355,12 +16808,114 @@ namespace MikuPlayerReplacer
             p.Target = bones[targetIndex];
             p.TargetRestRot = targetRest[targetIndex];
             p.Depth = depths[targetIndex];
+            // Snapshotted here so the per-frame loops never have to marshal the
+            // name out of the native Transform; SmrIndex is filled after the sort.
+            p.Name = sb.Bone != null ? sb.Bone.name : sourceName;
+            p.ArmSide = SourceArmSide(p.Name);
+            p.Distal = IsDistalSourceBone(p.Name);
             list.Add(p);
         }
 
         // ------------------------------------------------------------------
         // per-frame retarget
         // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Resolve, once per model, where each pair's source rotation comes from:
+        /// the nearest ancestor that is also a pair's source, or a fixed root.
+        /// The per-frame loop then composes the world rotation out of
+        /// localRotation calls (constant cost) instead of rotation calls (which
+        /// have to rebuild the ancestor chain of a bone the Animator has just
+        /// written, and measured 4 ms per pass when the world loaded and 26 ms
+        /// after three minutes on the phone).
+        /// </summary>
+        private void BuildSourceChains()
+        {
+#if !ANDROID_PORT
+            // PC keeps the direct world reads: a warmed Transform.rotation read
+            // costs a fraction of a microsecond there, and the repo rule is that
+            // the desktop build is not touched.
+            _sourceLocalOk = false;
+            _sourceLocalChecked = true;
+            return;
+#else
+            int n = _pairs.Length;
+            _sourceWorld = new Quaternion[n];
+            Dictionary<Transform, int> index = new Dictionary<Transform, int>(n);
+            for (int i = 0; i < n; i++)
+            {
+                if (_pairs[i].Source != null)
+                {
+                    index[_pairs[i].Source] = i;
+                }
+            }
+            List<Transform> roots = new List<Transform>(4);
+            int worldReads = 0;
+            int outOfOrder = 0;
+            for (int i = 0; i < n; i++)
+            {
+                BonePair p = _pairs[i];
+                int parentPair = -2;
+                int rootIndex = -1;
+                Quaternion rest = Quaternion.identity;
+                Transform t = p.Source != null ? p.Source.parent : null;
+                while (t != null)
+                {
+                    int j;
+                    if (index.TryGetValue(t, out j))
+                    {
+                        parentPair = j;
+                        break;
+                    }
+                    // The top of the chain has no known parent rotation to start
+                    // from, so it becomes a root that is read once per pass.
+                    if (t.parent == null)
+                    {
+                        rootIndex = -1;
+                        for (int r = 0; r < roots.Count; r++)
+                        {
+                            if (ReferenceEquals(roots[r], t))
+                            {
+                                rootIndex = r;
+                                break;
+                            }
+                        }
+                        if (rootIndex < 0)
+                        {
+                            rootIndex = roots.Count;
+                            roots.Add(t);
+                        }
+                        break;
+                    }
+                    rest = t.localRotation * rest;
+                    t = t.parent;
+                }
+                if (parentPair >= 0 && parentPair >= i)
+                {
+                    // The rebuild needs the parent already written this pass. The
+                    // pairs are sorted by target depth, which normally matches the
+                    // source rig; where it does not, keep the world read.
+                    outOfOrder++;
+                    parentPair = -2;
+                }
+                if (parentPair == -2)
+                {
+                    worldReads++;
+                }
+                p.SourceParentPair = parentPair;
+                p.SourceParentRest = rest;
+                p.SourceRootIndex = rootIndex;
+                _pairs[i] = p;
+            }
+            _sourceRoots = roots.ToArray();
+            _sourceRootWorld = new Quaternion[_sourceRoots.Length];
+            _sourceLocalOk = true;
+            _sourceLocalChecked = false;
+            Logger.LogInfo("Retarget source chains: " + n + " bone(s), "
+                + _sourceRoots.Length + " root(s), " + worldReads + " world read(s)"
+                + (outOfOrder > 0 ? ", " + outOfOrder + " out of order" : "") + ".");
+#endif
+        }
 
         public void FrameLate()
         {
@@ -15466,7 +17021,13 @@ namespace MikuPlayerReplacer
                     if (_maleGeo != null && Time.unscaledTime >= _nextBodyCheck)
                     {
                         _nextBodyCheck = Time.unscaledTime + 0.25f;
-                        _maleGeo.GetComponentsInChildren(true, _gameBodyRenderers);
+                        // Refresh, do not append. Without the Clear this added a fresh
+                        // copy of every body renderer four times a second for the whole
+                        // session, and the sweep below - which runs on both passes every
+                        // frame - walked all of them. Each stale entry costs two
+                        // marshalled calls, so the game got slower the longer it ran.
+                        _gameBodyRenderers.Clear();
+                        _gameBodyRenderers.AddRange(_maleGeo.GetComponentsInChildren<Renderer>(true));
                     }
 
                     for (int i = 0; i < _gameBodyRenderers.Count; i++)
@@ -15540,18 +17101,140 @@ namespace MikuPlayerReplacer
                 {
                     return;
                 }
+#if ANDROID_PORT
+                // The window that used to be folded into "delta": everything from
+                // the end of the first pass to here, which includes the game's own
+                // LateUpdate tail (RootMotion FinalIK) between the two hooks.
+                if (_latePass) PerformanceProbe.Split(PerformanceProbe.Gap);
+#endif
 
                 // 1. rotation deltas of the source bones, expressed in their own
                 // skinned-mesh space instead of world space. A world-space delta is
                 // invariant to the body's global orientation, which made the model
                 // ignore the view; mesh-space deltas keep the yaw, and the container
                 // (parented to player_view) adds it back below.
+                //
+                // The pairs share a handful of skinned meshes (body, arms), so the
+                // inverse is computed once per mesh instead of once per bone: under
+                // Il2CppInterop every Transform property read is a marshalled call,
+                // and this loop runs twice a frame (see SmrIndex).
+                for (int s = 0; s < _smrTransforms.Length; s++)
+                {
+                    Transform smr = _smrTransforms[s];
+                    _smrInv[s] = smr != null
+                        ? Quaternion.Inverse(smr.rotation)
+                        : Quaternion.identity;
+                }
+                // Each source world rotation is composed from localRotation calls
+                // in parent-first order (see BuildSourceChains). The handful of
+                // chain roots are read once here; every other bone costs a local
+                // read and a quaternion multiply, and the few chains that could
+                // not be resolved keep their world read.
+                bool localChains = _sourceLocalOk;
+                if (localChains)
+                {
+                    for (int r = 0; r < _sourceRoots.Length; r++)
+                    {
+                        _sourceRootWorld[r] = _sourceRoots[r].rotation;
+                    }
+                }
                 for (int i = 0; i < _pairs.Length; i++)
                 {
                     BonePair p = _pairs[i];
-                    Quaternion smrInv = Quaternion.Inverse(p.SmrTransform.rotation);
-                    _deltas[i] = smrInv * p.Source.rotation * p.SourceRestLocalInverse;
+                    Quaternion srcWorld;
+                    if (localChains && p.SourceParentPair != -2)
+                    {
+                        Quaternion parentWorld = p.SourceParentPair >= 0
+                            ? _sourceWorld[p.SourceParentPair]
+                            : _sourceRootWorld[p.SourceRootIndex];
+                        srcWorld = parentWorld * p.SourceParentRest * p.Source.localRotation;
+                    }
+                    else
+                    {
+                        srcWorld = p.Source.rotation;
+                    }
+                    // The rebuilt-chain cache only exists on the platforms that
+                    // build it (BuildSourceChains returns early on PC, where the
+                    // array is never allocated).
+                    if (localChains)
+                    {
+                        _sourceWorld[i] = srcWorld;
+                    }
+                    _deltas[i] = _smrInv[p.SmrIndex] * srcWorld * p.SourceRestLocalInverse;
                 }
+                // Prototype uses FullBodyBipedIK for a right-hand world target.
+                // Its late solve may also rotate the chest/neck/hips. Those
+                // rotations belong to the native rig's reach compensation, not
+                // the model's swim animation. Keep the body from the early
+                // animation pass, while arms still read the final native pose.
+                if (HoldingFlareActive())
+                {
+                    if (!_latePass)
+                    {
+                        if (_externalBodyBeforeIk == null || _externalBodyBeforeIk.Length != _pairs.Length)
+                            _externalBodyBeforeIk = new Quaternion[_pairs.Length];
+                        Array.Copy(_deltas, _externalBodyBeforeIk, _pairs.Length);
+                        _externalBodyFrame = Time.frameCount;
+                    }
+                    else if (_externalBodyFrame == Time.frameCount && _externalBodyBeforeIk != null
+                        && _externalBodyBeforeIk.Length == _pairs.Length)
+                    {
+                        float maximum = 0f;
+                        string worst = "none";
+                        for (int i = 0; i < _pairs.Length; i++)
+                        {
+                            if (_pairs[i].ArmSide != 0) continue;
+                            float angle = Quaternion.Angle(_deltas[i], _externalBodyBeforeIk[i]);
+                            if (angle > maximum) { maximum = angle; worst = _pairs[i].Target.name; }
+                            _deltas[i] = _externalBodyBeforeIk[i];
+                        }
+                        if (_verbose.Value && _externalBodyTraceCount < 32
+                            && Time.unscaledTime >= _nextExternalBodyTrace)
+                        {
+                            _nextExternalBodyTrace = Time.unscaledTime + 0.5f;
+                            _externalBodyTraceCount++;
+                            Logger.LogInfo("External grip pre/post IK body: maxDelta="
+                                + maximum.ToString("F1") + " bone=" + worst
+                                + " frame=" + Time.frameCount);
+                        }
+                    }
+                }
+                else _externalBodyFrame = -1;
+                if (localChains && !_sourceLocalChecked)
+                {
+                    // One-shot proof that the rebuilt chain reproduces Unity's own
+                    // world rotation. Mirrored bones and animated in-between bones
+                    // are the two ways it could not; if this ever trips, the loop
+                    // goes back to world reads for the rest of the session.
+                    _sourceLocalChecked = true;
+                    float worst = 0f;
+                    string worstName = null;
+                    for (int i = 0; i < _pairs.Length; i++)
+                    {
+                        BonePair p = _pairs[i];
+                        if (p.SourceParentPair == -2)
+                        {
+                            continue;
+                        }
+                        float error = Quaternion.Angle(_sourceWorld[i], p.Source.rotation);
+                        if (error > worst)
+                        {
+                            worst = error;
+                            worstName = p.Name;
+                        }
+                    }
+                    Logger.LogInfo("Retarget local-chain check: worst "
+                        + worst.ToString("F3") + " deg (" + worstName + ").");
+                    if (worst > 0.5f)
+                    {
+                        _sourceLocalOk = false;
+                        Logger.LogWarning(
+                            "Retarget: source chain mismatch, using world reads.");
+                    }
+                }
+#if ANDROID_PORT
+                if (_latePass) PerformanceProbe.Split(PerformanceProbe.Delta);
+#endif
 
                 // Abrupt-switch detector. The held-item and cinematic triggers in
                 // UpdatePoseState cover the known cases; this catches everything
@@ -15583,8 +17266,8 @@ namespace MikuPlayerReplacer
                                 {
                                     continue;
                                 }
-                                string boneName = _pairs[i].Source.name;
-                                if (IsDistalSourceBone(boneName))
+                                string boneName = _pairs[i].Name;
+                                if (_pairs[i].Distal)
                                 {
                                     continue;
                                 }
@@ -15660,7 +17343,7 @@ namespace MikuPlayerReplacer
                         }
                         for (int i = 0; i < _pairs.Length; i++)
                         {
-                            _poseFromRot[i] = AdaptiveMode() && SourceArmSide(_pairs[i].Source.name) != 0
+                            _poseFromRot[i] = AdaptiveMode() && _pairs[i].ArmSide != 0
                                 ? _pairs[i].Target.rotation
                                 : _lastBaseValid && _lastBaseRot != null
                                 && _lastBaseRot.Length == _pairs.Length
@@ -15676,6 +17359,19 @@ namespace MikuPlayerReplacer
                 }
                 Quaternion containerRot = _container.rotation;
 
+                // Remember the base pose (what the retarget wrote, before the head
+                // look and the arm IK are applied) as the starting point for the
+                // next crossfade. The late pass runs last, so its snapshot is the
+                // one that survives the frame. It is recorded from the value just
+                // written: reading it back out of the Transform would be one more
+                // marshalled call per bone per pass.
+                if (_lastBaseRot == null || _lastBaseRot.Length != _pairs.Length)
+                {
+                    _lastBaseRot = new Quaternion[_pairs.Length];
+                }
+                // Adaptive IK shares the body's crossfade; otherwise hands jump to
+                // a live grip while the chest is still turning.
+                int gripSkip = AdaptiveMode() ? 0 : _poseGripSide;
                 for (int i = 0; i < _pairs.Length; i++)
                 {
                     BonePair p = _pairs[i];
@@ -15688,35 +17384,23 @@ namespace MikuPlayerReplacer
                     // reason: they grip the vanilla tool, and crossfading them
                     // from the captured pose pulls the hands off the tool for
                     // the whole fade. The body still gets the eased transition.
-                    // Adaptive IK shares the body's crossfade; otherwise hands
-                    // jump to a live grip while the chest is still turning.
-                    int gripSkip = AdaptiveMode() ? 0 : _poseGripSide;
                     bool blendThis = poseBlend && (_poseFreeSide == 0
-                        || SourceArmSide(p.Source.name) != _poseFreeSide)
+                        || p.ArmSide != _poseFreeSide)
                         && (gripSkip == 0
                         || (gripSkip == 3
-                            ? SourceArmSide(p.Source.name) == 0
-                            : SourceArmSide(p.Source.name) != gripSkip));
+                            ? p.ArmSide == 0
+                            : p.ArmSide != gripSkip));
                     if (blendThis)
                     {
                         targetRot = Quaternion.Slerp(_poseFromRot[i], targetRot, poseK);
                     }
                     p.Target.rotation = targetRot;
-                }
-
-                // Remember the base pose (what the retarget wrote, before the head
-                // look and the arm IK are applied) as the starting point for the
-                // next crossfade. The late pass runs last, so its snapshot is the
-                // one that survives the frame.
-                if (_lastBaseRot == null || _lastBaseRot.Length != _pairs.Length)
-                {
-                    _lastBaseRot = new Quaternion[_pairs.Length];
-                }
-                for (int i = 0; i < _pairs.Length; i++)
-                {
-                    _lastBaseRot[i] = _pairs[i].Target.rotation;
+                    _lastBaseRot[i] = targetRot;
                 }
                 _lastBaseValid = true;
+#if ANDROID_PORT
+                if (_latePass) PerformanceProbe.Split(PerformanceProbe.Write);
+#endif
 
                 if (_headSourceBone != null && _headBone != null)
                 {
@@ -15758,6 +17442,9 @@ namespace MikuPlayerReplacer
                 // pose, after the head alignment so the body is not shifted.
                 ApplyHeadLook();
                 ApplyFirstPersonHeadLook();
+#if ANDROID_PORT
+                if (_latePass) PerformanceProbe.Split(PerformanceProbe.Head);
+#endif
 
                 // Where the retargeted hand sits relative to the game hand; only a
                 // diagnostic now that Model mode does not bend the arm at all.
@@ -16104,7 +17791,18 @@ namespace MikuPlayerReplacer
                 // FinalIK; stepping the simulation twice would double the speed.
                 if (_latePass)
                 {
+#if ANDROID_PORT
+                    PerformanceProbe.Split(PerformanceProbe.Held);
+#endif
+                    // The hands are final here (every solver above has run), so the
+                    // wrist roll they carry can be spread over the forearm with the
+                    // model's own MMD twist group.
+                    ApplyWristTwist(_armRest[0]);
+                    ApplyWristTwist(_armRest[1]);
                     SimulateCloth(Time.deltaTime);
+#if ANDROID_PORT
+                    PerformanceProbe.Split(PerformanceProbe.Cloth);
+#endif
                 }
 
                 // Third/second-person camera. Runs after everything else that could touch
@@ -16125,7 +17823,13 @@ namespace MikuPlayerReplacer
                 // view offset is in effect. During the blend into or out of first
                 // person the camera still passes through the head, so the test keeps
                 // running while the offset is small.
-                if (_latePass) UpdateFirstPersonVisibility();
+                if (_latePass)
+                {
+                    UpdateFirstPersonVisibility();
+#if ANDROID_PORT
+                    PerformanceProbe.Split(PerformanceProbe.View);
+#endif
+                }
             }
             catch (Exception e)
             {
@@ -16155,6 +17859,13 @@ namespace MikuPlayerReplacer
             if (_headRenderer.shadowCastingMode != want)
             {
                 _headRenderer.shadowCastingMode = want;
+                if (_verbose.Value)
+                {
+                    // Only on change, so this stays a record of the culling state
+                    // for first/third person without logging every frame.
+                    Logger.LogInfo("First-person culling: head "
+                        + (hidden ? "hidden" : "visible") + ".");
+                }
             }
 
             // The twintails live in their own renderer: they can stay visible (and
@@ -16254,6 +17965,12 @@ namespace MikuPlayerReplacer
                 // Nested call (or a leftover restore): leave the other one alone.
                 return;
             }
+            if (HoldingFlareActive())
+            {
+                // The arms are posed by another mod's IK; the pose the camera would be
+                // swapped for is not the one on screen.
+                return;
+            }
             if (!_camMoved || _viewApplied != 2 || _viewBlend <= 0.0001f)
             {
                 return;
@@ -16328,6 +18045,15 @@ namespace MikuPlayerReplacer
             }
             if (_faceDetach <= 0.05f || _viewApplied != 1)
             {
+                return;
+            }
+            if (HoldingFlareActive())
+            {
+                // The Prototype's gloves hold the right hand on a world IK target and
+                // flag the body as "holding_flare". Turning the camera to the model
+                // heading in that pose makes the stroke read from a heading the arms do
+                // not follow, and the view visibly swings while swimming with a grabbed
+                // object. Leave the camera alone until the grab is released.
                 return;
             }
             Camera cam = Camera.main;
@@ -16675,7 +18401,8 @@ namespace MikuPlayerReplacer
                 && player != null
                 && player.motorMode != Player.MotorMode.Vehicle
                 && !_viewCinematic
-                && !HoldingItem();
+                && !HoldingItem()
+                && !HoldingFlareActive();
             if (want)
             {
                 PDA pda = player.GetPDA();
@@ -16704,7 +18431,7 @@ namespace MikuPlayerReplacer
                 f.y = 0f;
                 if (f.sqrMagnitude > 1e-6f)
                 {
-                    _modelYaw = Mathf.Atan2(f.x, f.z) * Mathf.Rad2Deg;
+                    _modelYaw = Mathf.Atan2(f.x, f.z) * MmsMath.Rad2Deg;
                 }
                 _moveDirValid = false;
                 _modelYawValid = true;
@@ -16734,11 +18461,11 @@ namespace MikuPlayerReplacer
                         _moveDir.Normalize();
                     }
                 }
-                float target = Mathf.Atan2(_moveDir.x, _moveDir.z) * Mathf.Rad2Deg;
+                float target = Mathf.Atan2(_moveDir.x, _moveDir.z) * MmsMath.Rad2Deg;
                 float err = Mathf.Abs(Mathf.DeltaAngle(_modelYaw, target));
                 // Ease-out follow, capped so a 180 degree turn still takes a beat.
                 float step = Mathf.Min(err * (1f - Mathf.Exp(-dt / 0.08f)), 900f * dt);
-                _modelYaw = Mathf.MoveTowardsAngle(_modelYaw, target, step);
+                _modelYaw = MmsMath.MoveTowardsAngle(_modelYaw, target, step);
             }
 
             // Bank and skid. A swimmer who changes heading does not pivot on the
@@ -16835,13 +18562,42 @@ namespace MikuPlayerReplacer
             }
         }
 
+        /// <summary>Camera view: 0 first person, 1 shoulder, 2 second person.</summary>
+        internal int CameraViewMode
+        {
+            get { return _viewMode; }
+        }
+
+        /// <summary>
+        /// Advances first person -> shoulder -> second person. Shared by the F5
+        /// key, the Android two-finger hold and the PDA page button.
+        /// </summary>
+        internal void CycleCameraView()
+        {
+            _viewMode = (_viewMode + 1) % 3;
+            Logger.LogInfo("Camera view: " + ViewName(_viewMode));
+#if ANDROID_PORT
+            if (_cameraView != null)
+            {
+                _cameraView.Value = _viewMode;
+                _configDirty = true;
+                SaveConfigIfDirty();
+            }
+#endif
+        }
+
         private void UpdateViewCamera()
         {
+#if !ANDROID_PORT
+            // The mobile build runs the Input System package with the legacy
+            // UnityEngine.Input backend disabled: any Input.* call throws
+            // InvalidOperationException there. Android cycles the view from the
+            // PDA button or the two-finger hold instead.
             if (Input.GetKeyDown(KeyCode.F5))
             {
-                _viewMode = (_viewMode + 1) % 3;
-                Logger.LogInfo("Camera view: " + ViewName(_viewMode));
+                CycleCameraView();
             }
+#endif
 
             Camera cam = Camera.main;
             if (cam == null)
@@ -16875,11 +18631,15 @@ namespace MikuPlayerReplacer
             int want = allowed ? _viewMode : 0;
 
             // Numpad adjusts the shoulder camera while it is actually on screen.
+            // Keyboard only: Android has no legacy Input backend (see the F5 note
+            // above), so the shoulder offset is tuned from the config there.
+#if !ANDROID_PORT
             if (allowed && _viewApplied == 1 && _viewBlend > 0.5f
                 && !MmsConsole.IsOpen)
             {
                 AdjustShoulderCamera();
             }
+#endif
 
             // Switch modes through first person: fade the current offset out, then fade
             // the new one in. Without the detour a third <-> second person switch would
@@ -16898,6 +18658,15 @@ namespace MikuPlayerReplacer
                     want != 0 ? 1f : 0f, Time.deltaTime / 0.25f);
             }
 
+#if ANDROID_PORT
+            if (_viewApplied != _loggedViewApplied)
+            {
+                // One line per transition, so the camera path can be checked from
+                // the log (the PDA button and the touch gesture both land here).
+                _loggedViewApplied = _viewApplied;
+                Logger.LogInfo("Camera view applied: " + ViewName(_viewApplied));
+            }
+#endif
             if (_viewBlend <= 0.0001f)
             {
                 // Whatever we wrote to the camera has to be undone by hand once the view
@@ -17277,28 +19046,63 @@ namespace MikuPlayerReplacer
     /// model follows last frame's arm pose while the held tool is drawn at this
     /// frame's, so pitching the view slides the item out of the hand.
     /// </summary>
+#if !ANDROID_PORT
     [DefaultExecutionOrder(32000)]
+#endif
     internal sealed class LateRetargetHost : MonoBehaviour
     {
+#if !ANDROID_PORT
+        // One cached instance so the removal in OnDisable matches the add.
+        // (Android drives the same pass from the URP render loop instead; see
+        // AndroidLateHook.cs - a Scriptable Render Pipeline never fires
+        // Camera.onPreCull.)
+        private static Camera.CameraCallback s_preCull;
+
+        private static Camera.CameraCallback PreCullCallback
+        {
+            get
+            {
+                if (s_preCull == null)
+                {
+                    s_preCull = MmsDelegates.CameraCallback(OnPreCull);
+                }
+                return s_preCull;
+            }
+        }
+
+        private static void OnPreCull(Camera camera)
+        {
+            MikuPlayerReplacerPlugin.ProtectFirstPersonCamera(camera);
+        }
+#endif
+
         private void OnEnable()
         {
-            Camera.onPreCull += MikuPlayerReplacerPlugin.ProtectFirstPersonCamera;
+#if !ANDROID_PORT
+            Camera.onPreCull += PreCullCallback;
+#endif
         }
 
         private void OnDisable()
         {
-            Camera.onPreCull -= MikuPlayerReplacerPlugin.ProtectFirstPersonCamera;
+#if !ANDROID_PORT
+            Camera.onPreCull -= PreCullCallback;
+#endif
         }
 
         private void LateUpdate()
         {
+#if !ANDROID_PORT
             MikuPlayerReplacerPlugin.PumpLate();
+#endif
         }
     }
 
     // Remove the previous render-frame carry before game Update/animation can
     // use the item. The carry is rebuilt from the authored pose each late pass.
+#if !ANDROID_PORT
     [DefaultExecutionOrder(-32000)]
+#endif
     internal sealed class AdaptiveItemRestoreHost : MonoBehaviour
     {
         private void Update() { MikuPlayerReplacerPlugin.RestoreAdaptiveItemForFrame(); }
@@ -17503,10 +19307,19 @@ namespace MikuPlayerReplacer
             try
             {
                 float weight = MikuPlayerReplacerPlugin.ViewAnimSuppression();
-                if (weight <= 0.001f || arms == null)
+                if (weight <= 0.001f || arms == null || MikuPlayerReplacerPlugin.HoldingFlareActive())
                 {
                     return;
                 }
+#if ANDROID_PORT
+                // IL2CPP interop exposes the private field as a native property;
+                // managed reflection cannot see it.
+                if (_cachedArms != arms || _cachedAnimator == null)
+                {
+                    _cachedArms = arms;
+                    _cachedAnimator = arms.animator;
+                }
+#else
                 if (!_animatorFieldLooked)
                 {
                     _animatorFieldLooked = true;
@@ -17519,6 +19332,7 @@ namespace MikuPlayerReplacer
                     _cachedAnimator = _animatorField != null
                         ? _animatorField.GetValue(arms) as Animator : null;
                 }
+#endif
                 Animator animator = _cachedAnimator;
                 if (animator == null || !animator.isActiveAndEnabled)
                 {

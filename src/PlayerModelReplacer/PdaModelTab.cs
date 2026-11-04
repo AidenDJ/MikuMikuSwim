@@ -27,6 +27,28 @@ namespace MikuPlayerReplacer
 
         internal static List<PDATab> GetRegularTabs()
         {
+#if ANDROID_PORT
+            // The interop assembly exposes the native field as a property, so the
+            // managed reflection path is unnecessary (and would return null).
+            try
+            {
+                Il2CppSystem.Collections.Generic.List<PDATab> native = uGUI_PDA.regularTabs;
+                if (native == null)
+                {
+                    return null;
+                }
+                List<PDATab> copy = new List<PDATab>(native.Count);
+                for (int i = 0; i < native.Count; i++)
+                {
+                    copy.Add(native[i]);
+                }
+                return copy;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+#else
             try
             {
                 return RegularTabs != null ? RegularTabs.GetValue(null) as List<PDATab> : null;
@@ -35,10 +57,18 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+#endif
         }
 
+        /// <summary>The live native tab table; used by Attach to register the page.</summary>
         internal static Dictionary<PDATab, uGUI_PDATab> GetTabs(uGUI_PDA pda)
         {
+#if ANDROID_PORT
+            // Callers on Android use uGUI_PDA.tabs directly (the native table must
+            // be mutated, not a copy). Enumerating it needs the generated
+            // enumerator, so no copy is produced here.
+            return null;
+#else
             try
             {
                 return Tabs != null ? Tabs.GetValue(pda) as Dictionary<PDATab, uGUI_PDATab> : null;
@@ -47,10 +77,31 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+#endif
         }
 
         internal static List<PDATab> GetCurrentTabs(uGUI_PDA pda)
         {
+#if ANDROID_PORT
+            try
+            {
+                Il2CppSystem.Collections.Generic.List<PDATab> native = pda.currentTabs;
+                if (native == null)
+                {
+                    return null;
+                }
+                List<PDATab> copy = new List<PDATab>(native.Count);
+                for (int i = 0; i < native.Count; i++)
+                {
+                    copy.Add(native[i]);
+                }
+                return copy;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+#else
             try
             {
                 return CurrentTabs != null ? CurrentTabs.GetValue(pda) as List<PDATab> : null;
@@ -59,10 +110,31 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+#endif
         }
 
         internal static List<string> GetToolbarTooltips(uGUI_PDA pda)
         {
+#if ANDROID_PORT
+            try
+            {
+                Il2CppSystem.Collections.Generic.List<string> native = pda.toolbarTooltips;
+                if (native == null)
+                {
+                    return null;
+                }
+                List<string> copy = new List<string>(native.Count);
+                for (int i = 0; i < native.Count; i++)
+                {
+                    copy.Add(native[i]);
+                }
+                return copy;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+#else
             try
             {
                 return ToolbarTooltips != null
@@ -73,6 +145,23 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+#endif
+        }
+
+        /// <summary>Replaces the game's tab list, converting on IL2CPP builds.</summary>
+        internal static void SetTabs(uGUI_PDA pda, List<PDATab> tabs)
+        {
+#if ANDROID_PORT
+            Il2CppSystem.Collections.Generic.List<PDATab> native =
+                new Il2CppSystem.Collections.Generic.List<PDATab>();
+            for (int i = 0; i < tabs.Count; i++)
+            {
+                native.Add(tabs[i]);
+            }
+            pda.SetTabs(native);
+#else
+            pda.SetTabs(tabs);
+#endif
         }
     }
 
@@ -110,7 +199,7 @@ namespace MikuPlayerReplacer
         {
             get
             {
-                if (_tabIcon == null)
+                if (_tabIcon == null || _iconTex == null || _tabIcon.texture == null)
                 {
                     BuildTabIcon();
                 }
@@ -361,8 +450,38 @@ namespace MikuPlayerReplacer
     // ------------------------------------------------------------------
     internal sealed class PdaModelTab : uGUI_PDATab
     {
-        internal const PDATab Tab = (PDATab)8;
+        // Vanilla Subnautica uses 0..7 for its own pages, so 8 is the first free
+        // value. It is only a starting point: another mod may claim it, and two
+        // mods sharing one value means whichever registers second overwrites the
+        // other's page in uGUI_PDA.tabs. Attach bumps this to the next free value
+        // before registering, and the toolbar icon/tooltip patches below derive
+        // the sprite name from whatever value ends up in use.
+        internal static PDATab Tab = (PDATab)8;
+
+        /// <summary>SpriteManager name for this tab. The game asks for
+        /// "Tab" + PDATab.ToString(), and Nautilus lets other mods give an enum
+        /// value a name: with The Prototype installed, 8 is registered as
+        /// "ProtoTransmissionEntry", so the game looks up
+        /// "TabProtoTransmissionEntry" instead of "Tab8". Match it exactly.</summary>
+        internal static string SpriteName
+        {
+            get { return "Tab" + Tab.ToString(); }
+        }
+#if ANDROID_PORT
+        // The URP renderer that draws the game filters geometry by layer, and on
+        // this device the PDA preview came back as an empty texture while the
+        // same camera's clear colour filled it - the model was being dropped
+        // before it reached the frame. Layer 31 is not one the renderer lets
+        // through, so the doll is drawn on the Default layer instead, which the
+        // whole world is drawn on and therefore certainly passes. That layer is
+        // also seen by the player's camera, so the preview copy stands far below
+        // the map on a stage of its own (PreviewStage) where no view can reach
+        // it; the worn model keeps its own layer and is never moved.
+        internal const int PreviewLayer = 0;
+        internal static readonly Vector3 PreviewStage = new Vector3(0f, -10000f, 0f);
+#else
         internal const int PreviewLayer = 31;
+#endif
 
         // The SetTabs patch only injects the extra toolbar entry while this is
         // true. It stays false until both the SetTabs and Initialize patches
@@ -398,6 +517,10 @@ namespace MikuPlayerReplacer
         private Toggle _tgLimbCollision;
         private Toggle _tgShowHair;
         private Toggle _tgMutePlayer;
+#if ANDROID_PORT
+        private Button _viewModeButton;
+        private Text _viewModeText;
+#endif
         private Slider _slFringe;
         private Slider _slStiffness;
         private Slider _slGravity;
@@ -456,12 +579,40 @@ namespace MikuPlayerReplacer
         private RenderTexture _rt;
         private float _rtAspect = -1f;
         private Light _light;
+#if ANDROID_PORT
+        // The pipeline draws the preview camera itself (see the engine branch in
+        // TickPreview); these track the one frame it is enabled for and the
+        // finger gesture over the preview.
+        private bool _previewFramePending;
+        private Canvas _uiCanvas;
+        private readonly Vector2[] _touchPoints = new Vector2[4];
+        private bool _gestureLive;
+        private int _gestureFingers;
+        private Vector2 _gestureLast;
+        private float _gesturePinch;
+        private float _gestureStarted;
+        private Vector2 _gestureOrigin;
+        private float _tapTime = -1f;
+        private float _nextGestureLog;
+        internal static int PreviewProbeCount;
+        private bool _previewRectLogged;
+#endif
 
         // The preview is a static T-pose, so it only needs to be re-rendered
         // when something actually changed: the model, the camera orbit/zoom/pan,
         // or the material visibility. The worn model fallback is animated and
         // still renders every frame.
         private bool _previewDirty = true;
+#if ANDROID_PORT
+        // Draws keep going until this moment after every open and every model
+        // switch. The first frames can land in the texture before the model's
+        // hierarchy is active or before its textures are attached, and the page
+        // then sat on that frame (empty, or a magenta error material) until the
+        // player happened to rotate the model. Seconds, not frames: the fix is
+        // what the pipeline does once the assets are ready, not a count-down.
+        private const float PreviewWarmupSeconds = 2f;
+        private float _previewWarmupUntil;
+#endif
         private int _lastRenderPreviewGen = -1;
         private float _lastRenderYaw;
         private float _lastRenderPitch;
@@ -530,14 +681,41 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
+#if ANDROID_PORT
+            // The native table has to be mutated in place, so use it directly.
+            Il2CppSystem.Collections.Generic.Dictionary<PDATab, uGUI_PDATab> tabs = pdaUi.tabs;
+            List<PDATab> known = new List<PDATab>();
+            if (tabs != null)
+            {
+                foreach (Il2CppSystem.Collections.Generic.KeyValuePair<PDATab, uGUI_PDATab> pair in tabs)
+                {
+                    known.Add(pair.Key);
+                }
+            }
+#else
             Dictionary<PDATab, uGUI_PDATab> tabs = PdaReflection.GetTabs(pdaUi);
+            List<PDATab> known = tabs != null ? new List<PDATab>(tabs.Keys) : new List<PDATab>();
+#endif
             if (tabs == null)
             {
                 return false;
             }
-            if (tabs.ContainsKey(Tab))
+            // Another mod may already own the value we were going to use. Take the
+            // next free one instead of silently opening its page under our label;
+            // if the page already registered there is ours, this is the second
+            // Initialize on the same instance and there is nothing left to do.
+            uGUI_PDATab occupant;
+            if (tabs.TryGetValue(Tab, out occupant))
             {
-                return true;
+                if (occupant is PdaModelTab)
+                {
+                    return true;
+                }
+                EnsureFreeTab(known);
+                if (tabs.ContainsKey(Tab))
+                {
+                    return false;
+                }
             }
 
             Transform parent = pdaUi.tabLog.transform.parent;
@@ -546,11 +724,11 @@ namespace MikuPlayerReplacer
                 return false;
             }
 
-            GameObject go = new GameObject("PdaModelTab", typeof(RectTransform));
+            GameObject go = MmsObjects.NewRectObject("PdaModelTab");
             go.layer = pdaUi.tabLog.gameObject.layer;
-            RectTransform rt = (RectTransform)go.transform;
+            RectTransform rt = MmsObjects.AsRect(go.transform);
             rt.SetParent(parent, false);
-            RectTransform source = pdaUi.tabLog.transform as RectTransform;
+            RectTransform source = MmsObjects.AsRect(pdaUi.tabLog.transform);
             if (source != null)
             {
                 rt.anchorMin = source.anchorMin;
@@ -582,7 +760,7 @@ namespace MikuPlayerReplacer
                 {
                     List<PDATab> withModel = new List<PDATab>(regular);
                     withModel.Add(Tab);
-                    pdaUi.SetTabs(withModel);
+                    PdaReflection.SetTabs(pdaUi, withModel);
                 }
             }
             catch (Exception)
@@ -596,6 +774,27 @@ namespace MikuPlayerReplacer
             return true;
         }
 
+        /// <summary>Moves Tab to the first value no other mod registered, keeping
+        /// 8 as the floor. Called before the page is registered.</summary>
+        private static void EnsureFreeTab(List<PDATab> known)
+        {
+            if (known == null || !known.Contains(Tab))
+            {
+                return;
+            }
+
+            int value = 8;
+            for (int i = 0; i < known.Count; i++)
+            {
+                int current = (int)known[i];
+                if (current >= value)
+                {
+                    value = current + 1;
+                }
+            }
+            Tab = (PDATab)value;
+        }
+
         /// <summary>Used when Attach throws: rebuild the toolbar without the model
         /// tab so uGUI_PDA's own indexing stays consistent.</summary>
         internal static void Fallback(uGUI_PDA pdaUi)
@@ -607,7 +806,7 @@ namespace MikuPlayerReplacer
                 {
                     return;
                 }
-                pdaUi.SetTabs(new List<PDATab>(regular));
+                PdaReflection.SetTabs(pdaUi, new List<PDATab>(regular));
             }
             catch (Exception)
             {
@@ -621,6 +820,24 @@ namespace MikuPlayerReplacer
             _pdaUi = pdaUi;
             _group = group;
             _font = MikuPlayerReplacerPlugin.UiFont;
+#if ANDROID_PORT
+            if (_font == null)
+            {
+                // The dynamic OS font may be unavailable; the game's own localized
+                // font already carries CJK glyphs.
+                try
+                {
+                    Text gameText = pdaUi.GetComponentInChildren<Text>(true);
+                    if (gameText != null)
+                    {
+                        _font = gameText.font;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+#endif
             if (_font == null)
             {
                 try
@@ -632,7 +849,17 @@ namespace MikuPlayerReplacer
                     _font = null;
                 }
             }
-            _root = transform as RectTransform;
+            _root = MmsObjects.AsRect(transform);
+#if ANDROID_PORT
+            try
+            {
+                _uiCanvas = _root.GetComponentInParent<Canvas>();
+            }
+            catch (Exception)
+            {
+                _uiCanvas = null;
+            }
+#endif
             ApplyPageRect();
             BuildUi();
             Show(false);
@@ -652,7 +879,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            RectTransform parentRt = _root.parent as RectTransform;
+            RectTransform parentRt = MmsObjects.AsRect(_root.parent);
             if (parentRt == null)
             {
                 return;
@@ -672,7 +899,7 @@ namespace MikuPlayerReplacer
                 {
                     // The toolbar's own rect field is private; its transform is the
                     // same object.
-                    toolbarRt = _pdaUi.toolbar.transform as RectTransform;
+                    toolbarRt = MmsObjects.AsRect(_pdaUi.toolbar.transform);
                 }
             }
             catch (Exception)
@@ -685,13 +912,199 @@ namespace MikuPlayerReplacer
                 toolbarRt.GetWorldCorners(corners);
                 float toolbarBottom = parentRt.InverseTransformPoint(corners[0]).y;
                 float gap = parentRt.rect.yMax - toolbarBottom;
+#if ANDROID_PORT
+                // The phone canvas is a world-space one: GetWorldCorners and
+                // InverseTransformPoint come back as zeros or wild numbers there,
+                // so the corner gap above is useless. The toolbar is an ordinary
+                // child of the page's own parent, though, so its rect, pivot and
+                // anchored position - all of which read correctly - give its
+                // bottom edge in parent units directly. Assuming the toolbar sat
+                // at the parent's top edge was what left the page overlapping it.
+                Rect barRect = toolbarRt.rect;
+                float barHeight = barRect.height;
+                float anchorY = parentRt.rect.height
+                    * (toolbarRt.anchorMin.y - parentRt.pivot.y);
+                float barBottom = anchorY + toolbarRt.anchoredPosition.y
+                    - toolbarRt.pivot.y * barHeight;
+                float barInset = parentRt.rect.yMax - barBottom;
+                if (barInset > 0f && barInset < parentRt.rect.height * 0.5f)
+                {
+                    top = barInset + 12f;
+                }
+                else if (barHeight > 1f)
+                {
+                    top = barHeight + 40f;
+                }
+                top = Mathf.Clamp(top, 12f, parentRt.rect.height * 0.35f);
+                LogInfo("PDA page fit: parent "
+                    + parentRt.rect.width.ToString("F0") + "x"
+                    + parentRt.rect.height.ToString("F0") + ", toolbar bar "
+                    + barHeight.ToString("F0") + " at pos "
+                    + Fmt(toolbarRt.anchoredPosition, "F0")
+                    + " pivot " + Fmt(toolbarRt.pivot, "F2")
+                    + " anchors " + Fmt(toolbarRt.anchorMin, "F2")
+                    + "-" + Fmt(toolbarRt.anchorMax, "F2")
+                    + ", bar bottom " + barBottom.ToString("F0")
+                    + ", top inset " + top.ToString("F0") + ".");
+#else
                 if (gap > 0f && gap < parentRt.rect.height * 0.5f)
                 {
                     top = gap + 12f;
                 }
+#endif
             }
             _root.offsetMax = new Vector2(-24f, -top);
         }
+
+#if ANDROID_PORT
+        private bool _metricsLogged;
+
+        private static void LogInfo(string message)
+        {
+            BepInEx.Logging.Logger.CreateLogSource("MMS").LogInfo(message);
+        }
+
+        private static void LogWarning(string message)
+        {
+            BepInEx.Logging.Logger.CreateLogSource("MMS").LogWarning(message);
+        }
+
+        /// <summary>
+        /// One measurement of the page against the game's own PDA controls. The
+        /// page was laid out with PC-sized rows, and a row that is legible with a
+        /// mouse can be under a fingertip on the phone; this line says by how much
+        /// before any size is changed, instead of guessing.
+        /// </summary>
+        private void LogPdaMetrics()
+        {
+            if (_metricsLogged)
+            {
+                return;
+            }
+            _metricsLogged = true;
+            try
+            {
+                string page = _root != null
+                    ? _root.rect.width.ToString("F0") + "x" + _root.rect.height.ToString("F0")
+                    : "?";
+                Canvas canvas = _uiCanvas;
+                string scale = "?";
+                string reference = "?";
+                if (canvas != null)
+                {
+                    scale = canvas.scaleFactor.ToString("F2");
+                    CanvasScaler scaler = canvas.GetComponent<CanvasScaler>();
+                    if (scaler != null)
+                    {
+                        reference = scaler.referenceResolution.x.ToString("F0") + "x"
+                            + scaler.referenceResolution.y.ToString("F0");
+                    }
+                }
+                string toolbar = "none";
+                try
+                {
+                    if (_pdaUi != null && _pdaUi.toolbar != null)
+                    {
+                        Transform bar = _pdaUi.toolbar.transform;
+                        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                        for (int i = 0; i < bar.childCount && i < 4; i++)
+                        {
+                            RectTransform rt = MmsObjects.AsRect(bar.GetChild(i));
+                            if (rt == null)
+                            {
+                                continue;
+                            }
+                            sb.Append(' ').Append(rt.name).Append('=')
+                                .Append(rt.rect.width.ToString("F0")).Append('x')
+                                .Append(rt.rect.height.ToString("F0"));
+                        }
+                        if (sb.Length > 0)
+                        {
+                            toolbar = sb.ToString();
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                }
+                // Where the preview sits on the phone screen, so a test can put a
+                // finger on it without a screenshot. The canvas is not a plain
+                // overlay, so this goes through the camera uGUI itself would use.
+                string preview = "none";
+                try
+                {
+                    if (_previewImage != null)
+                    {
+                        Vector3[] box = new Vector3[4];
+                        _previewImage.rectTransform.GetWorldCorners(box);
+                        Camera uiCamera = UiEventCamera();
+                        Vector2 min = ScreenPointOf(uiCamera, box[0]);
+                        Vector2 max = ScreenPointOf(uiCamera, box[2]);
+                        preview = "(" + min.x.ToString("F0") + "," + min.y.ToString("F0")
+                            + ")-(" + max.x.ToString("F0") + "," + max.y.ToString("F0")
+                            // Raw world corners and the rect's own size: a frame
+                            // that maps to (0,0) either has no size yet or is not
+                            // where the event camera is looking.
+                            + ") world " + box[0].ToString("F2") + "/"
+                            + box[2].ToString("F2") + " scale "
+                            + _previewImage.rectTransform.lossyScale.ToString("F2");
+                    }
+                }
+                catch (Exception)
+                {
+                }
+                // Which canvas this page landed in, and what uGUI projects with:
+                // a wrong camera here maps the frame to (0,0) and makes every hit
+                // test answer "outside", which looks exactly like a page nobody
+                // can touch.
+                string canvasInfo = "none";
+                try
+                {
+                    if (_uiCanvas != null)
+                    {
+                        Camera eventCam = UiEventCamera();
+                        canvasInfo = _uiCanvas.renderMode.ToString()
+                            + " worldCamera=" + (_uiCanvas.worldCamera != null
+                                ? _uiCanvas.worldCamera.name : "none")
+                            + " eventCamera=" + (eventCam != null ? eventCam.name : "none")
+                            + " mainCamera=" + (Camera.main != null ? "yes" : "none");
+                    }
+                }
+                catch (Exception)
+                {
+                }
+                LogInfo("PDA metrics: screen " + Screen.width + "x" + Screen.height
+                    + ", canvas scale " + scale + ", reference " + reference
+                    + ", page " + page + ", preview " + preview
+                    + ", toolbar " + toolbar + ".");
+                LogInfo("PDA canvas: " + canvasInfo + ".");
+                try
+                {
+                    // The layer table and the player camera's mask: the preview
+                    // has to live on a layer the render pipeline accepts and the
+                    // world camera does not draw.
+                    System.Text.StringBuilder layers = new System.Text.StringBuilder();
+                    for (int i = 0; i < 32; i++)
+                    {
+                        layers.Append(' ').Append(i).Append('=')
+                            .Append(LayerMask.LayerToName(i) ?? "-");
+                    }
+                    Camera mainCam = Camera.main;
+                    LogInfo("PDA layers:" + layers + "; player camera mask 0x"
+                        + (mainCam != null ? mainCam.cullingMask.ToString("X8") : "?")
+                        + ", preview layer " + PreviewLayer + ".");
+                }
+                catch (Exception e)
+                {
+                    LogWarning("PDA layer dump failed: " + e.Message);
+                }
+            }
+            catch (Exception e)
+            {
+                LogWarning("PDA metrics failed: " + e.Message);
+            }
+        }
+#endif
 
         public override void Open()
         {
@@ -705,6 +1118,9 @@ namespace MikuPlayerReplacer
             Show(true);
             EnsureRig();
             _previewDirty = true;
+#if ANDROID_PORT
+            _previewRectLogged = false;
+#endif
             MikuPlayerReplacerPlugin p = Plugin;
             _lastGeneration = !ReferenceEquals(p, null) ? p.BuildGeneration : -1;
             _lastModelId = !ReferenceEquals(p, null) ? p.ActiveModelId : null;
@@ -722,18 +1138,28 @@ namespace MikuPlayerReplacer
             BuildModelList();
             BuildMaterialList();
             UpdateStatus();
+#if ANDROID_PORT
+            LogPdaMetrics();
+            _previewWarmupUntil = Time.unscaledTime + PreviewWarmupSeconds;
+#endif
         }
 
         public override void Close()
         {
             _open = false;
             Show(false);
+#if ANDROID_PORT
+            ReleasePreviewFrame();
+#endif
         }
 
         public override void OnClosePDA()
         {
             _open = false;
             Show(false);
+#if ANDROID_PORT
+            ReleasePreviewFrame();
+#endif
             MikuPlayerReplacerPlugin p = Plugin;
             if (!ReferenceEquals(p, null))
             {
@@ -771,6 +1197,16 @@ namespace MikuPlayerReplacer
 
         internal void HostLateUpdate()
         {
+#if ANDROID_PORT
+            // The pipeline drew the preview camera after last frame's LateUpdate;
+            // put the renderers back and turn the camera off before this frame's
+            // render, and read what actually landed in the texture.
+            if (_previewFramePending)
+            {
+                ReleasePreviewFrame();
+                ProbePreviewTexture();
+            }
+#endif
             if (!IsShowing)
             {
                 return;
@@ -786,6 +1222,12 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+
+#if ANDROID_PORT
+            // The camera view can change from the two-finger hold while the
+            // page is open; keep the button label in step.
+            RefreshViewButton();
+#endif
 
             if (p.BuildGeneration != _lastGeneration || p.ActiveModelId != _lastModelId ||
                 p.PreviewGeneration != _lastPreviewGeneration)
@@ -836,6 +1278,15 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+#if ANDROID_PORT
+            LogPreviewRectOnce();
+            // Fingers over the preview: one drags to orbit, two pinch to zoom and
+            // slide to pan. It runs here rather than through uGUI's drag handlers
+            // because an injected managed component cannot implement uGUI's
+            // interfaces on IL2CPP - that is why the preview did not move at all
+            // on the phone.
+            HandlePreviewTouch();
+#endif
 
             // Keep the render texture at the frame's aspect. The rect is only
             // laid out once the page has been shown, so this can happen on the
@@ -850,6 +1301,27 @@ namespace MikuPlayerReplacer
             // drawn when the model, the camera or a visibility toggle changed.
             // The worn model fallback still animates, so it keeps rendering.
             bool standalone = p.PreviewBuilt;
+#if ANDROID_PORT
+            // Every probe reads back one frame, so every probe frame has to draw.
+            if (PreviewProbeCount > 0)
+            {
+                _previewDirty = true;
+            }
+            // The first frames of a freshly built preview can be drawn before the
+            // model's hierarchy is active, and the pipeline still clears the
+            // texture for them: the page then sat on an empty (probe: magenta)
+            // frame until the player happened to rotate the model. Draw a few
+            // more frames after every build and after every open so the texture
+            // is left on a real one.
+            if (p.PreviewGeneration != _lastRenderPreviewGen)
+            {
+                _previewWarmupUntil = Time.unscaledTime + PreviewWarmupSeconds;
+            }
+            if (Time.unscaledTime < _previewWarmupUntil)
+            {
+                _previewDirty = true;
+            }
+#endif
             bool needsRender = _previewDirty || !standalone ||
                 p.PreviewGeneration != _lastRenderPreviewGen ||
                 _orbitYaw != _lastRenderYaw || _orbitPitch != _lastRenderPitch ||
@@ -892,8 +1364,385 @@ namespace MikuPlayerReplacer
                     _camera != null && _camera.enabled,
                     _previewImage != null ? _previewImage.color : Color.clear));
             }
+#if ANDROID_PORT
+            // URP draws nothing for Camera.Render(), so hand the frame to the
+            // pipeline: the rig is set up here, the camera is enabled for this
+            // frame only and the engine renders it after LateUpdate. The next
+            // HostLateUpdate turns it off again and puts the renderers back.
+            p.PreviewEngineDriven = true;
+            try
+            {
+                p.TickPreview(_camera, _light, _orbitYaw, _orbitPitch, _zoom, _panX, _panY);
+            }
+            finally
+            {
+                p.PreviewEngineDriven = false;
+            }
+            if (_camera.enabled)
+            {
+                _previewFramePending = true;
+            }
+#else
             p.TickPreview(_camera, _light, _orbitYaw, _orbitPitch, _zoom, _panX, _panY);
+#endif
         }
+
+#if ANDROID_PORT
+        /// <summary>
+        /// Turns the preview camera off and restores the renderers the engine
+        /// frame left on the preview layer. Safe to call when nothing is pending.
+        /// </summary>
+        private void ReleasePreviewFrame()
+        {
+            if (!_previewFramePending)
+            {
+                return;
+            }
+            _previewFramePending = false;
+            if (_camera != null)
+            {
+                _camera.enabled = false;
+            }
+            MikuPlayerReplacerPlugin p = Plugin;
+            if (!ReferenceEquals(p, null))
+            {
+                p.EndPreviewFrame();
+            }
+        }
+
+        /// <summary>
+        /// Turns the fingers over the preview into camera moves. A phone has one
+        /// pointer and no wheel, so the PC gesture (left drag orbits, wheel zooms,
+        /// right drag pans) cannot be reproduced; the touch equivalent is one
+        /// finger to orbit, two to pinch-zoom and slide-pan, and a double tap to
+        /// frame the model again.
+        /// </summary>
+        private void HandlePreviewTouch()
+        {
+            int fingers = AndroidInput.Touches(_touchPoints);
+            if (fingers == 0)
+            {
+                EndGesture();
+                return;
+            }
+            if (!_gestureLive)
+            {
+                // A gesture belongs to the preview only if it starts over it;
+                // touches on the lists next to it must stay with the lists.
+                if (!InPreview(_touchPoints[0]))
+                {
+                    return;
+                }
+                _gestureLive = true;
+                _gestureFingers = fingers;
+                _gestureLast = _touchPoints[0];
+                _gestureOrigin = _touchPoints[0];
+                _gestureStarted = Time.unscaledTime;
+                if (fingers >= 2)
+                {
+                    _gesturePinch = ScreenspaceDistance(_touchPoints[0], _touchPoints[1]);
+                    // Pan is measured on the midpoint; starting from the first
+                    // finger would jump by half the pinch spread on frame one.
+                    _gestureLast = (_touchPoints[0] + _touchPoints[1]) * 0.5f;
+                }
+                else
+                {
+                    _gesturePinch = 0f;
+                }
+                return;
+            }
+            if (fingers >= 2 && _gestureFingers < 2)
+            {
+                // A second finger joined an orbit: continue as a pinch instead of
+                // orbiting with the first finger while the other one is ignored.
+                _gestureFingers = 2;
+                _gesturePinch = ScreenspaceDistance(_touchPoints[0], _touchPoints[1]);
+                _gestureLast = (_touchPoints[0] + _touchPoints[1]) * 0.5f;
+                return;
+            }
+            if (_gestureFingers >= 2)
+            {
+                if (fingers < 2)
+                {
+                    // A pinch that loses a finger must not turn into an orbit
+                    // with a jump; the rest of the gesture is ignored.
+                    EndGesture();
+                    return;
+                }
+                float pinch = ScreenspaceDistance(_touchPoints[0], _touchPoints[1]);
+                if (_gesturePinch > 1f && pinch > 1f)
+                {
+                    // Fingers apart = closer look. OnPreviewScroll takes wheel
+                    // notches, so pass the log ratio instead of a fixed step.
+                    OnPreviewScroll(Mathf.Log(_gesturePinch / pinch) / Mathf.Log(0.9f));
+                }
+                _gesturePinch = pinch;
+                Vector2 centroid = (_touchPoints[0] + _touchPoints[1]) * 0.5f;
+                OnPreviewPan(centroid - _gestureLast);
+                _gestureLast = centroid;
+                NoteGesture("pinch", fingers);
+                return;
+            }
+            Vector2 delta = _touchPoints[0] - _gestureLast;
+            if (delta.x != 0f || delta.y != 0f)
+            {
+                OnPreviewDrag(delta);
+                _gestureLast = _touchPoints[0];
+                NoteGesture("orbit", fingers);
+            }
+        }
+
+        /// <summary>
+        /// One throttled line per gesture while the preview probe is armed: the
+        /// only way to tell a gesture that never reached the page from one that
+        /// did and produced no visible change.
+        /// </summary>
+        private void NoteGesture(string kind, int fingers)
+        {
+            if (PreviewProbeCount <= 0 || Time.unscaledTime < _nextGestureLog)
+            {
+                return;
+            }
+            _nextGestureLog = Time.unscaledTime + 0.5f;
+            LogInfo("Preview gesture: " + kind + " fingers=" + fingers
+                + " yaw=" + _orbitYaw.ToString("F1")
+                + " pitch=" + _orbitPitch.ToString("F1")
+                + " zoom=" + _zoom.ToString("F2")
+                + " pan=" + _panX.ToString("F0") + "," + _panY.ToString("F0") + ".");
+        }
+
+        /// <summary>
+        /// The preview's place on the phone screen, measured once the page has
+        /// been laid out. The metrics line runs while the page is being opened,
+        /// before the canvas has laid the frame out, so its numbers were all
+        /// zero and a test could not find the frame.
+        /// </summary>
+        private void LogPreviewRectOnce()
+        {
+            if (_previewRectLogged || _previewImage == null)
+            {
+                return;
+            }
+            try
+            {
+                Rect rect = _previewImage.rectTransform.rect;
+                if (rect.width < 1f || rect.height < 1f)
+                {
+                    return;
+                }
+                Vector3[] box = new Vector3[4];
+                _previewImage.rectTransform.GetWorldCorners(box);
+                Camera uiCamera = UiEventCamera();
+                Vector2 min = ScreenPointOf(uiCamera, box[0]);
+                Vector2 max = ScreenPointOf(uiCamera, box[2]);
+                _previewRectLogged = true;
+                LogInfo("PDA preview rect: screen (" + min.x.ToString("F0") + ","
+                    + min.y.ToString("F0") + ")-(" + max.x.ToString("F0") + ","
+                    + max.y.ToString("F0") + ") size " + rect.width.ToString("F0")
+                    + "x" + rect.height.ToString("F0") + " world "
+                    + box[0].ToString("F2") + " / " + box[2].ToString("F2") + ".");
+            }
+            catch (Exception e)
+            {
+                LogWarning("PDA UI probe failed: " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// World point to screen pixels. Goes through the camera directly: the
+        /// RectTransformUtility overload answered (0,0) for this world-space
+        /// canvas, which is also why the automated swipe had no target.
+        /// </summary>
+        /// <summary>Vector formatting for the log. The interop Vector2 only
+        /// carries a ToString(format, provider) overload.</summary>
+        private static string Fmt(Vector2 v, string format)
+        {
+            return "(" + v.x.ToString(format) + "," + v.y.ToString(format) + ")";
+        }
+
+        private static Vector2 ScreenPointOf(Camera cam, Vector3 world)
+        {
+            if (cam != null)
+            {
+                Vector3 p = cam.WorldToScreenPoint(world);
+                return new Vector2(p.x, p.y);
+            }
+            return new Vector2(world.x, world.y);
+        }
+
+        /// <summary>Ends the current gesture and notices a double tap, which
+        /// re-frames the model: the phone equivalent of a "reset view" button.</summary>
+        private void EndGesture()
+        {
+            if (!_gestureLive)
+            {
+                return;
+            }
+            _gestureLive = false;
+            bool tap = _gestureFingers == 1
+                && Time.unscaledTime - _gestureStarted < 0.3f
+                && ScreenspaceDistance(_touchPoints[0], _gestureOrigin) < 24f;
+            // _touchPoints holds the last positions seen with a finger down; the
+            // finger that just lifted is still there, so the distance above is
+            // the movement of the whole touch.
+            if (!tap)
+            {
+                _tapTime = -1f;
+                return;
+            }
+            if (_tapTime >= 0f && Time.unscaledTime - _tapTime < 0.4f)
+            {
+                _tapTime = -1f;
+                ResetPreviewView();
+                _previewDirty = true;
+                NoteGesture("reset", 1);
+            }
+            else
+            {
+                _tapTime = Time.unscaledTime;
+            }
+        }
+
+        /// <summary>
+        /// Reads the preview texture back and reports how much of it is opaque.
+        /// The pixels are data, not a picture: a preview that renders nothing and
+        /// one that renders a model off-frame look identical in a log otherwise.
+        /// Runs only when the page asks for it (debug file), because the readback
+        /// stalls the GPU for a frame.
+        /// </summary>
+        private void ProbePreviewTexture()
+        {
+            if (PreviewProbeCount <= 0 || _rt == null || !_rt.IsCreated())
+            {
+                return;
+            }
+            PreviewProbeCount--;
+            RenderTexture previous = RenderTexture.active;
+            Texture2D read = null;
+            try
+            {
+                int w = _rt.width;
+                int h = _rt.height;
+                RenderTexture.active = _rt;
+                read = new Texture2D(w, h, TextureFormat.RGBA32, false);
+                read.ReadPixels(new Rect(0f, 0f, w, h), 0, 0);
+                read.Apply();
+                int stepX = Mathf.Max(1, w / 48);
+                int stepY = Mathf.Max(1, h / 27);
+                int lit = 0;
+                int samples = 0;
+                float maxAlpha = 0f;
+                float sumR = 0f;
+                float sumG = 0f;
+                float sumB = 0f;
+                for (int y = 0; y < h; y += stepY)
+                {
+                    for (int x = 0; x < w; x += stepX)
+                    {
+                        Color c = read.GetPixel(x, y);
+                        samples++;
+                        if (c.a > maxAlpha)
+                        {
+                            maxAlpha = c.a;
+                        }
+                        if (c.a > 0.05f)
+                        {
+                            lit++;
+                            sumR += c.r;
+                            sumG += c.g;
+                            sumB += c.b;
+                        }
+                    }
+                }
+                Color corner = read.GetPixel(2, h - 3);
+                LogInfo("Preview texture: " + w + "x" + h
+                    + ", corner (" + corner.r.ToString("F2") + ","
+                    + corner.g.ToString("F2") + "," + corner.b.ToString("F2") + ","
+                    + corner.a.ToString("F2") + ")"
+                    + ", lit " + lit + "/" + samples + " sample(s)"
+                    + (lit > 0
+                        ? " (" + (lit * 100 / Mathf.Max(1, samples)) + "%), mean ("
+                            + (sumR / lit).ToString("F2") + ","
+                            + (sumG / lit).ToString("F2") + ","
+                            + (sumB / lit).ToString("F2") + ")"
+                        : "")
+                    + ", max alpha " + maxAlpha.ToString("F2")
+                    + ", camera at "
+                    + (_camera != null ? _camera.transform.position.ToString("F2") : "?")
+                    + ", preview built " + (Plugin != null && Plugin.PreviewBuilt) + ".");
+            }
+            catch (Exception e)
+            {
+                LogWarning("Preview texture probe failed: " + e.Message);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                if (read != null)
+                {
+                    Destroy(read);
+                }
+            }
+        }
+
+        /// <summary>Plain scalar distance: the interop Vector2 has no static
+        /// Distance, and a marshalled call per frame is wasted work anyway.</summary>
+        private static float ScreenspaceDistance(Vector2 a, Vector2 b)
+        {
+            float dx = a.x - b.x;
+            float dy = a.y - b.y;
+            return (float)Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private bool InPreview(Vector2 screenPoint)
+        {
+            if (_previewImage == null || !_previewImage.gameObject.activeInHierarchy)
+            {
+                return false;
+            }
+            return RectTransformUtility.RectangleContainsScreenPoint(
+                _previewImage.rectTransform, screenPoint, UiEventCamera());
+        }
+
+        /// <summary>
+        /// The camera uGUI itself uses to turn a screen point into a point on
+        /// this page's canvas. The page lives in the game's PDA canvas, which is
+        /// not a plain overlay one; passing the wrong camera here makes every
+        /// hit test answer "outside" and is how the preview ended up with no
+        /// gestures at all on the phone.
+        /// </summary>
+        private Camera UiEventCamera()
+        {
+            Canvas canvas = _uiCanvas;
+            if (canvas == null)
+            {
+                return null;
+            }
+            try
+            {
+                GraphicRaycaster raycaster = canvas.GetComponent<GraphicRaycaster>();
+                if (raycaster != null)
+                {
+                    return raycaster.eventCamera;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            try
+            {
+                if (canvas.renderMode == RenderMode.ScreenSpaceOverlay)
+                {
+                    return null;
+                }
+                return canvas.worldCamera != null ? canvas.worldCamera : Camera.main;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+#endif
 
         private void UpdateStatus()
         {
@@ -963,11 +1812,21 @@ namespace MikuPlayerReplacer
             GameObject lightGo = new GameObject("MikuPdaPreviewLight");
             lightGo.hideFlags = HideFlags.HideAndDontSave;
             _light = lightGo.AddComponent<Light>();
-            _light.type = LightType.Directional;
             _light.color = new Color(1f, 0.97f, 0.94f, 1f);
-            _light.intensity = 1.1f;
             _light.shadows = LightShadows.None;
             _light.cullingMask = 1 << PreviewLayer;
+#if ANDROID_PORT
+            // The preview is drawn on the Default layer, which the sun already
+            // lights everywhere; a directional key light on that layer would
+            // brighten the whole sea from the stage. A bright point light beside
+            // the preview camera reaches the doll and nothing else.
+            _light.type = LightType.Point;
+            _light.range = 15f;
+            _light.intensity = 1.5f;
+#else
+            _light.type = LightType.Directional;
+            _light.intensity = 1.1f;
+#endif
             _light.enabled = false;
         }
 
@@ -1061,41 +1920,44 @@ namespace MikuPlayerReplacer
             left.anchorMax = new Vector2(0f, 1f);
             left.pivot = new Vector2(0f, 0.5f);
             left.offsetMin = new Vector2(0f, 0f);
-            left.offsetMax = new Vector2(300f, 0f);
+            // Model names are long and the row text is bigger on a phone, so the
+            // list column takes the extra width there.
+            left.offsetMax = new Vector2(ListColumnWidth, 0f);
             NewImage(left, PanelColor);
 
             NewHeader(left, UiText.T("模型列表", "Models"), 0f);
             ScrollRect modelScroll = NewScroll(left, "ModelScroll", out _modelContent);
-            RectTransform modelRt = (RectTransform)modelScroll.transform;
-            Stretch(modelRt, 0f, 40f, 0f, 40f);
+            RectTransform modelRt = MmsObjects.AsRect(modelScroll.transform);
+            float buttonH = TouchRow(30f);
+            Stretch(modelRt, 0f, Mathf.Max(40f, 8f + buttonH), 0f, 40f);
 
             // Clicking a model only preloads it into the T-pose preview; this
             // button is what actually puts it on the character.
             Button apply = NewButton(left, UiText.T("应用模型", "Apply model"),
-                AccentColor, 16);
-            RectTransform applyRt = (RectTransform)apply.transform;
+                AccentColor, TouchFont(16));
+            RectTransform applyRt = MmsObjects.AsRect(apply.transform);
             applyRt.anchorMin = new Vector2(0f, 0f);
             applyRt.anchorMax = new Vector2(1f, 0f);
             applyRt.pivot = new Vector2(0.5f, 0f);
-            applyRt.offsetMin = new Vector2(152f, 4f);
-            applyRt.offsetMax = new Vector2(-4f, 34f);
-            apply.onClick.AddListener(OnApplyClicked);
+            applyRt.offsetMin = new Vector2(ListColumnWidth * 0.5f + 2f, 4f);
+            applyRt.offsetMax = new Vector2(-4f, 4f + buttonH);
+            apply.onClick.AddListener(MmsDelegates.Act(OnApplyClicked));
 
             Button refresh = NewButton(left, UiText.T("刷新列表", "Refresh list"),
-                RowColor, 16);
-            RectTransform refreshRt = (RectTransform)refresh.transform;
+                RowColor, TouchFont(16));
+            RectTransform refreshRt = MmsObjects.AsRect(refresh.transform);
             refreshRt.anchorMin = new Vector2(0f, 0f);
             refreshRt.anchorMax = new Vector2(1f, 0f);
             refreshRt.pivot = new Vector2(0.5f, 0f);
             refreshRt.offsetMin = new Vector2(4f, 4f);
-            refreshRt.offsetMax = new Vector2(-152f, 34f);
-            refresh.onClick.AddListener(OnRefreshClicked);
+            refreshRt.offsetMax = new Vector2(-(ListColumnWidth * 0.5f + 2f), 4f + buttonH);
+            refresh.onClick.AddListener(MmsDelegates.Act(OnRefreshClicked));
 
             // Right column.
             RectTransform right = NewRect("RightColumn", _root);
             right.anchorMin = new Vector2(0f, 0f);
             right.anchorMax = new Vector2(1f, 1f);
-            right.offsetMin = new Vector2(312f, 0f);
+            right.offsetMin = new Vector2(ListColumnWidth + 12f, 0f);
             right.offsetMax = new Vector2(0f, 0f);
 
             RectTransform previewArea = NewRect("PreviewArea", right);
@@ -1103,9 +1965,17 @@ namespace MikuPlayerReplacer
             previewArea.anchorMax = new Vector2(1f, 1f);
             previewArea.offsetMin = Vector2.zero;
             previewArea.offsetMax = Vector2.zero;
+#if ANDROID_PORT
+            // There is no wheel and no right button on a phone, so the hint has to
+            // name the gestures the page actually listens for.
+            NewHeader(previewArea,
+                UiText.T("预览（单指旋转 · 双指缩放/平移 · 双击复位）",
+                    "Preview (drag: rotate, pinch: zoom/pan, double-tap: reset)"), 0f);
+#else
             NewHeader(previewArea,
                 UiText.T("预览（拖动旋转 · 滚轮缩放 · 右键平移）",
                     "Preview (drag: rotate, wheel: zoom, right-drag: pan)"), 0f);
+#endif
 
             RectTransform frame = NewRect("Frame", previewArea);
             Stretch(frame, 0f, 0f, 0f, 34f);
@@ -1153,17 +2023,23 @@ namespace MikuPlayerReplacer
 
             NewHeader(parts, UiText.T("部位隐藏（按材质）", "Parts (hide by material)"), 0f);
             Button showAll = NewButton(parts, UiText.T("全部显示", "Show all"),
-                RowColor, 15);
-            RectTransform showAllRt = (RectTransform)showAll.transform;
+                RowColor, TouchFont(15));
+            RectTransform showAllRt = MmsObjects.AsRect(showAll.transform);
             showAllRt.anchorMin = new Vector2(1f, 1f);
             showAllRt.anchorMax = new Vector2(1f, 1f);
             showAllRt.pivot = new Vector2(1f, 1f);
             showAllRt.anchoredPosition = new Vector2(-4f, -2f);
+#if ANDROID_PORT
+            showAllRt.sizeDelta = new Vector2(UiText.English ? 132f : 100f,
+                TouchRow(26f));
+#else
             showAllRt.sizeDelta = new Vector2(84f, 26f);
-            showAll.onClick.AddListener(OnShowAllClicked);
+#endif
+            showAll.onClick.AddListener(MmsDelegates.Act(OnShowAllClicked));
 
             ScrollRect matScroll = NewScroll(parts, "PartScroll", out _materialContent);
-            Stretch((RectTransform)matScroll.transform, 4f, 4f, 4f, 36f);
+            Stretch(MmsObjects.AsRect(matScroll.transform), 4f, 4f, 4f,
+                TouchRow(26f) + 10f);
 
             RectTransform tune = NewRect("Tune", bottom);
             tune.anchorMin = new Vector2(0.5f, 0f);
@@ -1175,7 +2051,7 @@ namespace MikuPlayerReplacer
                 "Tuning (applies instantly)"), 0f);
 
             ScrollRect tuneScroll = NewScroll(tune, "TuneScroll", out _tuneContent);
-            Stretch((RectTransform)tuneScroll.transform, 4f, 4f, 4f, 36f);
+            Stretch(MmsObjects.AsRect(tuneScroll.transform), 4f, 4f, 4f, 36f);
 
             BuildTunables();
             _uiEnglish = UiText.English;
@@ -1227,8 +2103,8 @@ namespace MikuPlayerReplacer
         {
             RectTransform header = NewRect("Section", parent);
             LayoutElement le = header.gameObject.AddComponent<LayoutElement>();
-            le.preferredHeight = 30f;
-            le.minHeight = 30f;
+            le.preferredHeight = TouchRow(30f);
+            le.minHeight = TouchRow(30f);
 
             Image image = header.gameObject.AddComponent<Image>();
             image.sprite = PdaUiAssets.White;
@@ -1237,16 +2113,17 @@ namespace MikuPlayerReplacer
             Button button = header.gameObject.AddComponent<Button>();
             button.targetGraphic = image;
 
-            Text titleText = NewText(header, title, 17, TextColor, TextAnchor.MiddleLeft);
+            Text titleText = NewText(header, title, TouchFont(17), TextColor,
+                TextAnchor.MiddleLeft);
             Stretch(titleText.rectTransform, 10f, 0f, 76f, 0f);
-            Text state = NewText(header, SectionStateLabel(expanded), 14, DimColor,
-                TextAnchor.MiddleRight);
+            Text state = NewText(header, SectionStateLabel(expanded), TouchFont(14),
+                DimColor, TextAnchor.MiddleRight);
             Stretch(state.rectTransform, 10f, 0f, 10f, 0f);
 
             TuneSection section = new TuneSection();
             section.State = state;
             section.Expanded = expanded;
-            button.onClick.AddListener(delegate { SetSectionExpanded(section, !section.Expanded); });
+            button.onClick.AddListener(MmsDelegates.Act(() => SetSectionExpanded(section, !section.Expanded)));
             return section;
         }
 
@@ -1284,7 +2161,7 @@ namespace MikuPlayerReplacer
             if (section.Rows.Count > 0 && section.Rows[0] != null)
             {
                 LayoutRebuilder.MarkLayoutForRebuild(
-                    (RectTransform)section.Rows[0].transform.parent);
+                    MmsObjects.AsRect(section.Rows[0].transform.parent));
             }
         }
 
@@ -1386,6 +2263,34 @@ namespace MikuPlayerReplacer
             AddRow(surface, _slAirDamping.gameObject);
 
             TuneSection view = NewSection(_tuneContent, UiText.T("视角", "View"), false);
+#if ANDROID_PORT
+            // Camera view cycle. A button rather than a key binding: the PDA is
+            // the page every touch install can reach (Android also has the
+            // two-finger hold, but that one is easy to forget). The PC build
+            // keeps its F5 key and gets no extra row.
+            _viewModeButton = NewButton(_tuneContent,
+                CameraViewLabel(p.CameraViewMode), RowColor, 16);
+            LayoutElement viewLe = _viewModeButton.gameObject.AddComponent<LayoutElement>();
+            viewLe.preferredHeight = 32f;
+            viewLe.minHeight = 32f;
+            _viewModeText = _viewModeButton.GetComponentInChildren<Text>();
+            _viewModeButton.onClick.AddListener(MmsDelegates.Act(OnCycleCameraView));
+            AddRow(view, _viewModeButton.gameObject);
+
+            // The three-finger hold is the documented way in, but it is a gesture
+            // nobody discovers and it depends on the touch count reaching three.
+            // This page is already the one screen every install can reach, so it
+            // gets a plain button as the guaranteed door to the console.
+            Button console = NewButton(_tuneContent,
+                UiText.T("打开 MMS 控制台（总开关 / 语言 / 音效）",
+                    "Open MMS console (master switch, language, audio)"),
+                RowColor, 16);
+            LayoutElement consoleLe = console.gameObject.AddComponent<LayoutElement>();
+            consoleLe.preferredHeight = 32f;
+            consoleLe.minHeight = 32f;
+            console.onClick.AddListener(MmsDelegates.Act(OnOpenConsole));
+            AddRow(view, console.gameObject);
+#endif
             _slHeadLook = NewSliderRow(_tuneContent,
                 UiText.T("头部俯仰跟随", "Head pitch"), 0f, 1f,
                 p.HeadLook.Value, out _valHeadLook, OnHeadLookChanged);
@@ -1416,7 +2321,7 @@ namespace MikuPlayerReplacer
             LayoutElement le = reset.gameObject.AddComponent<LayoutElement>();
             le.preferredHeight = 32f;
             le.minHeight = 32f;
-            reset.onClick.AddListener(OnResetClicked);
+            reset.onClick.AddListener(MmsDelegates.Act(OnResetClicked));
 
             Text hint = NewText(_tuneContent,
                 UiText.T("关闭 PDA 时自动保存", "Saved when the PDA closes"),
@@ -1587,6 +2492,75 @@ namespace MikuPlayerReplacer
                 p.MarkConfigDirty();
             }
         }
+
+#if ANDROID_PORT
+        private static string CameraViewLabel(int mode)
+        {
+            if (mode == 1)
+            {
+                return UiText.T("视角：肩后（第三人称）", "View: shoulder (third person)");
+            }
+            if (mode == 2)
+            {
+                return UiText.T("视角：第二人称（正面）", "View: front (second person)");
+            }
+            return UiText.T("视角：第一人称", "View: first person");
+        }
+
+        private void OnCycleCameraView()
+        {
+            MikuPlayerReplacerPlugin p = Plugin;
+            if (ReferenceEquals(p, null))
+            {
+                return;
+            }
+            p.CycleCameraView();
+            RefreshViewButton();
+        }
+
+#if ANDROID_PORT
+        private void OnOpenConsole()
+        {
+            // The console is a full-screen overlay over the PDA, and this page's
+            // buttons are still live underneath it: without closing the PDA first
+            // one tap would act on the console and on a model-page control at the
+            // same time. CloseOnTap is the game's own close-button path, so nothing
+            // here has to touch PDA state machine internals.
+            try
+            {
+                Player player = Player.main;
+                PDA pda = player != null ? player.GetPDA() : null;
+                if (pda != null && pda.isInUse && pda.ui != null)
+                {
+                    pda.ui.CloseOnTap();
+                }
+            }
+            catch (Exception)
+            {
+                // A PDA that will not close must not stop the console from opening.
+            }
+            AndroidConsole.Open();
+        }
+#endif
+
+        /// <summary>
+        /// The two-finger hold changes the mode outside this page, so the button
+        /// label is re-read instead of only updated on click.
+        /// </summary>
+        private void RefreshViewButton()
+        {
+            if (_viewModeText == null)
+            {
+                return;
+            }
+            MikuPlayerReplacerPlugin p = Plugin;
+            string label = CameraViewLabel(ReferenceEquals(p, null) ? 0 : p.CameraViewMode);
+            if (_viewModeText.text != label)
+            {
+                _viewModeText.text = label;
+            }
+        }
+#endif
 
         private void OnHairPhysicsChanged(bool value)
         {
@@ -1798,10 +2772,10 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < p.ModelCount; i++)
                 {
                     int index = i;
-                    Button b = NewButton(_modelContent, "", RowColor, 16);
+                    Button b = NewButton(_modelContent, "", RowColor, TouchFont(16));
                     LayoutElement le = b.gameObject.AddComponent<LayoutElement>();
-                    le.preferredHeight = le.minHeight = 34f;
-                    b.onClick.AddListener(delegate { OnModelClicked(index); });
+                    le.preferredHeight = le.minHeight = TouchRow(34f);
+                    b.onClick.AddListener(MmsDelegates.Act(() => OnModelClicked(index)));
                     _modelButtons.Add(b);
                     _modelLabels.Add(b.GetComponentInChildren<Text>());
                 }
@@ -1911,12 +2885,17 @@ namespace MikuPlayerReplacer
             MaterialRowView view = new MaterialRowView();
             view.Root = row.gameObject;
             LayoutElement le = row.gameObject.AddComponent<LayoutElement>();
-            le.preferredHeight = 26f;
-            le.minHeight = 26f;
+            le.preferredHeight = TouchRow(26f);
+            le.minHeight = TouchRow(26f);
             _materialRows.Add(view);
 
             RectTransform hideRt = NewRect("Hide", row);
+#if ANDROID_PORT
+            // The tick boxes grew with the rows, so both cells are wider here.
+            Stretch(hideRt, 0f, 0f, 96f, 0f);
+#else
             Stretch(hideRt, 0f, 0f, 78f, 0f);
+#endif
             // Long material names stop at the glow cell instead of running
             // underneath it.
             view.Hide = BuildToggleParts(hideRt, "", false,
@@ -1937,7 +2916,11 @@ namespace MikuPlayerReplacer
             glowRt.anchorMin = new Vector2(1f, 0f);
             glowRt.anchorMax = new Vector2(1f, 1f);
             glowRt.pivot = new Vector2(1f, 0.5f);
+#if ANDROID_PORT
+            glowRt.sizeDelta = new Vector2(96f, 0f);
+#else
             glowRt.sizeDelta = new Vector2(74f, 0f);
+#endif
             glowRt.anchoredPosition = Vector2.zero;
             view.Glow = BuildToggleParts(glowRt, UiText.T("发光", "Glow"), false,
                 delegate(bool glow)
@@ -1977,11 +2960,52 @@ namespace MikuPlayerReplacer
 
         // ---- UI helpers ------------------------------------------------------
 
+        /// <summary>
+        /// The height a pressable row needs. The game's own PDA toolbar icons
+        /// measure 54 units tall on this screen, so the PC rows (26-34 units,
+        /// sized for a mouse pointer) are a fingertip's edge and were being
+        /// missed. Each call site keeps its PC value; Android only raises it.
+        /// </summary>
+#if ANDROID_PORT
+        private const float ListColumnWidth = 360f;
+#else
+        private const float ListColumnWidth = 300f;
+#endif
+
+        private static float TouchRow(float pc)
+        {
+#if ANDROID_PORT
+            // 54 units is what the game's own toolbar icons measure on this
+            // screen, so a row is never smaller than a control the game ships.
+            return Mathf.Max(pc, 54f);
+#else
+            return pc;
+#endif
+        }
+
+        /// <summary>Row label size to go with <see cref="TouchRow"/>.</summary>
+        private static int TouchFont(int pc)
+        {
+#if ANDROID_PORT
+            return Mathf.Max(pc, 18);
+#else
+            return pc;
+#endif
+        }
+
+#if ANDROID_PORT
+        // An 18 unit tick box inside a 54 unit row reads as "the checkbox is
+        // somewhere on this line" on a phone.
+        private const float TouchBox = 30f;
+#else
+        private const float TouchBox = 18f;
+#endif
+
         private static RectTransform NewRect(string name, Transform parent)
         {
-            GameObject go = new GameObject(name, typeof(RectTransform));
+            GameObject go = MmsObjects.NewRectObject(name);
             go.layer = parent.gameObject.layer;
-            RectTransform rt = (RectTransform)go.transform;
+            RectTransform rt = MmsObjects.AsRect(go.transform);
             rt.SetParent(parent, false);
             return rt;
         }
@@ -2059,9 +3083,9 @@ namespace MikuPlayerReplacer
         {
             RectTransform row = NewRect("Toggle", parent);
             LayoutElement le = row.gameObject.AddComponent<LayoutElement>();
-            le.preferredHeight = 26f;
-            le.minHeight = 26f;
-            return BuildToggleParts(row, label, value, onChanged, 16);
+            le.preferredHeight = TouchRow(26f);
+            le.minHeight = TouchRow(26f);
+            return BuildToggleParts(row, label, value, onChanged, TouchFont(16));
         }
 
         /// <summary>Builds a checkbox on an existing rect so two of them can share
@@ -2083,7 +3107,7 @@ namespace MikuPlayerReplacer
             box.anchorMax = new Vector2(0f, 0.5f);
             box.pivot = new Vector2(0f, 0.5f);
             box.anchoredPosition = new Vector2(4f, 0f);
-            box.sizeDelta = new Vector2(18f, 18f);
+            box.sizeDelta = new Vector2(TouchBox, TouchBox);
             Image boxImage = box.gameObject.AddComponent<Image>();
             boxImage.sprite = PdaUiAssets.White;
             boxImage.color = SunkenColor;
@@ -2099,20 +3123,20 @@ namespace MikuPlayerReplacer
 
             Text text = NewText(row, label, fontSize, TextColor, TextAnchor.MiddleLeft);
             text.horizontalOverflow = HorizontalWrapMode.Overflow;
-            Stretch(text.rectTransform, 28f, 0f, 2f, 0f);
+            Stretch(text.rectTransform, TouchBox + 10f, 0f, 2f, 0f);
 
             Toggle toggle = row.gameObject.AddComponent<Toggle>();
             toggle.targetGraphic = boxImage;
             toggle.graphic = null;
             toggle.isOn = value;
-            toggle.onValueChanged.AddListener(delegate(bool on)
+            toggle.onValueChanged.AddListener(MmsDelegates.Act<bool>(delegate(bool on)
             {
                 checkImage.enabled = on;
                 if (onChanged != null)
                 {
                     onChanged(on);
                 }
-            });
+            }));
             return toggle;
         }
 
@@ -2121,8 +3145,8 @@ namespace MikuPlayerReplacer
         {
             RectTransform row = NewRect("SliderRow", parent);
             LayoutElement le = row.gameObject.AddComponent<LayoutElement>();
-            le.preferredHeight = 30f;
-            le.minHeight = 30f;
+            le.preferredHeight = TouchRow(30f);
+            le.minHeight = TouchRow(30f);
 
             // English labels run longer than the four-character Chinese ones, so
             // that language gets a wider label column and a shorter slider.
@@ -2149,6 +3173,9 @@ namespace MikuPlayerReplacer
             RectTransform sliderRt = NewRect("Slider", row);
             sliderRt.anchorMin = new Vector2(0f, 0f);
             sliderRt.anchorMax = new Vector2(1f, 1f);
+            // Leave a band a fingertip can land in: the whole row is the touch
+            // target for the slider, and the handle is wide enough to see under
+            // a thumb.
             sliderRt.offsetMin = new Vector2(labelWidth + 4f, 9f);
             sliderRt.offsetMax = new Vector2(-50f, -9f);
 
@@ -2188,7 +3215,7 @@ namespace MikuPlayerReplacer
             RectTransform handle = NewRect("Handle", handleArea);
             handle.anchorMin = new Vector2(0f, 0f);
             handle.anchorMax = new Vector2(1f, 1f);
-            handle.sizeDelta = new Vector2(14f, 0f);
+            handle.sizeDelta = new Vector2(TouchBox, 0f);
             Image handleImage = handle.gameObject.AddComponent<Image>();
             handleImage.sprite = PdaUiAssets.White;
             handleImage.color = TextColor;
@@ -2201,7 +3228,7 @@ namespace MikuPlayerReplacer
             slider.maxValue = max;
             slider.wholeNumbers = false;
             slider.SetValueWithoutNotify(Mathf.Clamp(value, min, max));
-            slider.onValueChanged.AddListener(delegate(float v)
+            slider.onValueChanged.AddListener(MmsDelegates.Act<float>(delegate(float v)
             {
                 if (valueLabel != null)
                 {
@@ -2211,7 +3238,7 @@ namespace MikuPlayerReplacer
                 {
                     onChanged(v);
                 }
-            });
+            }));
             return slider;
         }
 
@@ -2270,7 +3297,9 @@ namespace MikuPlayerReplacer
     // LateRetargetHost runs at 32000, FinalIK later still, so the preview
     // camera is the last thing to look at the model.
     // ------------------------------------------------------------------
+#if !ANDROID_PORT
     [DefaultExecutionOrder(33000)]
+#endif
     internal sealed class PdaPreviewHost : MonoBehaviour
     {
         internal PdaModelTab Tab;
@@ -2289,8 +3318,16 @@ namespace MikuPlayerReplacer
     /// component so uGUI's event system routes the drags here; the page itself
     /// only needs to accumulate the angles.
     /// </summary>
+#if ANDROID_PORT
+    // Il2CppInterop emits Unity's UI interfaces as classes, so a managed
+    // component cannot implement them directly. Preview dragging is re-added
+    // later through ClassInjector's interface map; on Android the preview
+    // simply stays at its default angle.
+    internal sealed class PreviewDragHandler : MonoBehaviour
+#else
     internal sealed class PreviewDragHandler : MonoBehaviour, IBeginDragHandler, IDragHandler,
         IScrollHandler
+#endif
     {
         internal PdaModelTab Owner;
 
@@ -2341,6 +3378,57 @@ namespace MikuPlayerReplacer
     {
         private static bool _injected;
 
+#if ANDROID_PORT
+        // The patch parameter must be the native list type for HarmonyX to bind
+        // it to the IL2CPP method; identity is compared through the raw pointer.
+        [HarmonyPrefix]
+        private static void Prefix(Il2CppSystem.Collections.Generic.List<PDATab> tabs)
+        {
+            _injected = false;
+            try
+            {
+                if (!PdaModelTab.Enabled)
+                {
+                    return;
+                }
+                Il2CppSystem.Collections.Generic.List<PDATab> regular = uGUI_PDA.regularTabs;
+                if (tabs == null || regular == null || tabs.Pointer != regular.Pointer)
+                {
+                    return;
+                }
+                if (tabs.Contains(PdaModelTab.Tab))
+                {
+                    return;
+                }
+                tabs.Add(PdaModelTab.Tab);
+                _injected = true;
+            }
+            catch (Exception)
+            {
+                _injected = false;
+            }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(Il2CppSystem.Collections.Generic.List<PDATab> tabs)
+        {
+            if (!_injected)
+            {
+                return;
+            }
+            _injected = false;
+            try
+            {
+                if (tabs != null)
+                {
+                    tabs.Remove(PdaModelTab.Tab);
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+#else
         [HarmonyPrefix]
         private static void Prefix(List<PDATab> tabs)
         {
@@ -2388,6 +3476,7 @@ namespace MikuPlayerReplacer
             {
             }
         }
+#endif
     }
 
     /// <summary>Creates the page after the game has built its tab table.</summary>
@@ -2470,12 +3559,14 @@ namespace MikuPlayerReplacer
     [HarmonyPatch(new Type[] { typeof(SpriteManager.Group), typeof(string), typeof(Sprite) })]
     internal static class PdaTabSpritePatch
     {
-        private const string IconName = "Tab8";
-
         [HarmonyPostfix]
+        [HarmonyPriority(Priority.Last)]
         private static void Postfix(SpriteManager.Group group, string name, ref Sprite __result)
         {
-            if (group == SpriteManager.Group.Tab && name == IconName && __result == null)
+            // SpriteManager may return a non-null fallback or an earlier mod's
+            // cached sprite for the dynamically allocated number. This tab is
+            // ours: always supply its icon, leaving every other tab untouched.
+            if (group == SpriteManager.Group.Tab && name == PdaModelTab.SpriteName)
             {
                 try
                 {

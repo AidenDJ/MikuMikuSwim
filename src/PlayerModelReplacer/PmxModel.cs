@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -28,6 +28,10 @@ namespace MikuPlayerReplacer
         public bool InheritsRotation;
         public int InheritParent = -1;
         public float InheritRatio;
+        // Bone tail: either a bone index or an offset. Kept because MMD cloth
+        // rigs put one bone per skirt panel; the tail is that panel's length.
+        public int TailBone = -1;
+        public Vector3 Tail;
     }
 
     internal sealed class PmxMaterial
@@ -35,6 +39,16 @@ namespace MikuPlayerReplacer
         public string Name;
         public string EnglishName;
         public string Texture;
+        // MMD shades a material as diffuse * texture. The tint is per material and
+        // is what makes a recoloured part (pink bodysuit, green wing, coloured eye
+        // highlight) read correctly; alpha < 1 makes the material translucent.
+        public Vector4 Diffuse = new Vector4(1f, 1f, 1f, 1f);
+        public Vector3 Specular;
+        public float SpecularStrength;
+        public Vector3 Ambient;
+        public byte Flags;
+        public string Sphere;
+        public byte SphereMode;
         public bool NoCull;
         public float Alpha = 1f;
         public int SurfaceCount;
@@ -54,16 +68,44 @@ namespace MikuPlayerReplacer
         public float[][] VertexWeights;
         public int[] Indices;
         public readonly List<PmxRigidBody> RigidBodies = new List<PmxRigidBody>();
+        public readonly List<PmxJoint> Joints = new List<PmxJoint>();
         public bool PhysicsMetadataAvailable;
         public string PhysicsMetadataError;
         public long PhysicsMetadataOffset;
     }
 
+    // PMX rigid bodies and joints are MMD's physics description of a bone chain:
+    // a mode-0 body is welded to its bone, mode 1/2 bodies are simulated, and a
+    // joint couples two bodies. The graph below is all a converter needs to find
+    // the strands the author intended, without guessing from names or geometry.
     internal sealed class PmxRigidBody
     {
         public string Name, EnglishName;
         public int Bone, Mode;
+        public int Group;
+        public int NonCollisionMask;
+        public int Shape;             // 0 sphere, 1 box, 2 capsule
+        public Vector3 Size;
+        public Vector3 Position;
+        public Vector3 Rotation;
+        public float Mass;
+        public float MoveDamping;
+        public float RotationDamping;
+        public float Bounce;
+        public float Friction;
         public bool HasJoint;
+    }
+
+    internal sealed class PmxJoint
+    {
+        public string Name, EnglishName;
+        public int Type;
+        public int RigidA, RigidB;
+        public Vector3 Position;
+        public Vector3 Rotation;
+        public Vector3 MoveMin, MoveMax;
+        public Vector3 RotationMin, RotationMax;
+        public Vector3 SpringMove, SpringRotation;
     }
 
     // PMX texture references are relative to the model file, but exporters
@@ -272,13 +314,18 @@ namespace MikuPlayerReplacer
                     PmxMaterial m = new PmxMaterial();
                     m.Name = ReadText(br, utf8);
                     m.EnglishName = ReadText(br, utf8);
-                    br.ReadBytes(16 + 12 + 4 + 12); // diffuse, specular, strength, ambient
+                    m.Diffuse = new Vector4(br.ReadSingle(), br.ReadSingle(),
+                        br.ReadSingle(), br.ReadSingle());
+                    m.Specular = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                    m.SpecularStrength = br.ReadSingle();
+                    m.Ambient = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     byte flags = br.ReadByte();
+                    m.Flags = flags;
                     m.NoCull = (flags & 1) != 0;
                     br.ReadBytes(16 + 4); // edge colour, edge size
                     int textureIndex = ReadIndex(br, textureIndexSize);
-                    ReadIndex(br, textureIndexSize); // sphere map
-                    br.ReadByte(); // sphere mode
+                    int sphereIndex = ReadIndex(br, textureIndexSize);
+                    m.SphereMode = br.ReadByte();
                     byte toonFlag = br.ReadByte();
                     if (toonFlag == 0)
                     {
@@ -290,9 +337,14 @@ namespace MikuPlayerReplacer
                     }
                     ReadText(br, utf8); // memo
                     m.SurfaceCount = br.ReadInt32();
+                    m.Alpha = m.Diffuse.w;
                     if (textureIndex >= 0 && textureIndex < data.Textures.Count)
                     {
                         m.Texture = data.Textures[textureIndex];
+                    }
+                    if (sphereIndex >= 0 && sphereIndex < data.Textures.Count)
+                    {
+                        m.Sphere = data.Textures[sphereIndex];
                     }
                     data.Materials.Add(m);
                 }
@@ -312,11 +364,11 @@ namespace MikuPlayerReplacer
 
                     if ((flags & 0x0001) != 0)
                     {
-                        ReadIndex(br, boneIndexSize); // tail bone
+                        b.TailBone = ReadIndex(br, boneIndexSize); // tail bone
                     }
                     else
                     {
-                        br.ReadBytes(12); // tail offset
+                        b.Tail = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     }
                     b.InheritsRotation = (flags & 0x0100) != 0;
                     if ((flags & (0x0100 | 0x0200)) != 0)
@@ -352,6 +404,17 @@ namespace MikuPlayerReplacer
                         }
                     }
                     data.Bones.Add(b);
+                }
+                // Tail-bone references point forward in the list, so they are
+                // turned into offsets once every bone position is known.
+                for (int i = 0; i < data.Bones.Count; i++)
+                {
+                    int tail = data.Bones[i].TailBone;
+                    if (tail >= 0 && tail < data.Bones.Count)
+                    {
+                        data.Bones[i].Tail = data.Bones[tail].Position
+                            - data.Bones[i].Position;
+                    }
                 }
 
                 data.PhysicsMetadataOffset=br.BaseStream.Position;
@@ -417,21 +480,47 @@ namespace MikuPlayerReplacer
                 {
                     PmxRigidBody body=new PmxRigidBody();
                     body.Name=MetadataText(br,utf8); body.EnglishName=MetadataText(br,utf8);
-                    body.Bone=ReadIndex(br,boneSize); SkipMetadata(br,60); body.Mode=br.ReadByte();
+                    body.Bone=ReadIndex(br,boneSize);
+                    body.Group=br.ReadByte();
+                    body.NonCollisionMask=br.ReadUInt16();
+                    body.Shape=br.ReadByte();
+                    body.Size=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    body.Position=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    body.Rotation=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    body.Mass=br.ReadSingle();
+                    body.MoveDamping=br.ReadSingle();
+                    body.RotationDamping=br.ReadSingle();
+                    body.Bounce=br.ReadSingle();
+                    body.Friction=br.ReadSingle();
+                    body.Mode=br.ReadByte();
                     if(body.Mode>2) throw new InvalidDataException("Invalid rigid body mode");
+                    if(body.Shape>2) throw new InvalidDataException("Invalid rigid body shape");
                     bodies.Add(body);
                 }
+                List<PmxJoint> jointList=new List<PmxJoint>();
                 int joints=MetadataCount(br);
                 for(int i=0;i<joints;i++)
                 {
-                    MetadataText(br,utf8); MetadataText(br,utf8); int type=br.ReadByte();
-                    if(type>5) throw new InvalidDataException("Unknown joint type");
-                    int a=ReadIndex(br,rigidSize), b=ReadIndex(br,rigidSize);
-                    SkipMetadata(br,96);
-                    if(a>=0 && a<bodies.Count) bodies[a].HasJoint=true;
-                    if(b>=0 && b<bodies.Count) bodies[b].HasJoint=true;
+                    PmxJoint joint=new PmxJoint();
+                    joint.Name=MetadataText(br,utf8); joint.EnglishName=MetadataText(br,utf8);
+                    joint.Type=br.ReadByte();
+                    if(joint.Type>5) throw new InvalidDataException("Unknown joint type");
+                    joint.RigidA=ReadIndex(br,rigidSize); joint.RigidB=ReadIndex(br,rigidSize);
+                    joint.Position=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.Rotation=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.MoveMin=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.MoveMax=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.RotationMin=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.RotationMax=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.SpringMove=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    joint.SpringRotation=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
+                    jointList.Add(joint);
+                    if(joint.RigidA>=0 && joint.RigidA<bodies.Count) bodies[joint.RigidA].HasJoint=true;
+                    if(joint.RigidB>=0 && joint.RigidB<bodies.Count) bodies[joint.RigidB].HasJoint=true;
                 }
-                data.RigidBodies.AddRange(bodies); data.PhysicsMetadataAvailable=true;
+                data.RigidBodies.AddRange(bodies);
+                data.Joints.AddRange(jointList);
+                data.PhysicsMetadataAvailable=true;
             }
             catch(EndOfStreamException error) { data.PhysicsMetadataError=error.Message; }
             catch(InvalidDataException error) { data.PhysicsMetadataError=error.Message; }
@@ -571,6 +660,84 @@ namespace MikuPlayerReplacer
             }
         }
 
+        // PMX stores halfwidth katakana in the names MMD authors typed with a
+        // Japanese IME: ﾈｸﾀｲ / ｽｶｰﾄ instead of ネクタイ / スカート. The keyword
+        // lists below are fullwidth, so every name is folded to fullwidth before
+        // matching. Nothing is renamed - this is only the comparison key.
+        private const string HalfwidthKatakana =
+            "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテト"
+            + "ナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
+
+        public static string NormalizeText(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return text ?? "";
+            }
+            bool halfwidth = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] >= '｡' && text[i] <= 'ﾟ')
+                {
+                    halfwidth = true;
+                    break;
+                }
+            }
+            if (!halfwidth)
+            {
+                return text;
+            }
+            StringBuilder sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c < '｡' || c > 'ﾟ')
+                {
+                    sb.Append(c);
+                    continue;
+                }
+                char full = HalfwidthKatakana[c - '｡'];
+                // ﾞ/ﾟ combine with the preceding kana, as the IME would render them.
+                if ((full == '゛' || full == '゜') && sb.Length > 0)
+                {
+                    char voiced = Voice(sb[sb.Length - 1], full == '゜');
+                    if (voiced != sb[sb.Length - 1])
+                    {
+                        sb[sb.Length - 1] = voiced;
+                        continue;
+                    }
+                }
+                sb.Append(full);
+            }
+            return sb.ToString();
+        }
+
+        private static char Voice(char kana, bool handakuten)
+        {
+            if (handakuten)
+            {
+                switch (kana)
+                {
+                    case 'ハ': return 'パ'; case 'ヒ': return 'ピ'; case 'フ': return 'プ';
+                    case 'ヘ': return 'ペ'; case 'ホ': return 'ポ';
+                }
+                return kana;
+            }
+            switch (kana)
+            {
+                case 'カ': return 'ガ'; case 'キ': return 'ギ'; case 'ク': return 'グ';
+                case 'ケ': return 'ゲ'; case 'コ': return 'ゴ';
+                case 'サ': return 'ザ'; case 'シ': return 'ジ'; case 'ス': return 'ズ';
+                case 'セ': return 'ゼ'; case 'ソ': return 'ゾ';
+                case 'タ': return 'ダ'; case 'チ': return 'ヂ'; case 'ツ': return 'ヅ';
+                case 'テ': return 'デ'; case 'ト': return 'ド';
+                case 'ハ': return 'バ'; case 'ヒ': return 'ビ'; case 'フ': return 'ブ';
+                case 'ヘ': return 'ベ'; case 'ホ': return 'ボ';
+                case 'ウ': return 'ヴ';
+            }
+            return kana;
+        }
+
         /// <summary>Normalise both MMD naming styles to "bone.L" / "bone.R".</summary>
         public static string Canon(string name)
         {
@@ -578,7 +745,7 @@ namespace MikuPlayerReplacer
             {
                 return "";
             }
-            name = name.Replace("．", ".").Trim();
+            name = NormalizeText(name).Replace("．", ".").Trim();
             if (name.EndsWith(".L") || name.EndsWith(".R"))
             {
                 return name;
@@ -648,6 +815,21 @@ namespace MikuPlayerReplacer
                 NameMap.TryGetValue("ひじ" + side, out mapped))
             {
                 return mapped;
+            }
+            // menbou's "塗" (painted) copies — 左肩塗 / 左腕塗 — are the visible
+            // limb skin. They stand exactly on the joint they are named after and
+            // carry most of the upper-arm vertices, so folding them into the
+            // nearest kept ancestor (the chest) leaves the arm skin on the torso
+            // while 腕 swings: the upper arm folds in half as soon as it moves.
+            if (stem.Length > 1 && stem.EndsWith("塗", StringComparison.Ordinal))
+            {
+                string baseName = stem.Substring(0, stem.Length - 1);
+                if ((baseName == "肩" || baseName == "腕" || baseName == "ひじ" ||
+                     baseName == "手首") &&
+                    NameMap.TryGetValue(baseName + side, out mapped))
+                {
+                    return mapped;
+                }
             }
             // Only the arm/neck copies seen in standard rigs; a bone that merely
             // happens to end in W must not be pulled onto an unrelated limb.
@@ -742,6 +924,9 @@ namespace MikuPlayerReplacer
             "上着", "外套", "披风", "斗篷",
             "ネックレス", "necklace", "ペンダント", "pendant", "垂れ", "紐", "ひも",
             "ストラップ", "strap", "吊り", "吊",
+            // Costume tails swing from the hips like an accessory, not like a
+            // skirt panel (which the solver drives against the legs).
+            "しっぽ", "尻尾", "尾巴",
             // Skirts and the lower half of long clothes. These bones ship with
             // their own rig in most MMD models (the 10th anniversary Miku has an
             // 18 x 8 skirt lattice), so they are simulated rather than folded
@@ -756,6 +941,7 @@ namespace MikuPlayerReplacer
         private static int ClassifyMotionName(string name)
         {
             if (string.IsNullOrEmpty(name)) return 0;
+            name = NormalizeText(name);
             // Fabric names win over incidental "hair" in imported cloth labels.
             if (IsSkirtName(name)) return MotionSkirt;
             if (IsClothesName(name)) return MotionClothes;
@@ -830,12 +1016,287 @@ namespace MikuPlayerReplacer
             return kinds;
         }
 
+        /// <summary>
+        /// True when the PMX ships an authored MMD rig for the <em>long</em> hair:
+        /// a simulated rigid body (mode 1/2), coupled by a joint, drives a
+        /// hair-named bone whose chain reaches away from the scalp. Such a model
+        /// already has working tail physics and must not have its hair
+        /// re-weighted onto the synthetic bundle solver, which only knows the
+        /// long shells it can find and leaves the rest rigid. A model with
+        /// physics only on the fringe (YYB Miku) keeps the synthetic tails.
+        /// </summary>
+        /// <summary>
+        /// Direction a simulated one-bone piece hangs, taken from the joint graph
+        /// instead of the bone tail. Auto-generated cloth rigs (a static waistband
+        /// ring plus a lattice of mode-1 bodies, every bone parented to the hips)
+        /// write the tail as a token millimetre offset that points anywhere; what
+        /// MMD actually uses is the joint to the ring below. Returns, per bone,
+        /// the offset to the lowest joined neighbour (PMX model space, unscaled).
+        /// </summary>
+        public static bool[] BuildGraphTails(PmxData source, Vector3[] tails)
+        {
+            int n = source == null ? 0 : source.Bones.Count;
+            bool[] has = new bool[n];
+            if (n == 0 || source.Joints.Count == 0 || tails == null || tails.Length < n) return has;
+            List<int>[] joints = new List<int>[n];
+            for (int j = 0; j < source.Joints.Count; j++)
+            {
+                PmxJoint joint = source.Joints[j];
+                int a = joint.RigidA >= 0 && joint.RigidA < source.RigidBodies.Count
+                    ? source.RigidBodies[joint.RigidA].Bone : -1;
+                int b = joint.RigidB >= 0 && joint.RigidB < source.RigidBodies.Count
+                    ? source.RigidBodies[joint.RigidB].Bone : -1;
+                if (a < 0 || b < 0 || a == b || a >= n || b >= n) continue;
+                if (joints[a] == null) joints[a] = new List<int>();
+                if (joints[b] == null) joints[b] = new List<int>();
+                joints[a].Add(b);
+                joints[b].Add(a);
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (joints[i] == null) continue;
+                int best = -1, above = -1;
+                // A "below" neighbour has to be clearly lower; a ring neighbour
+                // sits at the same height and must not become the segment.
+                float bestDrop = 0.05f, bestRise = 0.05f;
+                for (int k = 0; k < joints[i].Count; k++)
+                {
+                    int other = joints[i][k];
+                    float drop = source.Bones[i].Position.y - source.Bones[other].Position.y;
+                    if (drop > bestDrop)
+                    {
+                        bestDrop = drop;
+                        best = other;
+                    }
+                    else if (-drop > bestRise)
+                    {
+                        bestRise = -drop;
+                        above = other;
+                    }
+                }
+                if (best < 0)
+                {
+                    // The hem ring has nothing below it. It hangs the same way as
+                    // the ring it joins: continue downward past the link above.
+                    if (above < 0) continue;
+                    tails[i] = source.Bones[i].Position - source.Bones[above].Position;
+                }
+                else
+                {
+                    tails[i] = source.Bones[best].Position - source.Bones[i].Position;
+                }
+                has[i] = true;
+            }
+            return has;
+        }
+
+        /// <summary>
+        /// Fills the game-space rest position of every bone, moving the bones MMD
+        /// drives with a rigid body onto that body. Rigid bodies normally sit
+        /// within a few centimetres of their bone (the body is a box around the
+        /// joint, and the head/limb bodies of the sample rigs are 0.1-0.25 m off),
+        /// but lattice rigs (the YYB sailor collar) park the bone object a metre
+        /// from the cloth it skins and let the body decide where the joint is; the
+        /// mesh would then swing on a metre-long lever. Only simulated cloth and
+        /// hair bones are eligible - the game-driven bones (head, arms, legs) keep
+        /// their pivot because the converter retargets their rotation, never a body.
+        /// Bind poses are built from these transforms afterwards, so the mesh does
+        /// not move at rest. Also marks which bones MMD itself simulates (mode 1/2).
+        /// </summary>
+        private static void ApplyRigidBodyPlacement(PmxData src, int[] kind, bool[] physicsDriven,
+            Vector3[] worldPos)
+        {
+            int n = src.Bones.Count;
+            for (int i = 0; i < n; i++)
+            {
+                worldPos[i] = ToGame(src.Bones[i].Position);
+            }
+            // -1 marks a bone without a dynamic body; it is never moved.
+            float[] nearest = new float[n];
+            Vector3[] nearestPos = new Vector3[n];
+            for (int i = 0; i < n; i++)
+            {
+                nearest[i] = -1f;
+            }
+            for (int b = 0; b < src.RigidBodies.Count; b++)
+            {
+                PmxRigidBody body = src.RigidBodies[b];
+                if (body.Mode == 0 || body.Bone < 0 || body.Bone >= n) continue;
+                physicsDriven[body.Bone] = true;
+                Vector3 pos = ToGame(body.Position);
+                float distance = (pos - worldPos[body.Bone]).sqrMagnitude;
+                if (distance < nearest[body.Bone] || nearest[body.Bone] < 0f)
+                {
+                    nearest[body.Bone] = distance;
+                    nearestPos[body.Bone] = pos;
+                }
+            }
+            // 0.4 m in game space: well above the 0.25 m of the most off-centre
+            // ordinary body in the installed models, and still less than half of
+            // the broken lattice's metre.
+            for (int i = 0; i < n; i++)
+            {
+                if (kind[i] != 0 && nearest[i] > 0.16f)
+                {
+                    worldPos[i] = nearestPos[i];
+                }
+            }
+        }
+
+        /// <summary>
+        /// The parent MMD's joint graph implies for a lattice cloth bone, when it
+        /// disagrees with the PMX transform parent. The YYB collar chains
+        /// 后_0→…→后_5 by joints but parents 后_3 to the skirt hem, so the strand
+        /// builder hangs the lower collar rows off a simulated skirt bone. Only
+        /// bones MMD drives with a body whose PMX parent is itself simulated cloth
+        /// are considered (the author detaching one panel from an unrelated bone);
+        /// a bone whose parent already is a joint neighbour keeps its hierarchy
+        /// parent, which covers every ordinary skirt and hair chain. The bone must
+        /// also be one whose pivot was broken (moved onto its body): of the 44
+        /// installed models only the YYB collar places a cloth bone a metre away
+        /// from its body, so every other rig keeps its authored hierarchy even
+        /// where its joints cross to another panel.
+        /// </summary>
+        private static int[] BuildPhysicsParents(PmxData src, int[] kind, bool[] physicsDriven,
+            bool[] keep, Vector3[] worldPos)
+        {
+            int n = src.Bones.Count;
+            int[] parent = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                parent[i] = -1;
+            }
+            if (src.Joints.Count == 0 || worldPos == null) return parent;
+
+            List<int>[] joined = new List<int>[n];
+            for (int j = 0; j < src.Joints.Count; j++)
+            {
+                PmxJoint joint = src.Joints[j];
+                if (joint.RigidA < 0 || joint.RigidA >= src.RigidBodies.Count) continue;
+                if (joint.RigidB < 0 || joint.RigidB >= src.RigidBodies.Count) continue;
+                int a = src.RigidBodies[joint.RigidA].Bone;
+                int b = src.RigidBodies[joint.RigidB].Bone;
+                if (a < 0 || a >= n || b < 0 || b >= n || a == b) continue;
+                if (joined[a] == null) joined[a] = new List<int>();
+                if (joined[b] == null) joined[b] = new List<int>();
+                joined[a].Add(b);
+                joined[b].Add(a);
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                if (!physicsDriven[i] || kind[i] == 0 || joined[i] == null) continue;
+                // Only a bone whose pivot was broken in the file (and therefore
+                // moved onto its body) has a hierarchy parent its author cannot
+                // have meant to drive it.
+                if ((worldPos[i] - ToGame(src.Bones[i].Position)).sqrMagnitude <= 1e-6f)
+                {
+                    continue;
+                }
+                int p = src.Bones[i].Parent;
+                if (p < 0 || p >= n || kind[p] == 0) continue;
+                List<int> members = joined[i];
+                bool parentJoined = false;
+                for (int k = 0; k < members.Count; k++)
+                {
+                    if (members[k] == p)
+                    {
+                        parentJoined = true;
+                        break;
+                    }
+                }
+                if (parentJoined) continue;
+                // The row above: the joined neighbour furthest up. Ring neighbours
+                // sit at the same height, so a 1 cm floor leaves only real rows.
+                int above = -1;
+                float bestRise = 0.01f;
+                for (int k = 0; k < members.Count; k++)
+                {
+                    int other = members[k];
+                    if (!keep[other] || kind[other] == 0) continue;
+                    if ((kind[other] & ~MotionLightHair) != (kind[i] & ~MotionLightHair)) continue;
+                    float rise = worldPos[other].y - worldPos[i].y;
+                    if (rise > bestRise)
+                    {
+                        bestRise = rise;
+                        above = other;
+                    }
+                }
+                if (above < 0) continue;
+                // Adopting a bone from its own subtree would make a cycle.
+                bool cycle = false;
+                int walk = above;
+                for (int guard = 0; walk >= 0 && walk < n && guard <= n; guard++)
+                {
+                    if (walk == i)
+                    {
+                        cycle = true;
+                        break;
+                    }
+                    walk = src.Bones[walk].Parent;
+                }
+                if (!cycle) parent[i] = above;
+            }
+            return parent;
+        }
+
+        public static bool HasNativeHairPhysics(PmxData source)
+        {
+            if(source==null || source.RigidBodies.Count==0) return false;
+            int n=source.Bones.Count;
+            HashSet<int> joined=new HashSet<int>();
+            for(int j=0;j<source.Joints.Count;j++)
+            {
+                PmxJoint joint=source.Joints[j];
+                if(joint.RigidA>=0 && joint.RigidA<source.RigidBodies.Count) joined.Add(source.RigidBodies[joint.RigidA].Bone);
+                if(joint.RigidB>=0 && joint.RigidB<source.RigidBodies.Count) joined.Add(source.RigidBodies[joint.RigidB].Bone);
+            }
+            bool[] hair=new bool[n];
+            List<int>[] children=new List<int>[n];
+            for(int i=0;i<n;i++)
+            {
+                hair[i]=IsHairName(source.Bones[i].Name) || IsHairName(source.Bones[i].EnglishName);
+                int p=source.Bones[i].Parent;
+                if(!hair[i] || p<0 || p>=n) continue;
+                if(children[p]==null) children[p]=new List<int>();
+                children[p].Add(i);
+            }
+            // The chain is measured in PMX units (1000 units ~ 71 m in game,
+            // i.e. one game metre is 12.5 units). 3 units ~ 0.24 m: a fringe
+            // strand is under one unit, a real tail several.
+            for(int b=0;b<source.RigidBodies.Count;b++)
+            {
+                PmxRigidBody body=source.RigidBodies[b];
+                if(body.Mode==0 || body.Bone<0 || body.Bone>=n || !joined.Contains(body.Bone)) continue;
+                if(!hair[body.Bone]) continue;
+                int root=body.Bone, guard=0;
+                while(guard++<n)
+                {
+                    int p=source.Bones[root].Parent;
+                    if(p<0 || p>=n || !hair[p]) break;
+                    root=p;
+                }
+                float span=0f; int cur=root; guard=0;
+                while(guard++<64 && children[cur]!=null && children[cur].Count>0)
+                {
+                    int next=children[cur][0];
+                    Vector3 a=source.Bones[cur].Position, c=source.Bones[next].Position;
+                    Vector3 d=c-a;
+                    span+=(float)Math.Sqrt(d.x*d.x+d.y*d.y+d.z*d.z);
+                    cur=next;
+                    if(children[cur]==null || children[cur].Count!=1) break;
+                }
+                if(span>=3f) return true;
+            }
+            return false;
+        }
+
         private static readonly string[] InferenceExcludedNames={"固定","eye","mouth","jaw","teeth","tongue","brow","breast","bust","butt","目","口","舌","歯","眉","胸","臀","センター先"};
         private static readonly string[] GarmentMaterialNames={"cloth","dress","fabric","sleeve","garment","衣服","衣装","布料","着物","ワンピース"};
         private static bool CanInferMotion(PmxBone bone)
         {
             if(bone.Ik || MapBone(bone.Name)!=null || MapBone(bone.EnglishName)!=null || FoldTarget(bone.Name)!=null) return false;
-            string label=(bone.Name+" "+bone.EnglishName).ToLowerInvariant();
+            string label=NormalizeText(bone.Name+" "+bone.EnglishName).ToLowerInvariant();
             return !ContainsKeyword(label,InferenceExcludedNames);
         }
         private static bool IsRootControl(PmxData source,int index)
@@ -860,7 +1321,7 @@ namespace MikuPlayerReplacer
             int kind=ClassifyMotionName(material.Name);
             if(kind==0) kind=ClassifyMotionName(material.EnglishName);
             if(kind==0) kind=ClassifyMotionName(TexturePaths.BaseName(material.Texture ?? ""));
-            string label=(material.Name+" "+material.EnglishName+" "+material.Texture).ToLowerInvariant();
+            string label=NormalizeText(material.Name+" "+material.EnglishName+" "+material.Texture).ToLowerInvariant();
             if(kind==0 && ContainsKeyword(label,GarmentMaterialNames)) kind=MotionClothes;
             return kind;
         }
@@ -884,8 +1345,10 @@ namespace MikuPlayerReplacer
             {
                 if(body.Bone<0 || body.Bone>=n) continue;
                 if(body.Mode==0) anchored[body.Bone]=true;
-                else if(body.HasJoint)
+                else
                 {
+                    // Mode 1/2 bodies are simulated whether or not a joint couples
+                    // them to another body; a free body still swings its bone.
                     dynamic[body.Bone]=true;
                     physicalName[body.Bone]=ClassifyMotionName(body.Name);
                     if(physicalName[body.Bone]==0) physicalName[body.Bone]=ClassifyMotionName(body.EnglishName);
@@ -999,6 +1462,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
+            name = NormalizeText(name);
             if (ContainsKeyword(name.ToLowerInvariant(), HairKeywords)) return true;
             // Chinese numbered chains: 发1 / 发A2, without matching 发射器.
             string value = name.TrimStart('左', '右');
@@ -1017,7 +1481,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
-            return ContainsKeyword(name.ToLowerInvariant(), LightHairKeywords);
+            return ContainsKeyword(NormalizeText(name).ToLowerInvariant(), LightHairKeywords);
         }
 
         private static readonly string[] SkirtKeywords =
@@ -1039,7 +1503,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
-            return ContainsKeyword(name.ToLowerInvariant(), SkirtKeywords);
+            return ContainsKeyword(NormalizeText(name).ToLowerInvariant(), SkirtKeywords);
         }
 
         /// <summary>A cape, coat, mantle or robe chain: cloth like the skirt, but it
@@ -1051,7 +1515,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
-            return ContainsKeyword(name.ToLowerInvariant(), ClothesKeywords);
+            return ContainsKeyword(NormalizeText(name).ToLowerInvariant(), ClothesKeywords);
         }
 
         /// <summary>Hair or a hanging accessory such as a necktie. These bones are
@@ -1062,7 +1526,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
-            string lower = name.ToLowerInvariant();
+            string lower = NormalizeText(name).ToLowerInvariant();
             if (IsHairName(lower) || IsSkirtName(lower) || IsClothesName(lower) || ContainsKeyword(lower, ChainKeywords))
             {
                 return true;
@@ -1273,6 +1737,19 @@ namespace MikuPlayerReplacer
                 }
             }
 
+            // MMD moves a physics bone with its rigid body, not through its
+            // transform parent, and auto-generated lattice rigs rely on that: a
+            // collar row can be parented to the skirt hem while its joints chain
+            // it to the row above, and the bone object can sit far from the cloth
+            // it skins. Take the body's position for the bone and the joint
+            // graph's row for its simulation parent. Bind poses are rebuilt from
+            // these transforms, so the mesh is unchanged at rest; only the pivots
+            // the cloth swings around move.
+            bool[] physicsDriven = new bool[boneCount];
+            Vector3[] worldPos = new Vector3[boneCount];
+            ApplyRigidBodyPlacement(src, secondaryMotion, physicsDriven, worldPos);
+            int[] physicsParent = BuildPhysicsParents(src, secondaryMotion, physicsDriven, keep, worldPos);
+
             int[] newIndex = new int[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
@@ -1283,7 +1760,7 @@ namespace MikuPlayerReplacer
             int[] childCount = new int[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
-                int p = src.Bones[i].Parent;
+                int p = physicsParent[i] >= 0 ? physicsParent[i] : src.Bones[i].Parent;
                 if (p >= 0 && p < boneCount)
                 {
                     childCount[p]++;
@@ -1297,7 +1774,7 @@ namespace MikuPlayerReplacer
             }
             for (int i = 0; i < boneCount; i++)
             {
-                int p = src.Bones[i].Parent;
+                int p = physicsParent[i] >= 0 ? physicsParent[i] : src.Bones[i].Parent;
                 if (p >= 0 && p < boneCount && children[p] != null)
                 {
                     children[p][childCursor[p]++] = i;
@@ -1307,7 +1784,7 @@ namespace MikuPlayerReplacer
             Stack<int> stack = new Stack<int>();
             for (int i = boneCount - 1; i >= 0; i--)
             {
-                int p = src.Bones[i].Parent;
+                int p = physicsParent[i] >= 0 ? physicsParent[i] : src.Bones[i].Parent;
                 if (keep[i] && (p < 0 || p >= boneCount || !keep[p]))
                 {
                     stack.Push(i);
@@ -1388,6 +1865,11 @@ namespace MikuPlayerReplacer
 
             ModelData model = new ModelData();
             model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
+            model.HasNativeHairPhysics=HasNativeHairPhysics(src);
+            // Lattice cloth rigs point their bones' joints at the ring below; that
+            // is the only usable segment direction such a bone has.
+            Vector3[] graphTails=new Vector3[boneCount];
+            bool[] hasGraphTail=BuildGraphTails(src,graphTails);
             HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             for (int n = 0; n < order.Count; n++)
             {
@@ -1414,12 +1896,13 @@ namespace MikuPlayerReplacer
                 b.Name = boneName;
                 b.SecondaryMotion = secondaryMotion[i];
                 b.IkControl = pb.Ik;
+                b.PhysicsDriven = physicsDriven[i];
 
                 int newParent = -1;
-                int p = pb.Parent;
-                if (p >= 0 && p < boneCount && newIndex[p] >= 0)
+                int parentPmx = physicsParent[i] >= 0 ? physicsParent[i] : pb.Parent;
+                if (parentPmx >= 0 && parentPmx < boneCount && newIndex[parentPmx] >= 0)
                 {
-                    newParent = newIndex[p];
+                    newParent = newIndex[parentPmx];
                 }
                 b.Parent = newParent;
                 if (pb.InheritsRotation && pb.InheritParent >= 0 &&
@@ -1430,12 +1913,17 @@ namespace MikuPlayerReplacer
                     b.InheritRatio = pb.InheritRatio;
                 }
 
-                Vector3 world = ToGame(pb.Position);
+                Vector3 world = worldPos[i];
                 Vector3 parentWorld = newParent >= 0
-                    ? ToGame(src.Bones[p].Position)
+                    ? worldPos[parentPmx]
                     : Vector3.zero;
                 b.LocalPos = world - parentWorld;
                 b.LocalRot = Quaternion.identity;
+                // A tail is a direction, so the same mirror/scale applies without
+                // the parent offset.
+                b.Tail = ToGame(pb.Tail);
+                b.GraphTail = ToGame(graphTails[i]);
+                b.HasGraphTail = hasGraphTail[i];
                 model.Bones.Add(b);
             }
 
@@ -1449,6 +1937,8 @@ namespace MikuPlayerReplacer
                 // different files and MMD resolves them relative to the model.
                 m.Texture = TexturePaths.Normalize(pm.Texture);
                 m.Cull = pm.NoCull ? 0 : 2;
+                m.Diffuse = new Color(pm.Diffuse.x, pm.Diffuse.y, pm.Diffuse.z, 1f);
+                m.Alpha = Mathf.Clamp01(pm.Alpha);
                 model.Materials.Add(m);
             }
 
@@ -1715,6 +2205,24 @@ namespace MikuPlayerReplacer
                 for (int j = 0; j < count; j++)
                 {
                     float weight = wgt[j] / sum;
+#if ANDROID_PORT
+                    if (j == 0)
+                    {
+                        w.m_BoneIndex0 = idx[j]; w.m_Weight0 = weight;
+                    }
+                    else if (j == 1)
+                    {
+                        w.m_BoneIndex1 = idx[j]; w.m_Weight1 = weight;
+                    }
+                    else if (j == 2)
+                    {
+                        w.m_BoneIndex2 = idx[j]; w.m_Weight2 = weight;
+                    }
+                    else
+                    {
+                        w.m_BoneIndex3 = idx[j]; w.m_Weight3 = weight;
+                    }
+#else
                     if (j == 0)
                     {
                         w.boneIndex0 = idx[j]; w.weight0 = weight;
@@ -1731,6 +2239,7 @@ namespace MikuPlayerReplacer
                     {
                         w.boneIndex3 = idx[j]; w.weight3 = weight;
                     }
+#endif
                 }
                 md.Weights[i] = w;
             }
@@ -1765,14 +2274,43 @@ namespace MikuPlayerReplacer
             {
                 return DecodeBmp(data);
             }
+            if (data.Length >= 128 &&
+                data[0] == (byte)'D' && data[1] == (byte)'D' &&
+                data[2] == (byte)'S' && data[3] == (byte)' ')
+            {
+                return DecodeDds(data);
+            }
             return DecodeTga(data);
         }
 
         private static Texture2D Finish(Color32[] pixels, int width, int height)
         {
+            // MMD reads BMP/TGA through D3DX, which treats a file with no alpha
+            // data as opaque. A 32-bit file whose alpha bytes are all zero carries
+            // no usable transparency (many MMD BMPs store zero there); keeping it
+            // would draw the whole material invisible.
+            bool anyAlpha = false;
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                if (pixels[i].a != 0)
+                {
+                    anyAlpha = true;
+                    break;
+                }
+            }
+            if (!anyAlpha)
+            {
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    pixels[i].a = 255;
+                }
+            }
             Texture2D tex = new Texture2D(width, height, TextureFormat.RGBA32, true, false);
             tex.SetPixels32(pixels);
-            tex.Apply(true, true);
+            // Keep the CPU copy readable: the translucency pass samples the alpha
+            // at each material's UVs, and an unreadable texture made every material
+            // fall back to "assume translucent", blending the whole model.
+            tex.Apply(true, false);
             return tex;
         }
 
@@ -1836,6 +2374,203 @@ namespace MikuPlayerReplacer
             }
         }
 
+        /// <summary>
+        /// DDS (DXT1/DXT3/DXT5), first mip only. MMD models ship DDS sheets for
+        /// face and hair, and Unity's LoadImage does not understand the format:
+        /// it reports success and hands back an 8x8 placeholder, which is how a
+        /// whole face ended up textured with an unreadable smear. Only the base
+        /// level is decoded; the game and the alpha scan use it alone.
+        /// </summary>
+        private static Texture2D DecodeDds(byte[] d)
+        {
+            try
+            {
+                int height = BitConverter.ToInt32(d, 12);
+                int width = BitConverter.ToInt32(d, 16);
+                if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
+                {
+                    return null;
+                }
+                string fourcc = Encoding.ASCII.GetString(d, 84, 4);
+                int format;
+                int blockSize;
+                if (fourcc == "DXT1")
+                {
+                    format = 1;
+                    blockSize = 8;
+                }
+                else if (fourcc == "DXT2" || fourcc == "DXT3")
+                {
+                    // DXT2 is DXT3 with premultiplied colour; the models do not
+                    // use it, and reading it as DXT3 is still better than an
+                    // 8x8 placeholder.
+                    format = 2;
+                    blockSize = 16;
+                }
+                else if (fourcc == "DXT4" || fourcc == "DXT5")
+                {
+                    format = 3;
+                    blockSize = 16;
+                }
+                else
+                {
+                    return null;
+                }
+
+                int blocksX = (width + 3) / 4;
+                int blocksY = (height + 3) / 4;
+                const int offset = 128; // "DDS " + 31 dwords of header
+                if ((long)offset + (long)blocksX * blocksY * blockSize > d.Length)
+                {
+                    return null;
+                }
+
+                // DDS row 0 is the top row; Unity's pixel array is bottom-up.
+                Color32[] pixels = new Color32[width * height];
+                Color32[] palette = new Color32[4];
+                byte[] blockAlpha = new byte[16];
+                for (int by = 0; by < blocksY; by++)
+                {
+                    for (int bx = 0; bx < blocksX; bx++)
+                    {
+                        int block = offset + (by * blocksX + bx) * blockSize;
+                        int colorAt = format == 1 ? block : block + 8;
+                        if (format == 2)
+                        {
+                            // 8 bytes of 4-bit alpha, one nibble per pixel.
+                            ulong alphaBits = 0;
+                            for (int k = 0; k < 8; k++)
+                            {
+                                alphaBits |= (ulong)d[block + k] << (8 * k);
+                            }
+                            for (int i = 0; i < 16; i++)
+                            {
+                                blockAlpha[i] = (byte)((int)((alphaBits >> (4 * i)) & 0xF) * 17);
+                            }
+                        }
+                        else if (format == 3)
+                        {
+                            FillDxt5Alpha(d, block, blockAlpha);
+                        }
+
+                        int c0 = d[colorAt] | (d[colorAt + 1] << 8);
+                        int c1 = d[colorAt + 2] | (d[colorAt + 3] << 8);
+                        uint indices = (uint)(d[colorAt + 4]
+                            | (d[colorAt + 5] << 8) | (d[colorAt + 6] << 16)
+                            | (d[colorAt + 7] << 24));
+                        Expand565(c0, out palette[0]);
+                        Expand565(c1, out palette[1]);
+                        bool fourColors = format != 1 || c0 > c1;
+                        if (fourColors)
+                        {
+                            palette[2] = Mix(palette[0], palette[1], 2, 3);
+                            palette[3] = Mix(palette[0], palette[1], 1, 3);
+                        }
+                        else
+                        {
+                            palette[2] = Mix(palette[0], palette[1], 1, 2);
+                            palette[3] = new Color32(0, 0, 0, 0);
+                        }
+
+                        for (int y = 0; y < 4; y++)
+                        {
+                            int py = by * 4 + y;
+                            if (py >= height)
+                            {
+                                break;
+                            }
+                            int row = height - 1 - py;
+                            for (int x = 0; x < 4; x++)
+                            {
+                                int px = bx * 4 + x;
+                                if (px >= width)
+                                {
+                                    break;
+                                }
+                                int i = y * 4 + x;
+                                int ci = (int)((indices >> (2 * i)) & 0x3);
+                                Color32 color = palette[ci];
+                                if (format == 1)
+                                {
+                                    if (ci == 3 && !fourColors)
+                                    {
+                                        color.a = 0;
+                                    }
+                                    else
+                                    {
+                                        color.a = 255;
+                                    }
+                                }
+                                else
+                                {
+                                    color.a = blockAlpha[i];
+                                }
+                                pixels[row * width + px] = color;
+                            }
+                        }
+                    }
+                }
+                return Finish(pixels, width, height);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static void Expand565(int value, out Color32 color)
+        {
+            int r = (value >> 11) & 0x1F;
+            int g = (value >> 5) & 0x3F;
+            int b = value & 0x1F;
+            color = new Color32((byte)((r << 3) | (r >> 2)),
+                (byte)((g << 2) | (g >> 4)), (byte)((b << 3) | (b >> 2)), 255);
+        }
+
+        private static Color32 Mix(Color32 a, Color32 b, int wA, int wB)
+        {
+            return new Color32(
+                (byte)((a.r * wA + b.r * wB) / (wA + wB)),
+                (byte)((a.g * wA + b.g * wB) / (wA + wB)),
+                (byte)((a.b * wA + b.b * wB) / (wA + wB)),
+                (byte)((a.a * wA + b.a * wB) / (wA + wB)));
+        }
+
+        private static void FillDxt5Alpha(byte[] d, int block, byte[] alpha)
+        {
+            int a0 = d[block];
+            int a1 = d[block + 1];
+            ulong bits = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                bits |= (ulong)d[block + 2 + i] << (8 * i);
+            }
+            int[] palette = new int[8];
+            palette[0] = a0;
+            palette[1] = a1;
+            if (a0 > a1)
+            {
+                for (int i = 1; i <= 6; i++)
+                {
+                    palette[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+                }
+            }
+            else
+            {
+                for (int i = 1; i <= 4; i++)
+                {
+                    palette[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+                }
+                palette[6] = 0;
+                palette[7] = 255;
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                int ci = (int)((bits >> (3 * i)) & 0x7);
+                alpha[i] = (byte)palette[ci];
+            }
+        }
+
         private static Texture2D DecodeTga(byte[] d)
         {
             try
@@ -1864,6 +2599,10 @@ namespace MikuPlayerReplacer
                 int total = width * height;
                 int offset = 18 + idLength;
                 bool topDown = (descriptor & 0x20) != 0;
+                // Descriptor bits 0-3 are the alpha-channel bit count. Zero means
+                // the file carries no alpha even when it is stored as 32 bpp;
+                // D3DX (and therefore MMD) reads those pixels as opaque.
+                bool hasAlpha = bytesPerPixel == 4 && (descriptor & 0x0F) != 0;
                 // Same orientation rule as the BMP reader: TGA's default is a
                 // bottom-left origin, which already matches Unity's bottom-up pixel
                 // array, so only the optional top-left origin needs reversing.
@@ -1884,7 +2623,7 @@ namespace MikuPlayerReplacer
                         byte b = d[si];
                         byte g = d[si + 1];
                         byte r = d[si + 2];
-                        byte a = bytesPerPixel == 4 ? d[si + 3] : (byte)255;
+                        byte a = hasAlpha ? d[si + 3] : (byte)255;
                         pixels[row * width + x] = new Color32(r, g, b, a);
                     }
                 }
@@ -1909,7 +2648,7 @@ namespace MikuPlayerReplacer
                             byte b = d[p];
                             byte g = d[p + 1];
                             byte r = d[p + 2];
-                            byte a = bytesPerPixel == 4 ? d[p + 3] : (byte)255;
+                            byte a = hasAlpha ? d[p + 3] : (byte)255;
                             p += bytesPerPixel;
                             for (int k = 0; k < count && i < total; k++, i++)
                             {
@@ -1930,7 +2669,7 @@ namespace MikuPlayerReplacer
                                 byte b = d[p];
                                 byte g = d[p + 1];
                                 byte r = d[p + 2];
-                                byte a = bytesPerPixel == 4 ? d[p + 3] : (byte)255;
+                                byte a = hasAlpha ? d[p + 3] : (byte)255;
                                 p += bytesPerPixel;
                                 int y = i / width;
                                 int x = i % width;

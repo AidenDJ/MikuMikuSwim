@@ -23,6 +23,10 @@ namespace MikuPlayerReplacer
         private const float WindowHeight = 700f;
         private const int WindowId = 0x4D4D53;
 
+        // Manual window offset. On Android there is no GUILayout.Window, so the
+        // title-bar drag is implemented by hand; on desktop it stays zero.
+        private static Vector2 _pan;
+
         private enum CaptureMode
         {
             None,
@@ -32,16 +36,29 @@ namespace MikuPlayerReplacer
 
         internal static bool IsOpen
         {
+#if ANDROID_PORT
+            get { return AndroidConsole.IsOpen; }
+#else
             get { return _open; }
+#endif
         }
 
         internal static bool IsCapturing
         {
+#if ANDROID_PORT
+            // The mobile console has no key capture: there is no keyboard.
+            get { return false; }
+#else
             get { return _capture != CaptureMode.None; }
+#endif
         }
 
         internal static void EnsureHost()
         {
+#if ANDROID_PORT
+            AndroidConsole.EnsureHost();
+            return;
+#else
             if (_host != null)
             {
                 return;
@@ -64,10 +81,14 @@ namespace MikuPlayerReplacer
             {
                 _host = null;
             }
+#endif
         }
 
         internal static void Toggle()
         {
+#if ANDROID_PORT
+            AndroidConsole.Toggle();
+#else
             if (_open)
             {
                 Close();
@@ -76,10 +97,14 @@ namespace MikuPlayerReplacer
             {
                 Open();
             }
+#endif
         }
 
         internal static void Open()
         {
+#if ANDROID_PORT
+            AndroidConsole.Open();
+#else
             EnsureHost();
             if (_host == null)
             {
@@ -95,10 +120,14 @@ namespace MikuPlayerReplacer
             _savedVisible = Cursor.visible;
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
+#endif
         }
 
         internal static void Close()
         {
+#if ANDROID_PORT
+            AndroidConsole.Close();
+#else
             if (!_open)
             {
                 return;
@@ -106,6 +135,7 @@ namespace MikuPlayerReplacer
             _open = false;
             _capture = CaptureMode.None;
             RestoreCursor();
+#endif
         }
 
         private static CursorLockMode _savedLock = CursorLockMode.None;
@@ -159,7 +189,10 @@ namespace MikuPlayerReplacer
             _hintStyle.font = font;
             _hintStyle.fontSize = 13;
             _hintStyle.richText = false;
+#if !ANDROID_PORT
+            // The mobile metadata keeps only the getter for wordWrap.
             _hintStyle.wordWrap = true;
+#endif
 
             _buttonStyle = new GUIStyle(GUI.skin.button);
             _buttonStyle.font = font;
@@ -172,6 +205,11 @@ namespace MikuPlayerReplacer
 
         internal static void Draw()
         {
+#if ANDROID_PORT
+            // The mobile console is the uGUI panel in AndroidConsole; the IMGUI
+            // window would never receive input from the Input System backend.
+            return;
+#else
             if (!_open)
             {
                 return;
@@ -195,7 +233,9 @@ namespace MikuPlayerReplacer
                 // so it cannot also activate a focused button.
                 HandleCapture(plugin);
 
+#if !ANDROID_PORT
                 GUI.depth = -1000;
+#endif
                 Color previous = GUI.color;
                 GUI.color = new Color(0f, 0f, 0f, 0.35f);
                 GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height),
@@ -203,23 +243,70 @@ namespace MikuPlayerReplacer
                 // An invisible full-screen button behind the window swallows clicks
                 // that miss it, so they cannot reach the game underneath.
                 GUI.Button(new Rect(0f, 0f, Screen.width, Screen.height),
-                    "", GUIStyle.none);
+                    GUIContent.none, GUIStyle.none);
                 GUI.color = previous;
 
                 float w = Mathf.Min(WindowWidth, Screen.width - 40f);
                 float h = Mathf.Min(WindowHeight, Screen.height - 40f);
-                Rect rect = new Rect((Screen.width - w) * 0.5f,
-                    (Screen.height - h) * 0.5f, w, h);
-                GUILayout.Window(WindowId, rect, DrawWindow,
-                    UiText.T("MMS 控制台  MikuMikuSwim", "MMS Console  MikuMikuSwim"),
-                    _windowStyle);
+                Rect rect = new Rect((Screen.width - w) * 0.5f + _pan.x,
+                    (Screen.height - h) * 0.5f + _pan.y, w, h);
+                string title = UiText.T("MMS 控制台  MikuMikuSwim",
+                    "MMS Console  MikuMikuSwim");
+#if ANDROID_PORT
+                // GUILayout.Window is not in the mobile metadata. Draw the frame
+                // with a box and lay the body out inside an explicit area.
+                GUI.Box(rect, GUIContent.none, _windowStyle);
+                GUI.Label(new Rect(rect.x + 16f, rect.y + 5f, rect.width - 32f, 24f),
+                    title, _titleStyle);
+                GUILayout.BeginArea(new Rect(rect.x + 16f, rect.y + 30f,
+                    rect.width - 32f, rect.height - 42f));
+                DrawWindowBody(plugin);
+                GUILayout.EndArea();
+                HandleWindowDrag(rect);
+#else
+                GUILayout.Window(WindowId, rect, DrawWindow, title, _windowStyle);
+#endif
             }
             catch (Exception)
             {
                 // A GUI exception must never escape into the game's event loop.
             }
+#endif
         }
 
+#if ANDROID_PORT
+        // Without GUILayout.Window there is no DragWindow; the title strip drags
+        // the frame by moving _pan, which offsets the centred rect.
+        private static bool _dragging;
+        private static Vector2 _dragStart;
+
+        private static void HandleWindowDrag(Rect rect)
+        {
+            Event e = Event.current;
+            if (e == null)
+            {
+                return;
+            }
+            Rect titleBar = new Rect(rect.x, rect.y, rect.width, 30f);
+            if (e.type == EventType.MouseDown && titleBar.Contains(e.mousePosition))
+            {
+                _dragging = true;
+                _dragStart = e.mousePosition - _pan;
+                e.Use();
+            }
+            else if (e.type == EventType.MouseDrag && _dragging)
+            {
+                _pan = e.mousePosition - _dragStart;
+                e.Use();
+            }
+            else if (e.type == EventType.MouseUp)
+            {
+                _dragging = false;
+            }
+        }
+#endif
+
+#if !ANDROID_PORT
         private static void DrawWindow(int id)
         {
             MikuPlayerReplacerPlugin plugin = MikuPlayerReplacerPlugin.InstanceBox;
@@ -227,9 +314,19 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+            DrawWindowBody(plugin);
+            if (GUI.changed)
+            {
+                // Keeps a dragged window usable; no config is written by layout.
+            }
+            GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
+        }
+#endif
 
-            GUILayout.Label(UiText.T("MMS 总开关", "MMS master switch"), _titleStyle);
-            bool enabled = GUILayout.Toggle(plugin.MasterEnabled,
+        private static void DrawWindowBody(MikuPlayerReplacerPlugin plugin)
+        {
+            Label(UiText.T("MMS 总开关", "MMS master switch"), _titleStyle);
+            bool enabled = Toggle(plugin.MasterEnabled,
                 UiText.T("  启用模型替换（关闭后恢复游戏原角色）",
                     "  Enable model replacement (off = vanilla character)"),
                 _toggleStyle);
@@ -237,65 +334,62 @@ namespace MikuPlayerReplacer
             {
                 plugin.SetMasterEnabled(enabled);
             }
-            GUILayout.Label(plugin.MasterEnabled
+            Label(plugin.MasterEnabled
                 ? UiText.T("状态：已开启", "Status: on")
                 : UiText.T("状态：已关闭，原版角色已恢复",
                     "Status: off, vanilla character restored"), _hintStyle);
 
             string model = plugin.ActiveModelId;
-            GUILayout.Label(UiText.T("当前模型：", "Current model: ") +
+            Label(UiText.T("当前模型：", "Current model: ") +
                 (string.IsNullOrEmpty(model)
                     ? UiText.T("未选择（Models 文件夹为空）",
                         "none (Models folder is empty)")
                     : model), _hintStyle);
 
             GUILayout.Space(8f);
-            GUILayout.Label(UiText.T("界面语言", "Interface language"), _titleStyle);
-            using (new GUILayout.HorizontalScope())
-            {
-                DrawLanguageButton(plugin, UiText.T("自动", "Auto"), UiLanguageMode.Auto);
-                DrawLanguageButton(plugin, "中文", UiLanguageMode.Chinese);
-                DrawLanguageButton(plugin, "English", UiLanguageMode.English);
-            }
+            Label(UiText.T("界面语言", "Interface language"), _titleStyle);
+            GUILayout.BeginHorizontal();
+            DrawLanguageButton(plugin, UiText.T("自动", "Auto"), UiLanguageMode.Auto);
+            DrawLanguageButton(plugin, "中文", UiLanguageMode.Chinese);
+            DrawLanguageButton(plugin, "English", UiLanguageMode.English);
+            GUILayout.EndHorizontal();
 
             GUILayout.Space(8f);
-            GUILayout.Label(UiText.T("按键设置", "Key bindings"), _titleStyle);
-            using (new GUILayout.HorizontalScope())
+            Label(UiText.T("按键设置", "Key bindings"), _titleStyle);
+            GUILayout.BeginHorizontal();
+            Label(UiText.T("菜单键位（打开 PDA 模型页）：",
+                "Menu key (opens the PDA model page): ") +
+                KeyLabel(plugin.MenuKeyCode), _labelStyle);
+            if (Button(_capture == CaptureMode.Menu
+                    ? UiText.T("按下按键…", "Press a key...")
+                    : UiText.T("修改", "Change"),
+                    _buttonStyle, GUILayout.Width(96f)))
             {
-                GUILayout.Label(UiText.T("菜单键位（打开 PDA 模型页）：",
-                    "Menu key (opens the PDA model page): ") +
-                    KeyLabel(plugin.MenuKeyCode), _labelStyle);
-                if (GUILayout.Button(_capture == CaptureMode.Menu
-                        ? UiText.T("按下按键…", "Press a key...")
-                        : UiText.T("修改", "Change"),
-                        _buttonStyle, GUILayout.Width(96f)))
-                {
-                    _capture = CaptureMode.Menu;
-                }
+                _capture = CaptureMode.Menu;
             }
-            using (new GUILayout.HorizontalScope())
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            Label(UiText.T("控制台键位（打开本窗口）：",
+                "Console key (opens this window): ") +
+                KeyLabel(plugin.ConsoleKeyCode), _labelStyle);
+            if (Button(_capture == CaptureMode.Console
+                    ? UiText.T("按下按键…", "Press a key...")
+                    : UiText.T("修改", "Change"),
+                    _buttonStyle, GUILayout.Width(96f)))
             {
-                GUILayout.Label(UiText.T("控制台键位（打开本窗口）：",
-                    "Console key (opens this window): ") +
-                    KeyLabel(plugin.ConsoleKeyCode), _labelStyle);
-                if (GUILayout.Button(_capture == CaptureMode.Console
-                        ? UiText.T("按下按键…", "Press a key...")
-                        : UiText.T("修改", "Change"),
-                        _buttonStyle, GUILayout.Width(96f)))
-                {
-                    _capture = CaptureMode.Console;
-                }
+                _capture = CaptureMode.Console;
             }
+            GUILayout.EndHorizontal();
             if (_capture != CaptureMode.None)
             {
-                GUILayout.Label(UiText.T("请按下一个按键（Esc 取消）",
+                Label(UiText.T("请按下一个按键（Esc 取消）",
                     "Press a key (Esc cancels)"), _hintStyle);
             }
 
             GUILayout.Space(8f);
-            GUILayout.Label(UiText.T("音效", "Audio"), _titleStyle);
+            Label(UiText.T("音效", "Audio"), _titleStyle);
             bool mute = plugin.MutePlayerSounds != null && plugin.MutePlayerSounds.Value;
-            bool muteNew = GUILayout.Toggle(mute,
+            bool muteNew = Toggle(mute,
                 UiText.T("  屏蔽主角音效（受伤痛呼、跳跃喘气、水下换气）",
                     "  Mute player voice (hurt, jump, breath)"), _toggleStyle);
             if (muteNew != mute && plugin.MutePlayerSounds != null)
@@ -307,38 +401,68 @@ namespace MikuPlayerReplacer
             }
 
             GUILayout.Space(10f);
-            using (new GUILayout.HorizontalScope())
+            GUILayout.BeginHorizontal();
+            if (Button(UiText.T("打开模型页", "Open model page"),
+                    _buttonStyle))
             {
-                if (GUILayout.Button(UiText.T("打开模型页", "Open model page"),
-                        _buttonStyle))
-                {
-                    Close();
-                    plugin.OpenModelTab();
-                }
-                if (GUILayout.Button(UiText.T("重建当前模型", "Rebuild current model"),
-                        _buttonStyle))
-                {
-                    plugin.RebuildModel();
-                }
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Button(UiText.T("关闭", "Close"), _buttonStyle,
-                        GUILayout.Width(80f)))
-                {
-                    Close();
-                }
+                Close();
+                plugin.OpenModelTab();
             }
-            GUILayout.Label(UiText.T(
+            if (Button(UiText.T("重建当前模型", "Rebuild current model"),
+                    _buttonStyle))
+            {
+                plugin.RebuildModel();
+            }
+            ExpandibleGap();
+            if (Button(UiText.T("关闭", "Close"), _buttonStyle,
+                    GUILayout.Width(80f)))
+            {
+                Close();
+            }
+            GUILayout.EndHorizontal();
+            Label(UiText.T(
                 "按 " + KeyLabel(plugin.ConsoleKeyCode) +
                 " 打开或关闭控制台；菜单键位也可以在这里改。",
                 "Press " + KeyLabel(plugin.ConsoleKeyCode) +
                 " to open or close the console; the menu key can be changed " +
                 "here too."), _hintStyle);
+        }
 
-            if (GUI.changed)
-            {
-                // Keeps a dragged window usable; no config is written by layout.
-            }
-            GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
+        // ---- layout shims ---------------------------------------------------
+        // IL2CPP interop only keeps the GUIContent-based overloads that take a
+        // GUIStyle, so these wrappers keep the call sites readable.
+
+        private static void Label(string text, GUIStyle style)
+        {
+            GUILayout.Label(text, style);
+        }
+
+        private static bool Button(string text, GUIStyle style, params GUILayoutOption[] options)
+        {
+#if ANDROID_PORT
+            return GUILayout.DoButton(new GUIContent(text), style, options);
+#else
+            return GUILayout.Button(text, style, options);
+#endif
+        }
+
+        private static bool Toggle(bool value, string text, GUIStyle style)
+        {
+#if ANDROID_PORT
+            return GUILayout.DoToggle(value, new GUIContent(text), style, null);
+#else
+            return GUILayout.Toggle(value, text, style);
+#endif
+        }
+
+        /// <summary>Pushes following controls to the right inside a horizontal row.</summary>
+        private static void ExpandibleGap()
+        {
+#if ANDROID_PORT
+            GUILayout.Label("", GUILayout.ExpandWidth(true));
+#else
+            GUILayout.FlexibleSpace();
+#endif
         }
 
         /// <summary>
@@ -350,7 +474,7 @@ namespace MikuPlayerReplacer
             UiLanguageMode mode)
         {
             bool active = UiText.Mode == mode;
-            if (GUILayout.Button(active ? "[" + label + "]" : label, _buttonStyle,
+            if (Button(active ? "[" + label + "]" : label, _buttonStyle,
                     GUILayout.Width(100f)) && !active)
             {
                 UiText.SetMode(mode);

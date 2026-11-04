@@ -54,11 +54,20 @@ namespace MikuPlayerReplacer
             _cinematicArms.bones = bones;
             _cinematicArms.rootBone = _bodyRenderer.rootBone;
             _cinematicArms.sharedMaterials = _bodyRenderer.sharedMaterials;
+#if ANDROID_PORT
+            // The mobile metadata keeps only the setters for these Renderer
+            // getters. updateWhenOffscreen makes the skinned bounds irrelevant
+            // to culling, and the clone does not receive shadows anyway.
+            _cinematicArms.updateWhenOffscreen = true;
+            _cinematicArms.shadowCastingMode = ShadowCastingMode.Off;
+            _cinematicArms.receiveShadows = true;
+#else
             _cinematicArms.localBounds = _bodyRenderer.localBounds;
             _cinematicArms.updateWhenOffscreen = true;
             // The original body continues to cast the complete shadow.
             _cinematicArms.shadowCastingMode = ShadowCastingMode.Off;
             _cinematicArms.receiveShadows = _bodyRenderer.receiveShadows;
+#endif
             _cinematicArms.enabled = false;
             RefreshCinematicArms();
             SkyApplier sky = _container.GetComponent<SkyApplier>();
@@ -211,8 +220,7 @@ namespace MikuPlayerReplacer
         }
 
         private bool CameraTouchesTorso(Camera cam, float pad)
-        {
-            Vector3 sample = cam.transform.position + cam.transform.forward * cam.nearClipPlane;
+        {            Vector3 sample = cam.transform.position + cam.transform.forward * cam.nearClipPlane;
             for (int i = 0; i < _bodySlices.Count; i++)
             {
                 BodySlices s = _bodySlices[i];
@@ -248,7 +256,7 @@ namespace MikuPlayerReplacer
                 && _headRenderer != null && _headBone != null)
             {
                 // Include the near-plane corners, not just the camera's centre.
-                pad = cam.nearClipPlane * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad)
+                pad = cam.nearClipPlane * Mathf.Tan(cam.fieldOfView * 0.5f * MmsMath.Deg2Rad)
                     * Mathf.Sqrt(1f + cam.aspect * cam.aspect);
                 Bounds bounds = _headRenderer.bounds;
                 bounds.Expand(pad * 2f);

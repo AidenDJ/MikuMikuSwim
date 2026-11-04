@@ -12,10 +12,11 @@ namespace MikuPlayerReplacer
     {
         public string Name; public int Parent; public Vector3 LocalPos;
         public int SecondaryMotion = -1;
-        public Quaternion LocalRot; public bool InheritsRotation, IkControl;
+        public Quaternion LocalRot; public bool InheritsRotation, IkControl, PhysicsDriven;
         public int InheritParent = -1; public float InheritRatio;
+        public Vector3 Tail; public Vector3 GraphTail; public bool HasGraphTail;
     }
-    internal sealed class MaterialData { public string Name, Texture; public int Cull; }
+    internal sealed class MaterialData { public string Name, Texture; public int Cull; public Color Diffuse = Color.white; public float Alpha = 1f; }
     internal sealed class MeshData
     {
         public const int RoleBody = 0, RoleHead = 1;
@@ -26,6 +27,7 @@ namespace MikuPlayerReplacer
     internal sealed class ModelData
     {
         public bool PreserveYybHairLayout;
+        public bool HasNativeHairPhysics;
         public readonly List<BoneData> Bones = new List<BoneData>();
         public readonly List<MaterialData> Materials = new List<MaterialData>();
         public readonly List<MeshData> Meshes = new List<MeshData>();
@@ -110,7 +112,9 @@ namespace MikuPlayerReplacer
             catch(Exception error)
             {
                 for(Exception e=error;e!=null;e=e.InnerException)
+                {
                     Console.WriteLine("CHECK FAILED: "+e.GetType().FullName+" / "+e.Message);
+                }
                 Environment.ExitCode=1;
             }
         }
@@ -166,6 +170,19 @@ namespace MikuPlayerReplacer
                 {
                     PmxBone b=source.Bones[i];
                     Console.WriteLine(i+"\t"+b.Parent+"\t"+b.Name+"\t"+b.EnglishName);
+                }
+                return;
+            }
+            if (args.Length > 1 && args[1] == "--model-bones")
+            {
+                ModelData modelBones=PmxConverter.Convert(source,"model-bones");
+                Vector3[] boneWorld=new Vector3[modelBones.Bones.Count];
+                for(int i=0;i<modelBones.Bones.Count;i++)
+                {
+                    BoneData b=modelBones.Bones[i];
+                    boneWorld[i]=b.LocalPos+(b.Parent>=0?boneWorld[b.Parent]:Vector3.zero);
+                    Console.WriteLine(i+"\t"+b.Parent+"\t"+b.Name+"\tkind="+b.SecondaryMotion
+                        +"\tpos="+boneWorld[i].ToString("F3"));
                 }
                 return;
             }

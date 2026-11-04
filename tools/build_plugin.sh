@@ -38,6 +38,10 @@ MANAGED="$GAME/Subnautica_Data/Managed"
   "$ROOT/src/PlayerModelReplacer/AdaptiveHeldIk.cs" \
   "$ROOT/src/PlayerModelReplacer/CinematicArmGeometry.cs" \
   "$ROOT/src/PlayerModelReplacer/CinematicCompatibility.cs" \
-  "$ROOT/src/PlayerModelReplacer/NeckCapGeometry.cs"
+  "$ROOT/src/PlayerModelReplacer/NeckCapGeometry.cs" \
+  "$ROOT/src/PlayerModelReplacer/MathCompat.cs" \
+  "$ROOT/src/PlayerModelReplacer/DelegateCompat.cs" \
+  "$ROOT/src/PlayerModelReplacer/ObjectCompat.cs" \
+  "$ROOT/src/PlayerModelReplacer/AndroidTouchInput.cs"
 
 ls -la "$ROOT/build/plugin/PlayerModelReplacer.dll"

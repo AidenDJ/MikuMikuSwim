@@ -1,3 +1,29 @@
-build/
-*.log
+# Build outputs and local test artifacts
+/build/
+/dist/
+/logs/
+
+# Local game copies, backups and downloaded packages (gigabytes, never in git)
+/Subnautica/
+/game_backup/
+/_downloads/
+/Android/
+/assets/
+/notes/
+/unity/
+
+# Tool binaries (ilspycmd and its store)
+/tools/ilspy/
+
+# Model / network leftovers
+*.blend
+*.blend1
+*.pmx
+*.zip
+*.7z
+*.dll
 *.pdb
+*.mdb
+
+# The repo ships this one build for people who just want to drop the folder in
+!/BepInEx/plugins/PlayerModelReplacer/PlayerModelReplacer.dll

@@ -138,10 +138,17 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < Math.Min(4, ranked.Count); i++)
                 { bones[i] = ranked[i].Key; shares[i] = ranked[i].Value; total += shares[i]; }
                 if (total <= 0f) continue;
+#if ANDROID_PORT
+                BoneWeight centerWeight = new BoneWeight {
+                    m_BoneIndex0 = bones[0], m_BoneIndex1 = bones[1], m_BoneIndex2 = bones[2], m_BoneIndex3 = bones[3],
+                    m_Weight0 = shares[0] / total, m_Weight1 = shares[1] / total,
+                    m_Weight2 = shares[2] / total, m_Weight3 = shares[3] / total };
+#else
                 BoneWeight centerWeight = new BoneWeight {
                     boneIndex0 = bones[0], boneIndex1 = bones[1], boneIndex2 = bones[2], boneIndex3 = bones[3],
                     weight0 = shares[0] / total, weight1 = shares[1] / total,
                     weight2 = shares[2] / total, weight3 = shares[3] / total };
+#endif
                 List<int> tris = new List<int>();
                 // Separate vertices on each side give valid lighting normals;
                 // the opaque cap remains visible from either side of the opening.

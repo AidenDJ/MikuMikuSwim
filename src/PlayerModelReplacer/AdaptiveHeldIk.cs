@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -429,7 +429,7 @@ namespace MikuPlayerReplacer
                 if (offset.sqrMagnitude > 1e-8f)
                 {
                     Quaternion assist = Quaternion.FromToRotation(offset, target - clav.position);
-                    float maxAngle = Mathf.Min(18f, excess / offset.magnitude * Mathf.Rad2Deg);
+                    float maxAngle = Mathf.Min(18f, excess / offset.magnitude * MmsMath.Rad2Deg);
                     clav.rotation = Quaternion.RotateTowards(Quaternion.identity, assist, maxAngle) * clav.rotation;
                 }
             }
@@ -653,7 +653,7 @@ namespace MikuPlayerReplacer
             // cone; avoid the native call in this common case.
             if (alignment >= .5f) return candidate;
             // The allowed elbow arc is at most 60 degrees from outward/downward.
-            return Vector3.RotateTowards(safe, candidate, Mathf.PI / 3f, 0f).normalized;
+            return Vector3.RotateTowards(safe, candidate, MmsMath.PI / 3f, 0f).normalized;
         }
 
         private static float DistributeAdaptiveTwist(Transform upper, Transform elbow,

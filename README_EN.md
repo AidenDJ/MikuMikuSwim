@@ -5,11 +5,15 @@ A BepInEx 5 plugin for **Subnautica** that replaces the player character with a 
 at runtime and retargets 55 bones (legs, arms, all fingers), so swimming, walking, arm and
 finger animations follow the game character.
 
-Version **0.1.2** — English interface. The PDA model page, the MMS console (F2) and the
-first-run notice are now bilingual. The language follows the game's own language setting
-and changes with it live; the MMS console has an **Interface language** row for switching
-on the spot, and `UiLanguage` under `[Interface]` in the config file forces one (hand
-edits need a restart). Models, physics and rig logic are unchanged.
+Version **0.1.4** — compatibility with The Prototype. With that mod (and its SuitLib
+dependency) installed, worn gear disappeared on load and nothing could be equipped or held.
+The cause is on their side: the game restores worn gear item by item through
+`Equipment.AddItem -> NotifyEquip -> onEquip`, and their callbacks can throw inside that
+chain, which aborts the restore. MMS now detects those types and skips or swallows their
+exceptions (logged once, `[Compatibility] ForeignModGuards` turns it off), so the restore
+survives. The PDA tab no longer hard-codes `(PDATab)8`, and a non-ASCII game path — which
+makes every Harmony patch fail with `Illegal byte sequence` — is now reported at startup.
+Version 0.1.3 model compatibility fixes are unchanged below.
 
 > **No models are included.** You supply your own PMX models and textures.
 > MMS only loads them; each model remains subject to its author's own license.
