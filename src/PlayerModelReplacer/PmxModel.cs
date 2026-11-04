@@ -67,6 +67,13 @@ namespace MikuPlayerReplacer
         public int[][] VertexBones;
         public float[][] VertexWeights;
         public int[] Indices;
+        // VRM bones carry a bind rotation; PMX bones do not. When these are set the
+        // converter takes the local transform from them instead of assuming an
+        // identity rotation at the parent-relative offset.
+        public bool AlreadyUnitySpace;
+        public Vector3[] BoneWorldPos;
+        public Quaternion[] BoneWorldRot;
+        public Vector3[] BoneLocalPos;
         public readonly List<PmxRigidBody> RigidBodies = new List<PmxRigidBody>();
         public readonly List<PmxJoint> Joints = new List<PmxJoint>();
         public bool PhysicsMetadataAvailable;
@@ -788,7 +795,56 @@ namespace MikuPlayerReplacer
                 viaD = true;
                 return mapped;
             }
+            // A VRM already arrives with the game's own bone names (VrmReader builds
+            // them from the humanoid map), so the target name is the source name.
+            if (InternalNames.Contains(canon))
+            {
+                return canon;
+            }
             return null;
+        }
+
+        /// <summary>The names the importer renames every rig to (VrmReader emits
+        /// these directly). Kept next to NameMap so a VRM bone is claimed by the
+        /// retarget instead of being folded into its nearest kept ancestor.</summary>
+        private static readonly HashSet<string> InternalNames = BuildInternalNames();
+
+        private static HashSet<string> BuildInternalNames()
+        {
+            HashSet<string> set = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "hips", "lower_body", "spine_1", "chest", "neck", "head_rig",
+                "toe_L_rig", "toe_R",
+                "miku_root", "miku_center", "miku_center_ctrl", "miku_groove"
+            };
+            string[] core =
+            {
+                "clav_P_", "clav_C_", "clav_", "shoulder_", "arm_twist_",
+                "elbow_", "hand_", "thigh_", "calf_", "ankle_"
+            };
+            string[] sides = { "L", "R" };
+            for (int s = 0; s < sides.Length; s++)
+            {
+                for (int c = 0; c < core.Length; c++)
+                {
+                    set.Add(core[c] + sides[s]);
+                }
+                string[] fingers = { "thumb", "point", "midl", "ring", "pinky" };
+                string[] parts = { "base", "mid", "tip" };
+                for (int f = 0; f < fingers.Length; f++)
+                {
+                    for (int p = 0; p < parts.Length; p++)
+                    {
+                        set.Add("hand_" + sides[s] + "_" + fingers[f] + "_" + parts[p]);
+                    }
+                    // The game rig names the right-hand tips with a _rig suffix.
+                    if (sides[s] == "R")
+                    {
+                        set.Add("hand_R_" + fingers[f] + "_tip_rig");
+                    }
+                }
+            }
+            return set;
         }
 
         /// <summary>
@@ -1109,7 +1165,7 @@ namespace MikuPlayerReplacer
             int n = src.Bones.Count;
             for (int i = 0; i < n; i++)
             {
-                worldPos[i] = ToGame(src.Bones[i].Position);
+                worldPos[i] = src.AlreadyUnitySpace ? src.Bones[i].Position : ToGame(src.Bones[i].Position);
             }
             // -1 marks a bone without a dynamic body; it is never moved.
             float[] nearest = new float[n];
@@ -1750,6 +1806,21 @@ namespace MikuPlayerReplacer
             ApplyRigidBodyPlacement(src, secondaryMotion, physicsDriven, worldPos);
             int[] physicsParent = BuildPhysicsParents(src, secondaryMotion, physicsDriven, keep, worldPos);
 
+            // VRM bind rotations, conjugated into game space (the same 180 degree Y
+            // rotation the positions get from ToGame). PMX leaves this null.
+            Quaternion[] boneWorldRot = null;
+            if (src.BoneWorldRot != null && src.BoneWorldRot.Length == boneCount)
+            {
+                boneWorldRot = new Quaternion[boneCount];
+                for (int i = 0; i < boneCount; i++)
+                {
+                    Quaternion q = src.BoneWorldRot[i];
+                    boneWorldRot[i] = src.AlreadyUnitySpace
+                        ? q
+                        : new Quaternion(-q.x, q.y, -q.z, q.w);
+                }
+            }
+
             int[] newIndex = new int[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
@@ -1864,6 +1935,7 @@ namespace MikuPlayerReplacer
             }
 
             ModelData model = new ModelData();
+            model.VrmSource = src.AlreadyUnitySpace;
             model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
             model.HasNativeHairPhysics=HasNativeHairPhysics(src);
             // Lattice cloth rigs point their bones' joints at the ring below; that
@@ -1917,8 +1989,22 @@ namespace MikuPlayerReplacer
                 Vector3 parentWorld = newParent >= 0
                     ? worldPos[parentPmx]
                     : Vector3.zero;
-                b.LocalPos = world - parentWorld;
-                b.LocalRot = Quaternion.identity;
+                if (boneWorldRot != null)
+                {
+                    // VRM: bones have a real bind rotation, so the local transform is
+                    // expressed in the parent's bind frame instead of a plain offset.
+                    Quaternion parentRot = parentPmx >= 0
+                        ? boneWorldRot[parentPmx]
+                        : Quaternion.identity;
+                    Quaternion invParent = Quaternion.Inverse(parentRot);
+                    b.LocalPos = invParent * (world - parentWorld);
+                    b.LocalRot = invParent * boneWorldRot[i];
+                }
+                else
+                {
+                    b.LocalPos = world - parentWorld;
+                    b.LocalRot = Quaternion.identity;
+                }
                 // A tail is a direction, so the same mirror/scale applies without
                 // the parent offset.
                 b.Tail = ToGame(pb.Tail);
@@ -2129,8 +2215,8 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < n; i++)
             {
                 int v = used[i];
-                md.Vertices[i] = ToGame(src.Positions[v]);
-                Vector3 nrm = DirToGame(src.Normals[v]);
+                md.Vertices[i] = src.AlreadyUnitySpace ? src.Positions[v] : ToGame(src.Positions[v]);
+                Vector3 nrm = src.AlreadyUnitySpace ? src.Normals[v] : DirToGame(src.Normals[v]);
                 md.Normals[i] = nrm.sqrMagnitude > 1e-8f ? nrm.normalized : Vector3.up;
                 // PMX UV origin is the top-left corner; Unity's is bottom-left.
                 md.Uvs[i] = new Vector2(src.Uvs[v].x, 1f - src.Uvs[v].y);

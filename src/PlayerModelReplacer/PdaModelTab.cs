@@ -562,6 +562,7 @@ namespace MikuPlayerReplacer
         private readonly List<MaterialRowView> _materialRows = new List<MaterialRowView>();
         private readonly List<Button> _modelButtons = new List<Button>();
         private readonly List<Text> _modelLabels = new List<Text>();
+        private readonly List<LayoutElement> _modelRowLayouts = new List<LayoutElement>();
         private string _materialListKey;
         private float _nextPreviewRender;
 
@@ -2733,6 +2734,61 @@ namespace MikuPlayerReplacer
             BuildMaterialList();
         }
 
+        /// <summary>One line per model row while verbose logging is on: the exact
+        /// label, its measured width against the row width, and the first character
+        /// the UI font has no glyph for (blank rows are usually a font problem).</summary>
+        private void LogRowDiagnostics(int index, string label, Text text)
+        {
+            try
+            {
+                RectTransform rt = text.rectTransform;
+                float width = rt != null ? rt.rect.width : 0f;
+                Font font = text.font;
+                string missing = "";
+                if (font != null)
+                {
+                    for (int c = 0; c < label.Length; c++)
+                    {
+                        if (!font.HasCharacter(label[c]))
+                        {
+                            missing = " first-missing=U+" + ((int)label[c]).ToString("X4");
+                            break;
+                        }
+                    }
+                }
+                MikuPlayerReplacerPlugin.LogFromPatch("PdaRow[" + index + "] len=" + label.Length
+                    + " width=" + width.ToString("F0") + " pref=" + text.preferredWidth.ToString("F0")
+                    + " font=" + (font != null ? font.name : "none") + missing
+                    + " text=[" + label + "]");
+            }
+            catch (Exception)
+            {
+            }
+        }
+        /// <summary>Grows a model row until its whole label fits. The label wraps,
+        /// and a fixed 34 px row used to hide everything after the first line - which
+        /// looked like the model had no name at all for long folder names.</summary>
+        private void FitModelRow(int index, string label)
+        {
+            if (index < 0 || index >= _modelRowLayouts.Count)
+            {
+                return;
+            }
+            Text row = _modelLabels[index];
+            LayoutElement le = _modelRowLayouts[index];
+            float width = row.rectTransform.rect.width;
+            float needed = row.preferredWidth;
+            float line = row.fontSize + 6f;
+            int lines = (width > 10f && needed > width)
+                ? Mathf.Clamp(Mathf.CeilToInt(needed / width), 2, 4)
+                : 1;
+            float height = Mathf.Max(TouchRow(34f), lines * line + 4f);
+            if (Mathf.Abs(le.preferredHeight - height) > 0.5f)
+            {
+                le.preferredHeight = height;
+                le.minHeight = height;
+            }
+        }
         private void BuildModelList()
         {
             if (_modelContent == null)
@@ -2777,7 +2833,11 @@ namespace MikuPlayerReplacer
                     le.preferredHeight = le.minHeight = TouchRow(34f);
                     b.onClick.AddListener(MmsDelegates.Act(() => OnModelClicked(index)));
                     _modelButtons.Add(b);
-                    _modelLabels.Add(b.GetComponentInChildren<Text>());
+                    Text rowText = b.GetComponentInChildren<Text>();
+                    // Left aligned so a truncated tail never hides the name's start.
+                    rowText.alignment = TextAnchor.MiddleLeft;
+                    _modelLabels.Add(rowText);
+                    _modelRowLayouts.Add(le);
                 }
             }
             for (int i = 0; i < p.ModelCount; i++)
@@ -2791,6 +2851,8 @@ namespace MikuPlayerReplacer
                 }
                 _modelLabels[i].text = label;
                 _modelButtons[i].targetGraphic.color = highlighted ? RowActiveColor : RowColor;
+                FitModelRow(i, label);
+                if (MikuPlayerReplacerPlugin.VerboseLoggingEnabled()) LogRowDiagnostics(i, label, _modelLabels[i]);
             }
         }
 

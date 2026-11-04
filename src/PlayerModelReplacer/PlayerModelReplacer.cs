@@ -91,6 +91,10 @@ namespace MikuPlayerReplacer
         public readonly List<MaterialData> Materials = new List<MaterialData>();
         public readonly List<MeshData> Meshes = new List<MeshData>();
 
+        // A VRM is authored facing -Z; the container gets an extra half turn so it
+        // faces the same way as a PMX, without touching the bind rotations.
+        public bool VrmSource;
+
         // Imported models get their arm rest pose rotated onto the game's bind pose.
         // That bakes into the vertex data, so it may only happen once per model.
         public bool ArmPoseBaked;
@@ -220,7 +224,7 @@ namespace MikuPlayerReplacer
         public const string PluginGuid = "com.miku.subnautica.playerreplacer";
         // MMS = MikuMikuSwim: the mod's short name, also the PDA tab label.
         public const string PluginName = "MMS";
-        public const string PluginVersion = "0.1.4";
+        public const string PluginVersion = "0.1.5";
 
         // ---- configuration ----
         private ConfigEntry<float> _scale;
@@ -229,6 +233,8 @@ namespace MikuPlayerReplacer
         // top of the Scale config so the model approaches the vanilla body size.
         private float _scaleFit = 1f;
         private ConfigEntry<float> _yaw;
+        private ConfigEntry<float> _vrmYaw;
+        private ConfigEntry<bool> _vrmMirrorSides;
         private ConfigEntry<float> _offsetX;
         private ConfigEntry<float> _offsetY;
         private ConfigEntry<float> _offsetZ;
@@ -498,6 +504,8 @@ namespace MikuPlayerReplacer
 
         // ---- runtime objects ----
         private Transform _container;
+        private int _hairChainSerial;
+        private int _importedHairStrands;
         private Transform _armature;
         private Transform _playerView;
         private Transform _maleGeo;
@@ -3503,6 +3511,19 @@ namespace MikuPlayerReplacer
             _consoleKeyCode = ParseKey(_consoleKey.Value, KeyCode.F2);
             _yaw = Config.Bind("Model", "Yaw", 0f,
                 "Extra yaw (degrees) applied to the model.");
+            _vrmYaw = Config.Bind("Model", "VrmRotation", 180f,
+                "Extra yaw (degrees) applied to a VRM model when it is imported. VRM 0.x files "
+                + "face -Z, so 180 turns them the same way as a PMX. Baked into the vertices and "
+                + "bind rotations at import, because the per-frame retarget overwrites bone "
+                + "rotations and a container-only yaw would not stick. Try 0 if the model still "
+                + "faces backwards.");
+            _vrmMirrorSides = Config.Bind("Model", "VrmMirrorSides", true,
+                "Swap the left/right humanoid bone names of a VRM when importing. VRM 0.x files "
+                + "label the sides for their own -Z facing; with VrmRotation 180 the labels have "
+                + "to be swapped for the game's left arm to drive the model's left arm. Turn off "
+                + "if the arms are mirrored (or raised).");
+            s_vrmYaw = _vrmYaw.Value;
+            s_vrmMirrorSides = _vrmMirrorSides.Value;
             _offsetX = Config.Bind("Model", "OffsetX", 0f, "Extra local X offset.");
             _offsetY = Config.Bind("Model", "OffsetY", 0f, "Extra local Y offset.");
             _offsetZ = Config.Bind("Model", "OffsetZ", 0f, "Extra local Z offset.");
@@ -4029,6 +4050,18 @@ namespace MikuPlayerReplacer
             SaveConfigIfDirty();
         }
 
+        /// <summary>Reads a model file: PMX natively, VRM through the glTF converter
+        /// in VrmModel.cs. Both produce the same intermediate PmxData.</summary>
+        private static float s_vrmYaw = 180f;
+        private static bool s_vrmMirrorSides = true;
+
+        private static PmxData ReadModelSource(string path)
+        {
+            return VrmReader.LooksLikeVrm(path)
+                ? VrmReader.Read(path, s_vrmYaw, s_vrmMirrorSides)
+                : PmxReader.Read(path);
+        }
+
         private bool TryPatch(Harmony harmony, Type type, string what)
         {
             try
@@ -4243,7 +4276,12 @@ namespace MikuPlayerReplacer
                 string[] pmx;
                 try
                 {
-                    pmx = Directory.GetFiles(dirs[i], "*.pmx", SearchOption.AllDirectories);
+                    // PMX is the native format; VRM is converted into the same
+                    // PmxData by VrmReader, so both can live in one folder.
+                    List<string> found = new List<string>();
+                    found.AddRange(Directory.GetFiles(dirs[i], "*.pmx", SearchOption.AllDirectories));
+                    found.AddRange(Directory.GetFiles(dirs[i], "*.vrm", SearchOption.AllDirectories));
+                    pmx = found.ToArray();
                 }
                 catch (Exception)
                 {
@@ -4265,8 +4303,9 @@ namespace MikuPlayerReplacer
                 int primary = 0;
                 for (int k = 0; k < pmx.Length; k++)
                 {
-                    if (string.Equals(Path.GetFileName(pmx[k]), "model.pmx",
-                            StringComparison.OrdinalIgnoreCase))
+                    string leaf = Path.GetFileName(pmx[k]);
+                    if (string.Equals(leaf, "model.pmx", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(leaf, "model.vrm", StringComparison.OrdinalIgnoreCase))
                     {
                         primary = k;
                         break;
@@ -4377,9 +4416,9 @@ namespace MikuPlayerReplacer
             }
             try
             {
-                PmxData pmx = PmxReader.Read(entry.PmxPath);
+                PmxData pmx = ReadModelSource(entry.PmxPath);
                 pristine = PmxConverter.Convert(pmx, entry.Id);
-                Logger.LogInfo(string.Format("Imported {0}: PMX {1} bones / {2} verts -> " +
+                Logger.LogInfo(string.Format("Imported {0}: {1} bones / {2} verts -> " +
                     "{3} bones, {4} materials, {5} meshes", entry.PmxPath,
                     pmx.Bones.Count, pmx.Positions.Length, pristine.Bones.Count,
                     pristine.Materials.Count, pristine.Meshes.Count));
@@ -4811,7 +4850,7 @@ namespace MikuPlayerReplacer
         /// .NET and math structs, never Unity objects.</summary>
         private static ModelData ParseModel(ModelEntry entry)
         {
-            PmxData pmx = PmxReader.Read(entry.PmxPath);
+            PmxData pmx = ReadModelSource(entry.PmxPath);
             return PmxConverter.Convert(pmx, entry.Id);
         }
 
@@ -9934,14 +9973,29 @@ namespace MikuPlayerReplacer
             {
                 // Long shells use the reference bundle solver. Native short hair
                 // and fringes retain their existing constrained motion.
-                PrepareStandardLongHair(headIndex);
+                // Models that ship their own hair bones (every VRM does, and most
+                // modern PMX files too) must not lose them to the mesh-derived
+                // "standard long hair" plan: that plan claims the bones and leaves
+                // the rest rigid, which is why a VRM only simulated one strand.
+                if (!HasExplicitHairBones())
+                {
+                    PrepareStandardLongHair(headIndex);
+                }
+                else
+                {
+                    _standardHairPlan = null;
+                    _standardHairBones = null;
+                }
                 BuildImportedHairRig(bones);
             }
             else { _standardHairPlan=null; _standardHairBones=null; }
             // Hair that is rigidly skinned to the head (no bones of its own, as
             // in the shipped Miku's twintails) still gets a chain built from the
             // mesh geometry.
-            BuildHairRig(clothBones, _headBone, headIndex);
+            if (_importedHairStrands == 0)
+            {
+                BuildHairRig(clothBones, _headBone, headIndex);
+            }
             if (_skirtPhysics.Value && !_imported)
             {
                 BuildSkirtRig(clothBones, bones, boneIndexByName);
@@ -11246,7 +11300,7 @@ namespace MikuPlayerReplacer
                     }
 
                     ClothChain chain = new ClothChain();
-                    chain.Name = "Hair " + (side == 0 ? "L" : "R") + s;
+                    chain.Name = "Hair " + (side == 0 ? "L" : "R") + _hairChainSerial++;
                     chain.Root = headBone;
                     chain.RestRootRot = headBone.rotation;
                     // A different phase per side, so the two tails do not sway in
@@ -12038,6 +12092,30 @@ namespace MikuPlayerReplacer
         /// A branch point starts a new strand, so a fringe fan simulates every
         /// strand instead of only the longest one, and no bone is driven twice.
         /// </summary>
+        /// <summary>True when the model carries a real hair skeleton of its own (a few
+        /// chain bones at least). Those chains are what the strand solver should drive;
+        /// guessing hair from the mesh is only for models that have none.</summary>
+        private bool HasExplicitHairBones()
+        {
+            if (_data == null || _data.Bones == null)
+            {
+                return false;
+            }
+            int hair = 0;
+            for (int i = 0; i < _data.Bones.Count; i++)
+            {
+                BoneData bone = _data.Bones[i];
+                if (bone == null || bone.IkControl)
+                {
+                    continue;
+                }
+                if (PmxConverter.IsSecondaryHair(bone) && ++hair >= 4)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         private void BuildImportedHairRig(Transform[] bones)
         {
             if (bones == null || _data == null || _data.Bones.Count != bones.Length)
@@ -12106,6 +12184,12 @@ namespace MikuPlayerReplacer
             int made = 0;
             int lightMade = 0;
             int skirtMade = 0;
+            int hairStrands = 0;
+            if (_verbose.Value)
+            {
+                Logger.LogInfo("Imported hair rig input: chainBones=" + chainBones + " hair=" + hairBones
+                    + " skirt=" + skirtBones + " clothes=" + clothesBones + " standardPlan=" + (_standardHairBones != null));
+            }
             List<int> strand = new List<int>();
             for (int i = 0; i < n; i++)
             {
@@ -12152,6 +12236,10 @@ namespace MikuPlayerReplacer
                 if (AddImportedHairChain(strand, bones, made, out lightStrand))
                 {
                     made++;
+                    if (PmxConverter.IsSecondaryHair(_data.Bones[strand[0]]))
+                    {
+                        hairStrands++;
+                    }
                     if (lightStrand)
                     {
                         lightMade++;
@@ -12163,6 +12251,7 @@ namespace MikuPlayerReplacer
                 }
             }
 
+            _importedHairStrands = hairStrands;
             Logger.LogInfo("Imported secondary motion: " + made + " strands over "
                 + chainBones + " chain bones (" + hairBones + " hair, "
                 + lightMade + " light, " + skirtBones + " skirt bones in "
