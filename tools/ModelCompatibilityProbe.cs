@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -10,13 +10,13 @@ namespace MikuPlayerReplacer
 {
     internal sealed class BoneData
     {
-        public string Name; public int Parent; public Vector3 LocalPos;
+        public NativeSpring Spring; public string Name; public int Parent; public Vector3 LocalPos;
         public int SecondaryMotion = -1;
         public Quaternion LocalRot; public bool InheritsRotation, IkControl, PhysicsDriven;
         public int InheritParent = -1; public float InheritRatio;
         public Vector3 Tail; public Vector3 GraphTail; public bool HasGraphTail;
     }
-    internal sealed class MaterialData { public string Name, Texture; public int Cull; public Color Diffuse = Color.white; public float Alpha = 1f; }
+    internal sealed class MaterialData { public bool FlatFace,FlatOverlay; public string Name, Texture; public int Cull; public Color Diffuse = Color.white; public float Alpha = 1f; }
     internal sealed class MeshData
     {
         public const int RoleBody = 0, RoleHead = 1;
@@ -26,7 +26,7 @@ namespace MikuPlayerReplacer
     }
     internal sealed class ModelData
     {
-        public bool PreserveYybHairLayout;
+        public bool HasAuthoredSpringDefinition; public bool PreserveYybHairLayout; public bool VrmSource;
         public bool HasNativeHairPhysics;
         public readonly List<BoneData> Bones = new List<BoneData>();
         public readonly List<MaterialData> Materials = new List<MaterialData>();

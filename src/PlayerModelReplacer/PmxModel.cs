@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -49,6 +49,9 @@ namespace MikuPlayerReplacer
         public byte Flags;
         public string Sphere;
         public byte SphereMode;
+        public int ToonIndex=-1;
+        public bool SharedToon;
+        public string ToonTexture;
         public bool NoCull;
         public float Alpha = 1f;
         public int SurfaceCount;
@@ -56,6 +59,8 @@ namespace MikuPlayerReplacer
 
     internal sealed class PmxData
     {
+        public bool VrmSpringDefined;
+        public readonly Dictionary<int, NativeSpring> Springs = new Dictionary<int, NativeSpring>();
         public string Name;
         public string Comment;
         public readonly List<PmxBone> Bones = new List<PmxBone>();
@@ -85,6 +90,18 @@ namespace MikuPlayerReplacer
     // a mode-0 body is welded to its bone, mode 1/2 bodies are simulated, and a
     // joint couples two bodies. The graph below is all a converter needs to find
     // the strands the author intended, without guessing from names or geometry.
+    internal sealed class NativeSpringCollider
+    {
+        public string BoneName;
+        public Vector3 Offset;
+        public float Radius;
+    }
+    internal sealed class NativeSpring
+    {
+        public float Drag, Stiffness, Gravity, Radius;
+        public Vector3 GravityDirection;
+        public readonly List<NativeSpringCollider> Colliders = new List<NativeSpringCollider>();
+    }
     internal sealed class PmxRigidBody
     {
         public string Name, EnglishName;
@@ -334,13 +351,15 @@ namespace MikuPlayerReplacer
                     int sphereIndex = ReadIndex(br, textureIndexSize);
                     m.SphereMode = br.ReadByte();
                     byte toonFlag = br.ReadByte();
+                    m.SharedToon=toonFlag!=0;
                     if (toonFlag == 0)
                     {
-                        ReadIndex(br, textureIndexSize);
+                        m.ToonIndex=ReadIndex(br, textureIndexSize);
+                        if(m.ToonIndex>=0 && m.ToonIndex<data.Textures.Count)m.ToonTexture=data.Textures[m.ToonIndex];
                     }
                     else
                     {
-                        br.ReadByte();
+                        m.ToonIndex=br.ReadByte();
                     }
                     ReadText(br, utf8); // memo
                     m.SurfaceCount = br.ReadInt32();
@@ -1069,6 +1088,20 @@ namespace MikuPlayerReplacer
             if(authoredHair!=null)
                 for(int i=0;i<count;i++)
                     if(authoredHair[i]==0 && (kinds[i]&MotionHair)!=0) kinds[i]=0;
+            if(source.VrmSpringDefined)
+                for(int i=0;i<count;i++)
+                {
+                    if(!source.Springs.ContainsKey(i)) { kinds[i]=0; continue; }
+                    if(kinds[i]!=0)continue;
+                    int parent=source.Bones[i].Parent;
+                    kinds[i]=MotionAccessory;
+                    for(int guard=0;parent>=0&&parent<count&&guard<count;guard++,parent=source.Bones[parent].Parent)
+                    {
+                        string mapped=MapBone(source.Bones[parent].Name)??source.Bones[parent].Name;
+                        if(mapped=="head_rig"){kinds[i]=MotionHair;break;}
+                        if(mapped=="hips"){kinds[i]=MotionSkirt;break;}
+                    }
+                }
             return kinds;
         }
 
@@ -1746,6 +1779,10 @@ namespace MikuPlayerReplacer
                 }
             }
             MarkAncestors(src, keep);
+            foreach(NativeSpring spring in src.Springs.Values)
+                foreach(NativeSpringCollider collider in spring.Colliders)
+                    for(int i=0;i<boneCount;i++) if(src.Bones[i].Name==collider.BoneName) keep[i]=true;
+            MarkAncestors(src, keep);
 
             // A weighted bone whose whole chain is unmapped (no standard names at
             // all) still has to have somewhere to hang: keep the top of that chain.
@@ -1899,6 +1936,18 @@ namespace MikuPlayerReplacer
             int[] resolve = new int[boneCount];
             string[] foldTargets = new string[boneCount];
             for (int i = 0; i < boneCount; i++) foldTargets[i] = FoldTarget(src.Bones[i].Name);
+            // Co-located numbered upper-arm driver (e.g. HDO IA's 腕２)
+            // is a parallel deformation chain. Its elbow helper lies along the
+            // upper arm, so walking through this alias carries both with it.
+            for (int i = 0; i < boneCount; i++)
+            {
+                string canon = Canon(src.Bones[i].Name);
+                if (canon != "腕２.L" && canon != "腕２.R" && canon != "腕2.L" && canon != "腕2.R") continue;
+                string target = canon.EndsWith(".L") ? "shoulder_L" : "shoulder_R";
+                for (int j = 0; j < boneCount; j++)
+                    if (mapped[j] == target && (src.Bones[j].Position-src.Bones[i].Position).sqrMagnitude < 0.0001f)
+                    { foldTargets[i] = target; break; }
+            }
             for (int i = 0; i < boneCount; i++)
             {
                 string fold = foldTargets[i];
@@ -1936,6 +1985,7 @@ namespace MikuPlayerReplacer
 
             ModelData model = new ModelData();
             model.VrmSource = src.AlreadyUnitySpace;
+            model.HasAuthoredSpringDefinition = src.VrmSpringDefined;
             model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
             model.HasNativeHairPhysics=HasNativeHairPhysics(src);
             // Lattice cloth rigs point their bones' joints at the ring below; that
@@ -1967,6 +2017,8 @@ namespace MikuPlayerReplacer
                 }
                 b.Name = boneName;
                 b.SecondaryMotion = secondaryMotion[i];
+                NativeSpring spring;
+                if(src.Springs.TryGetValue(i,out spring)) b.Spring=spring;
                 b.IkControl = pb.Ik;
                 b.PhysicsDriven = physicsDriven[i];
 
@@ -1996,7 +2048,15 @@ namespace MikuPlayerReplacer
                     Quaternion parentRot = parentPmx >= 0
                         ? boneWorldRot[parentPmx]
                         : Quaternion.identity;
+#if MMS_OFFLINE_PROBE
+                    // Unity's native inverse is unavailable outside the player.
+                    float norm = parentRot.x*parentRot.x + parentRot.y*parentRot.y
+                        + parentRot.z*parentRot.z + parentRot.w*parentRot.w;
+                    Quaternion invParent = norm > 1e-12f ? new Quaternion(-parentRot.x/norm,
+                        -parentRot.y/norm, -parentRot.z/norm, parentRot.w/norm) : Quaternion.identity;
+#else
                     Quaternion invParent = Quaternion.Inverse(parentRot);
+#endif
                     b.LocalPos = invParent * (world - parentWorld);
                     b.LocalRot = invParent * boneWorldRot[i];
                 }
@@ -2019,6 +2079,11 @@ namespace MikuPlayerReplacer
                 PmxMaterial pm = src.Materials[i];
                 MaterialData m = new MaterialData();
                 m.Name = pm.Name;
+                string materialName=(pm.Name??"").ToLowerInvariant();
+                bool baseFace=materialName=="顔"||materialName=="顔エッジ"
+                    ||materialName=="face"||materialName=="face edge"||materialName=="脸"||materialName=="臉";
+                m.FlatFace=!src.AlreadyUnitySpace && baseFace && pm.Alpha>=.999f
+                    && !pm.SharedToon && pm.ToonIndex<0 && (pm.Flags&8)==0;
                 // Keep the directory part: tex/hair.png and spa/hair.png are
                 // different files and MMD resolves them relative to the model.
                 m.Texture = TexturePaths.Normalize(pm.Texture);
@@ -2131,13 +2196,14 @@ namespace MikuPlayerReplacer
                 safeName = "PMX_Miku";
             }
 
+            Vector3[] shadingNormals=src.Normals;
             MeshData body = BuildMesh(src, resolve, triangleMaterial, headTriangle, false,
-                safeName + "_Body", MeshData.RoleBody);
+                safeName + "_Body", MeshData.RoleBody,shadingNormals);
             model.Meshes.Add(body);
             if (headFaces > 0)
             {
                 MeshData head = BuildMesh(src, resolve, triangleMaterial, headTriangle, true,
-                    safeName + "_Head", MeshData.RoleHead);
+                    safeName + "_Head", MeshData.RoleHead,shadingNormals);
                 model.Meshes.Add(head);
             }
 
@@ -2162,7 +2228,7 @@ namespace MikuPlayerReplacer
         }
 
         private static MeshData BuildMesh(PmxData src, int[] resolve, int[] triangleMaterial,
-                                          bool[] headTriangle, bool wantHead, string name, int role)
+                                          bool[] headTriangle, bool wantHead, string name, int role,Vector3[] shadingNormals)
         {
             int triangleCount = triangleMaterial.Length;
             int[] remap = new int[src.Positions.Length];
@@ -2216,7 +2282,7 @@ namespace MikuPlayerReplacer
             {
                 int v = used[i];
                 md.Vertices[i] = src.AlreadyUnitySpace ? src.Positions[v] : ToGame(src.Positions[v]);
-                Vector3 nrm = src.AlreadyUnitySpace ? src.Normals[v] : DirToGame(src.Normals[v]);
+                Vector3 nrm = src.AlreadyUnitySpace ? shadingNormals[v] : DirToGame(shadingNormals[v]);
                 md.Normals[i] = nrm.sqrMagnitude > 1e-8f ? nrm.normalized : Vector3.up;
                 // PMX UV origin is the top-left corner; Unity's is bottom-left.
                 md.Uvs[i] = new Vector2(src.Uvs[v].x, 1f - src.Uvs[v].y);

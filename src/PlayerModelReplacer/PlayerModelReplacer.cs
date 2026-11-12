@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -19,6 +19,8 @@ namespace MikuPlayerReplacer
 {
     internal sealed class BoneData
     {
+        public NativeSpring Spring;
+        public Vector3 LocalScale=Vector3.one;
         public string Name;
         public int SecondaryMotion = -1;
         public int Parent;
@@ -48,6 +50,8 @@ namespace MikuPlayerReplacer
 
     internal sealed class MaterialData
     {
+        public bool FlatFace;
+        public Material NativeMaterial;
         public string Name;
         public string Texture;
         public int Cull;
@@ -82,6 +86,8 @@ namespace MikuPlayerReplacer
 
     internal sealed class ModelData
     {
+        public NativeVrmAsset NativeVrm;
+        public bool HasAuthoredSpringDefinition;
         public bool PreserveYybHairLayout;
         // The PMX carries an authored MMD hair rig (simulated bodies joined to
         // hair bones). Its own chains drive the hair; the synthetic long-shell
@@ -506,6 +512,15 @@ namespace MikuPlayerReplacer
         private Transform _container;
         private int _hairChainSerial;
         private int _importedHairStrands;
+        private int _importedLongHairStrands;
+        // Root-motion jitter meter: reversals of the hip's frame delta say the model
+        // is shaking rather than travelling.
+        private Vector3 _jitterPrev;
+        private Vector3 _jitterLastDelta;
+        private int _jitterReversals;
+        private int _jitterFrames;
+        private float _jitterSum;
+        private float _jitterNextLog;
         private Transform _armature;
         private Transform _playerView;
         private Transform _maleGeo;
@@ -517,6 +532,10 @@ namespace MikuPlayerReplacer
         private Animator _animator;
         private SkinnedMeshRenderer _bodyRenderer;
         private SkinnedMeshRenderer _headRenderer;
+        private NativeVrmBinding _nativeBinding;
+        private Task<ModelData> _nativePlayerLoad;
+        private ModelEntry _nativePlayerEntry;
+        private float _nextNativePlayerLoad;
         // Kept as a List so the periodic refresh can reuse the same buffer
         // (GetComponentsInChildren(bool, List)) instead of allocating a new
         // array four times per second.
@@ -796,6 +815,10 @@ namespace MikuPlayerReplacer
         // bones that follow the root with some lag.
         private sealed class ClothChain
         {
+            public NativeSpring Spring;
+            public Transform[] SpringColliderBones;
+            public float SpringStep;
+            public float SpringSwingLimit;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
             public Transform[] Bones;
@@ -804,9 +827,9 @@ namespace MikuPlayerReplacer
             public Vector3[] RestDirWorld; // rest forward of each segment in bind world space
             public Vector3[] RestUpWorld;  // twist-free roll reference per bone, bind world space
             public Quaternion[] RestRotWorld; // bone rotation in bind world space
+            public Quaternion[] RestBend;  // rest turn from segment k to k+1, in root space
             public Quaternion[] RestAimToBone;
             public Quaternion RestRootInverse;
-            public Quaternion[] RestBend;  // rest turn from segment k to k+1, in root space
             public float[] Length;         // world segment lengths
             public Vector3[] Points;       // simulated joints in world space
             public Vector3[] Prev;
@@ -3473,6 +3496,8 @@ namespace MikuPlayerReplacer
                 "restarting or editing this file.");
             _scale = Config.Bind("Model", "Scale", 1.095f,
                 "Uniform scale of the Miku model relative to the player skeleton.");
+            NativeVrmLoader.MaxTextureSize=Mathf.Clamp(Config.Bind("Model","VrmMaxTextureSize",2048,
+                "Maximum native VRM texture dimension (256-8192). Lower values reduce texture memory. Takes effect for newly loaded models after restarting.").Value,256,8192);
             _activeModel = Config.Bind("Model", "ActiveModel", "",
                 "Model to wear, as listed in the PDA page. A folder name selects " +
                 "that folder's default PMX (model.pmx if present, otherwise the " +
@@ -3948,6 +3973,11 @@ namespace MikuPlayerReplacer
                     + Path.Combine(_modelDir, "Models")
                     + " and press \"Refresh list\" (刷新列表) in the PDA.");
             }
+            else if(VrmReader.LooksLikeVrm(FindActiveModel().PmxPath))
+            {
+                _currentModelId=FindActiveModel().Id;
+                Logger.LogInfo("Native VRM startup load deferred until Player.main; StartScreen clears persistent Unity objects.");
+            }
             else if (!LoadModel(FindActiveModel(), false))
             {
                 Logger.LogWarning("The active model could not be loaded; pick another one in the PDA.");
@@ -4057,9 +4087,8 @@ namespace MikuPlayerReplacer
 
         private static PmxData ReadModelSource(string path)
         {
-            return VrmReader.LooksLikeVrm(path)
-                ? VrmReader.Read(path, s_vrmYaw, s_vrmMirrorSides)
-                : PmxReader.Read(path);
+            if(VrmReader.LooksLikeVrm(path))throw new InvalidOperationException("VRM must use the native UniVRM loader");
+            return PmxReader.Read(path);
         }
 
         private bool TryPatch(Harmony harmony, Type type, string what)
@@ -4412,10 +4441,20 @@ namespace MikuPlayerReplacer
             ModelData pristine;
             if (_modelCache.TryGetValue(cacheKey, out pristine))
             {
-                return pristine;
+                if(NativeCacheAlive(pristine))return pristine;
+                _modelCache.Remove(cacheKey);
+                if(pristine!=null&&pristine.NativeVrm!=null)pristine.NativeVrm.Dispose();
             }
             try
             {
+                if(VrmReader.LooksLikeVrm(entry.PmxPath))
+                {
+                    NativeVrmLoader.Log=message=>Logger.LogInfo(message);
+                    pristine=NativeVrmLoader.LoadAsync(entry.PmxPath,entry.Id,false).GetAwaiter().GetResult();
+                    _modelCache[cacheKey]=pristine;
+                    TrimNativeModelCache(pristine);
+                    return pristine;
+                }
                 PmxData pmx = ReadModelSource(entry.PmxPath);
                 pristine = PmxConverter.Convert(pmx, entry.Id);
                 Logger.LogInfo(string.Format("Imported {0}: {1} bones / {2} verts -> " +
@@ -4489,6 +4528,7 @@ namespace MikuPlayerReplacer
                 // Destroy the old model's materials, decoded textures, baked textures and
                 // meshes before the textures dictionary is repopulated for the new model.
                 ReleaseModelAssets();
+                TrimNativeModelCache(data);
                 if (_pendingTextures != null)
                 {
                     if (_pendingTextureModel == _currentModelId)
@@ -4568,8 +4608,11 @@ namespace MikuPlayerReplacer
         private static ModelData CloneModel(ModelData src)
         {
             ModelData dst = new ModelData();
+            dst.NativeVrm=src.NativeVrm;
             dst.PreserveYybHairLayout = src.PreserveYybHairLayout;
             dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
+            dst.VrmSource = src.VrmSource;
+            dst.HasAuthoredSpringDefinition = src.HasAuthoredSpringDefinition;
             dst.ArmPoseBaked = src.ArmPoseBaked;
             for (int i = 0; i < src.Bones.Count; i++)
             {
@@ -4626,7 +4669,7 @@ namespace MikuPlayerReplacer
                     }
                     Mesh mesh = smr.sharedMesh;
                     smr.sharedMesh = null;
-                    Destroy(mesh);
+                    if(!NativeVrmLoader.Owns(mesh))Destroy(mesh);
                 }
                 Destroy(_container.gameObject);
                 _container = null;
@@ -4670,6 +4713,7 @@ namespace MikuPlayerReplacer
             _headBone = null;
             _bodyRenderer = null;
             _headRenderer = null;
+            _nativeBinding = null;
             _hairRenderer = null;
             _clothChains.Clear();
             _colliders.Clear();
@@ -4824,7 +4868,7 @@ namespace MikuPlayerReplacer
 
             string cacheKey = entry.PmxPath;
             ModelData cached;
-            if (_modelCache.TryGetValue(cacheKey, out cached) && cached != null)
+            if (_modelCache.TryGetValue(cacheKey, out cached) && cached != null && NativeCacheAlive(cached))
             {
                 job.Data = cached;
                 Logger.LogInfo("Preloading preview of " + entry.Id);
@@ -4836,7 +4880,9 @@ namespace MikuPlayerReplacer
             // can take a noticeable moment for 60k-100k vertex models. Run it on a
             // worker thread; the click returns to the UI immediately.
             Logger.LogInfo("Parsing " + entry.Id + " for the preview...");
-            Task<ModelData> parse = Task.Run(() => ParseModel(entry));
+            Task<ModelData> parse = VrmReader.LooksLikeVrm(entry.PmxPath)
+                ? ParseNativePreview(entry,job)
+                : Task.Run(() => ParseModel(entry));
             job.ParseTask = parse;
             // Observe a fault even if the player clicks another model first, so a
             // failed parse never surfaces as an UnobservedTaskException.
@@ -4854,6 +4900,90 @@ namespace MikuPlayerReplacer
             return PmxConverter.Convert(pmx, entry.Id);
         }
 
+        private async Task<ModelData> ParseNativePreview(ModelEntry entry,PreviewJob job)
+        {
+            NativeVrmLoader.Log=message=>Logger.LogInfo(message);
+            if(NativeMemoryBudget.AvailableCommit()<2UL*1024*1024*1024)
+            {
+                // Under pressure, free the old preview before importing its
+                // replacement instead of retaining both sets of textures.
+                ReleasePreviewModel();_pendingPreview=job;_previewModelIndex=job.Index;
+                TrimNativeModelCache(null);
+                foreach(var request in _prefetchJobs){request.Request.Abort();request.Request.Dispose();}
+                _prefetchJobs.Clear();_prefetchRequested.Clear();
+                foreach(var texture in _prefetchedTextures.Values)if(texture!=null)Destroy(texture);
+                _prefetchedTextures.Clear();_prefetchOrder.Clear();
+                await new VRMShaders.RuntimeOnlyAwaitCaller().NextFrame();
+                if(_pendingPreview!=job)return null;
+                GC.Collect();
+            }
+            TrimNativeModelCache(null);
+            ModelData data;
+            try{data=await NativeVrmLoader.LoadPreviewAsync(entry.PmxPath,entry.Id,()=>_pendingPreview==job);}
+            catch(OperationCanceledException){return null;}
+            if(_pendingPreview!=job){data.NativeVrm.Dispose();return null;}
+            return data;
+        }
+
+        internal static bool NativeCacheAlive(ModelData data)
+        {return data!=null&&(data.NativeVrm==null||data.NativeVrm.IsAlive);}
+
+        private bool UpdateNativePlayerLoad()
+        {
+            if(_nativePlayerLoad!=null)
+            {
+                if(!_nativePlayerLoad.IsCompleted)return true;
+                var task=_nativePlayerLoad;var entry=_nativePlayerEntry;
+                _nativePlayerLoad=null;_nativePlayerEntry=null;
+                try
+                {
+                    var loaded=task.GetAwaiter().GetResult();
+                    var active=FindActiveModel();
+                    if(active==null||active.Id!=entry.Id)
+                    {if(loaded!=null&&loaded.NativeVrm!=null)loaded.NativeVrm.Dispose();return false;}
+                    ModelData previous;
+                    if(_modelCache.TryGetValue(entry.PmxPath,out previous)&&previous!=loaded&&previous.NativeVrm!=null&&!previous.NativeVrm.IsAlive)previous.NativeVrm.Dispose();
+                    _modelCache[entry.PmxPath]=loaded;
+                    LoadModel(entry,true);
+                    _built=false;_nextTry=0f;
+                    Logger.LogInfo("Native VRM source ready for player: "+entry.Id);
+                }
+                catch(OperationCanceledException){_nextNativePlayerLoad=0f;}
+                catch(Exception error)
+                {
+                    _nextNativePlayerLoad=Time.unscaledTime+10f;
+                    Logger.LogError("Native player source load failed: "+error);
+                    ErrorMessage.AddMessage("MMS: "+error.GetBaseException().Message);
+                }
+                return true;
+            }
+            if(_data!=null&&NativeCacheAlive(_data))return false;
+            if(Player.main==null)return true;
+            var selected=FindActiveModel();
+            if(selected==null||!VrmReader.LooksLikeVrm(selected.PmxPath))return false;
+            if(Time.unscaledTime<_nextNativePlayerLoad)return true;
+            _nativePlayerEntry=selected;
+            _nextNativePlayerLoad=Time.unscaledTime+10f;
+            Logger.LogInfo("Loading native player source after scene startup: "+selected.Id);
+            _nativePlayerLoad=NativeVrmLoader.LoadPreviewAsync(selected.PmxPath,selected.Id,
+                ()=>MasterEnabled&&FindActiveModel()!=null&&FindActiveModel().Id==selected.Id);
+            return true;
+        }
+
+        private void TrimNativeModelCache(ModelData next)
+        {
+            var keep=new HashSet<NativeVrmAsset>();
+            if(next!=null&&next.NativeVrm!=null)keep.Add(next.NativeVrm);
+            if(_data!=null&&_data.NativeVrm!=null)keep.Add(_data.NativeVrm);
+            if(_pendingPreview!=null&&_pendingPreview.Data!=null&&_pendingPreview.Data.NativeVrm!=null)keep.Add(_pendingPreview.Data.NativeVrm);
+            if(_previewRoot!=null)
+            {
+                var binding=_previewRoot.GetComponentInChildren<NativeVrmBinding>(true);
+                if(binding!=null)keep.Add(binding.Asset);
+            }
+            NativeVrmCache.Trim(_modelCache,keep);
+        }
+
         // Called once per Tick while a preview is parsing or its textures are
         // decoding. A parse that finishes is cached and its textures are requested;
         // once those are done the static copy is built.
@@ -4869,7 +4999,7 @@ namespace MikuPlayerReplacer
             {
                 if (!job.ParseTask.IsCompleted)
                 {
-                    if (Time.unscaledTime - job.Since > 30f)
+                    if (Time.unscaledTime - job.Since > (VrmReader.LooksLikeVrm(job.Entry.PmxPath)?180f:30f))
                     {
                         Logger.LogWarning("Preview parse timed out: " + job.Id);
                         _pendingPreview = null;
@@ -4888,6 +5018,7 @@ namespace MikuPlayerReplacer
                 catch (Exception e)
                 {
                     Logger.LogError("Could not parse " + job.Id + " for the preview: " + e);
+                    ErrorMessage.AddMessage("MMS: " + e.GetBaseException().Message);
                 }
                 if (data == null)
                 {
@@ -4898,6 +5029,7 @@ namespace MikuPlayerReplacer
                 }
                 job.Data = data;
                 _modelCache[job.Entry.PmxPath] = data;
+                TrimNativeModelCache(data);
                 Logger.LogInfo(string.Format(
                     "Preloaded model {0}: {1} bones, {2} materials, {3} meshes",
                     job.Id, data.Bones.Count, data.Materials.Count, data.Meshes.Count));
@@ -5069,6 +5201,18 @@ namespace MikuPlayerReplacer
                 root = rootGo.transform;
 
                 List<Renderer> built = new List<Renderer>();
+                if(data.NativeVrm!=null)
+                {
+                    var native=Instantiate(data.NativeVrm.Instance.gameObject);
+                    native.name="NativeVRM_Preview";native.transform.SetParent(root,false);
+                    NativeVrmBinding.Attach(native,data.NativeVrm,materials,PdaModelTab.PreviewLayer);
+                    native.SetActive(true);
+                    foreach(var renderer in native.GetComponentsInChildren<Renderer>(true))
+                    {renderer.enabled=false;built.Add(renderer);}
+                    RecordNativeParts(native,data,materials,true);
+                }
+                else
+                {
                 for (int mi = 0; mi < data.Meshes.Count; mi++)
                 {
                     MeshData md = data.Meshes[mi];
@@ -5126,6 +5270,7 @@ namespace MikuPlayerReplacer
                     built.Add(renderer);
                 }
 
+                }
                 // PMX vertices are authored in MMD units, where a 1.5 m character is
                 // about 19 units tall. Fit the copy to a person-sized box so the
                 // framing, the zoom limits and the near plane all behave the same
@@ -5243,6 +5388,25 @@ namespace MikuPlayerReplacer
                 _textureRepeat = savedRepeat;
                 _data = savedData;
                 _materialModelId = _currentModelId ?? "";
+                TrimNativeModelCache(data);
+            }
+        }
+
+        private void RecordNativeParts(GameObject root,ModelData data,IList<Material> materials,bool preview)
+        {
+            foreach(var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                var skin=renderer as SkinnedMeshRenderer;var filter=renderer.GetComponent<MeshFilter>();
+                Mesh mesh=skin!=null?skin.sharedMesh:filter!=null?filter.sharedMesh:null;
+                if(mesh==null)continue;
+                var slots=renderer.sharedMaterials;
+                for(int sub=0;sub<mesh.subMeshCount&&sub<slots.Length;sub++)
+                {
+                    int index=materials.IndexOf(slots[sub]);if(index<0||index>=data.Materials.Count)continue;
+                    int[] triangles=mesh.GetTriangles(sub);
+                    if(preview)_previewParts.Add(new MeshPart{Mesh=mesh,SubMesh=sub,Triangles=triangles,Material=data.Materials[index].Name,Texture=""});
+                    else RecordPart(mesh,sub,triangles,index);
+                }
             }
         }
 
@@ -5331,7 +5495,7 @@ namespace MikuPlayerReplacer
                     }
                     Mesh mesh = filters[i].sharedMesh;
                     filters[i].sharedMesh = null;
-                    Destroy(mesh);
+                    if(!NativeVrmLoader.Owns(mesh))Destroy(mesh);
                 }
                 Destroy(_previewRoot.gameObject);
                 _previewRoot = null;
@@ -5910,7 +6074,7 @@ namespace MikuPlayerReplacer
                     }
                     Mesh mesh = smr.sharedMesh;
                     smr.sharedMesh = null;
-                    Destroy(mesh);
+                    if(!NativeVrmLoader.Owns(mesh))Destroy(mesh);
                 }
                 Destroy(_container.gameObject);
                 _container = null;
@@ -5938,6 +6102,7 @@ namespace MikuPlayerReplacer
             _neckBone = null;
             _bodyRenderer = null;
             _headRenderer = null;
+            _nativeBinding = null;
             _hairRenderer = null;
             _clothChains.Clear();
             _colliders.Clear();
@@ -6544,12 +6709,17 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+            // This emission is the face's base colour, not a user glow accent.
+            if(m.name.StartsWith("Miku_FlatFace_",StringComparison.Ordinal))return;
             bool glow = IsGlowMaterial(name, modelId);
+            if(m.GetTag("MMS_NativeVRM",false)=="1")
+            {NativeVrmLoader.ApplyGlow(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f);return;}
             float fill = _emissionFill != null ? Mathf.Max(0f, _emissionFill.Value) : 0f;
             float highlight = glow && _highlightGlow != null
                 ? Mathf.Max(0f, _highlightGlow.Value) : 0f;
-            float strength = fill + highlight;
             Texture tex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") : null;
+            if(tex==Texture2D.whiteTexture)fill=0f;
+            float strength = fill + highlight;
             if (m.HasProperty("_GlowStrength"))
             {
                 // Game suit shader (MarmosetUBER): the glow channel multiplies the
@@ -6847,6 +7017,14 @@ namespace MikuPlayerReplacer
                     continue;
                 }
                 r.gameObject.layer = PdaModelTab.PreviewLayer;
+                var nativeTag=r.GetComponent<NativeVrmVisibility>();
+                if(nativeTag!=null)
+                {
+                    r.enabled=nativeTag.Third;
+                    r.shadowCastingMode=nativeTag.Third?ShadowCastingMode.On:ShadowCastingMode.ShadowsOnly;
+                    continue;
+                }
+
                 if (standalone)
                 {
                     r.enabled = true;
@@ -6991,6 +7169,7 @@ namespace MikuPlayerReplacer
                         r.enabled = false;
                     }
                 }
+                if(!standalone&&_nativeBinding!=null)_nativeBinding.RestoreVisibility();
             }
         }
 
@@ -7186,6 +7365,7 @@ namespace MikuPlayerReplacer
                     + " data=" + (_data != null) + " player=" + hasPlayer);
             }
 
+            if(UpdateNativePlayerLoad())return;
             if (_data == null)
             {
                 return;
@@ -7599,7 +7779,7 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < _materials.Count; i++)
             {
                 if (_materials[i] == null) dead++;
-                else if (!IsGameSuitMaterial(_materials[i])) other++;
+                else if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i])) other++;
             }
             if (dead == 0 && other == 0) return false;
             Logger.LogInfo("Materials: " + dead + " unloaded by the game, " + other
@@ -7607,9 +7787,21 @@ namespace MikuPlayerReplacer
             return true;
 #else
             for (int i = 0; i < _materials.Count; i++)
-                if (!IsGameSuitMaterial(_materials[i])) return true;
+                if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i])) return true;
             return false;
 #endif
+        }
+
+        private static bool IsFlatFaceMaterial(Material material,MaterialData data)
+        {
+            return data.FlatFace && material!=null && material.shader!=null
+                && material.shader.name=="MMS/FlatFace"
+                && material.name.StartsWith("Miku_FlatFace_",StringComparison.Ordinal);
+        }
+
+        private static bool IsNativeVrmMaterial(Material material,MaterialData data)
+        {
+            return data.NativeMaterial!=null && material!=null && material.shader==data.NativeMaterial.shader;
         }
 
         private void EnsureMaterials(SourceMap sources)
@@ -7956,6 +8148,16 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+            if(data.NativeVrm!=null)
+            {
+                var result=new bool[data.Materials.Count];
+                for(int i=0;i<result.Length;i++)
+                {
+                    var material=data.Materials[i].NativeMaterial;
+                    result[i]=material!=null && (material.GetTag("RenderType",false)=="Transparent");
+                }
+                return result;
+            }
             string key = modelId ?? "";
             bool[] cached;
             if (_blendCache.TryGetValue(key, out cached) && cached != null &&
@@ -7979,7 +8181,7 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < blend.Length && i < data.Materials.Count; i++)
                 {
                     float alpha = data.Materials[i].Alpha;
-                    if (alpha > 0.05f && alpha < 0.999f)
+                    if (alpha > 0f && alpha < 0.999f)
                     {
                         blend[i] = true;
                     }
@@ -8398,7 +8600,7 @@ namespace MikuPlayerReplacer
             ProtectAsset(m);
 #endif
 
-            Texture2D tex = LoadTexture(md.Texture);
+            Texture2D tex = LoadTexture(md.Texture) ?? Texture2D.whiteTexture;
             if (tex != null)
             {
                 if (m.HasProperty("_MainTex"))
@@ -8532,7 +8734,7 @@ namespace MikuPlayerReplacer
                 }
                 if (m.HasProperty("_ZWrite"))
                 {
-                    m.SetFloat("_ZWrite", 0f);
+                    m.SetFloat("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlayName(md.Name) ? 1f : 0f);
                 }
                 m.DisableKeyword("MARMO_ALPHA_CLIP");
                 // The blend factors alone are not enough: MarmosetUBER only writes the
@@ -8573,7 +8775,7 @@ namespace MikuPlayerReplacer
             }
 
             // Match the body materials exactly so the baked decal background blends in.
-            float fill = _emissionFill.Value;
+            float fill = string.IsNullOrEmpty(md.Texture)?0f:_emissionFill.Value;
             bool glowMat = IsGlowMaterial(md.Name);
             float highlight = glowMat ? _highlightGlow.Value : 0f;
             if (glowMat)
@@ -8706,8 +8908,67 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private static Shader _flatFaceShader;
+        private static bool _flatFaceLoadAttempted;
+        private Shader LoadFlatFaceShader()
+        {
+            if(_flatFaceLoadAttempted)return _flatFaceShader;
+            _flatFaceLoadAttempted=true;
+            try
+            {
+                using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("MMS.FlatFaceBundle"))
+                {
+                    if(stream==null)throw new InvalidOperationException("Embedded face shader missing");
+                    var bytes=new byte[checked((int)stream.Length)];int offset=0;
+                    while(offset<bytes.Length)
+                    {int count=stream.Read(bytes,offset,bytes.Length-offset);if(count==0)throw new EndOfStreamException();offset+=count;}
+                    var bundle=AssetBundle.LoadFromMemory(bytes);
+                    if(bundle==null)throw new InvalidOperationException("Face shader bundle could not load");
+                    try
+                    {
+                        var shader=bundle.LoadAsset<Shader>("Assets/Face.shader");
+                        if(shader==null||!shader.isSupported)throw new InvalidOperationException("Face shader unsupported");
+                        shader.hideFlags=HideFlags.DontUnloadUnusedAsset;
+                        _flatFaceShader=shader;
+                        Logger.LogInfo("Loaded embedded MMS/FlatFace shader");
+                    }
+                    finally {bundle.Unload(false);}
+                }
+            }
+            catch(Exception error){Logger.LogError("Face shader load: "+error.Message);}
+            return _flatFaceShader;
+        }
+
         private Material CreateMaterial(MaterialData md, bool blend, float cutoff)
         {
+            if(md.NativeMaterial!=null)
+            {
+                var native=new Material(md.NativeMaterial);
+                native.name=md.Name;
+                native.hideFlags=HideFlags.DontUnloadUnusedAsset;
+                NativeVrmLoader.RegisterMaterial(native,md.NativeMaterial);
+                return native;
+            }
+            if(md.FlatFace)
+            {
+                Shader flat=LoadFlatFaceShader();
+                if(flat!=null)
+                {
+                    Material face=new Material(flat);
+#if ANDROID_PORT
+                    ProtectAsset(face);
+#endif
+                    face.name="Miku_FlatFace_"+md.Name;
+                    Texture2D texture=LoadTexture(md.Texture)??Texture2D.whiteTexture;
+                    face.mainTexture=texture;
+                    face.SetColor("_Color",Color.white);
+                    face.SetFloat("_Cull",md.Cull);
+                    face.renderQueue=2000;
+                    Logger.LogInfo("PMX face without toon/self-shadow: "+md.Name+" uses "+flat.name);
+                    return face;
+                }
+                Logger.LogWarning("PMX flat face shader unavailable; retaining lit fallback: "+md.Name);
+            }
             bool isDecal = md.Name != null && md.Name.IndexOf("No01", StringComparison.OrdinalIgnoreCase) >= 0;
             if (isDecal)
             {
@@ -8757,7 +9018,7 @@ namespace MikuPlayerReplacer
             {
             }
 
-            Texture2D tex = LoadTexture(md.Texture);
+            Texture2D tex = LoadTexture(md.Texture) ?? Texture2D.whiteTexture;
             if (_verbose.Value)
             {
                 Logger.LogInfo(string.Format("Material {0}: texture='{1}' loaded={2}{3}",
@@ -8816,7 +9077,7 @@ namespace MikuPlayerReplacer
             // The game's ambient light is nearly black, so a plain Standard surface that is
             // facing away from the sun renders pure black. Fake some ambient by adding a
             // fraction of the albedo back as emission, plus the painted highlights.
-            float stdFill = _emissionFill.Value;
+            float stdFill = string.IsNullOrEmpty(md.Texture)?0f:_emissionFill.Value;
             float stdHighlight = IsGlowMaterial(md.Name) ? _highlightGlow.Value : 0f;
             if (!_glowTest.Value && tex != null && (stdFill > 0f || stdHighlight > 0f))
             {
@@ -8849,7 +9110,7 @@ namespace MikuPlayerReplacer
                     m.SetOverrideTag("RenderType", "Transparent");
                     m.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
                     m.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
-                    m.SetInt("_ZWrite", 0);
+                    m.SetInt("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlayName(md.Name) ? 1 : 0);
                     m.DisableKeyword("_ALPHATEST_ON");
                     m.EnableKeyword("_ALPHABLEND_ON");
                     m.DisableKeyword("_ALPHAPREMULTIPLY_ON");
@@ -9432,6 +9693,8 @@ namespace MikuPlayerReplacer
             int[] sources = new int[sourceSet.Count];
             sourceSet.CopyTo(sources);
             const float maxDistSq = 0.05f * 0.05f;
+            var grid=new VertexSpatialGrid(md.Vertices,sources,0.05f);
+            var candidates=new List<int>();
             int[] nearIdx = new int[4];
             float[] nearDist = new float[4];
 
@@ -9440,9 +9703,10 @@ namespace MikuPlayerReplacer
                 int vi = decal[di];
                 Vector3 p = md.Vertices[vi];
                 int count = 0;
-                for (int i = 0; i < sources.Length; i++)
+                grid.Query(p,candidates);
+                for (int i = 0; i < candidates.Count; i++)
                 {
-                    float d = (md.Vertices[sources[i]] - p).sqrMagnitude;
+                    float d = (md.Vertices[candidates[i]] - p).sqrMagnitude;
                     if (d > maxDistSq)
                     {
                         continue;
@@ -9461,7 +9725,7 @@ namespace MikuPlayerReplacer
                         nearIdx[m] = nearIdx[m - 1];
                         nearDist[m] = nearDist[m - 1];
                     }
-                    nearIdx[at] = sources[i];
+                    nearIdx[at] = candidates[i];
                     nearDist[at] = d;
                     if (count < 4)
                     {
@@ -9667,7 +9931,10 @@ namespace MikuPlayerReplacer
         // Bound the VRAM instead of holding every previewed model forever.
         private static void TrimPrefetchCache()
         {
-            while (_prefetchOrder.Count > 48)
+            long bytes=0;
+            foreach(var texture in _prefetchedTextures.Values)
+                if(texture!=null)bytes+=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(texture);
+            while (_prefetchOrder.Count > 0 && (_prefetchOrder.Count > 48 || bytes>128L*1024*1024))
             {
                 string path = _prefetchOrder[0];
                 _prefetchOrder.RemoveAt(0);
@@ -9677,6 +9944,7 @@ namespace MikuPlayerReplacer
                     _prefetchedTextures.Remove(path);
                     if (tex != null)
                     {
+                        bytes-=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(tex);
                         Destroy(tex);
                     }
                 }
@@ -9911,11 +10179,20 @@ namespace MikuPlayerReplacer
             int boneCount = _data.Bones.Count;
             Transform[] bones = new Transform[boneCount];
             int[] depths = new int[boneCount];
+            GameObject nativeRoot=null;
+            if(_data.NativeVrm!=null)
+            {
+                nativeRoot=Instantiate(_data.NativeVrm.Instance.gameObject);
+                nativeRoot.name="NativeVRM";
+                nativeRoot.transform.SetParent(_armature,false);
+                bones=_data.NativeVrm.RestorePose(nativeRoot.transform,_data.Bones);
+            }
 
             // First create every bone object, then bind parents (parent indices are
             // topological, but this also tolerates any ordering).
             for (int i = 0; i < boneCount; i++)
             {
+                if(nativeRoot!=null)continue;
                 GameObject go = new GameObject(_data.Bones[i].Name);
                 go.layer = containerGo.layer;
                 bones[i] = go.transform;
@@ -9924,11 +10201,16 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < boneCount; i++)
             {
                 BoneData b = _data.Bones[i];
+                if(nativeRoot!=null)
+                {
+                    depths[i]=b.Parent>=0?depths[b.Parent]+1:0;
+                    continue;
+                }
                 Transform parent = b.Parent >= 0 ? bones[b.Parent] : _armature;
                 bones[i].SetParent(parent, false);
                 bones[i].localPosition = b.LocalPos;
                 bones[i].localRotation = b.LocalRot;
-                bones[i].localScale = Vector3.one;
+                bones[i].localScale = b.LocalScale;
                 depths[i] = b.Parent >= 0 ? depths[b.Parent] + 1 : 0;
             }
 
@@ -9969,7 +10251,7 @@ namespace MikuPlayerReplacer
             // Built even when HairPhysics is off, so the switch can be flipped at any
             // time: a disabled chain is simply held at its bind pose each frame. Left
             // out, turning physics on needed a full model reload.
-            if (_imported)
+            if (_imported && _data.NativeVrm==null)
             {
                 // Long shells use the reference bundle solver. Native short hair
                 // and fringes retain their existing constrained motion.
@@ -9992,7 +10274,7 @@ namespace MikuPlayerReplacer
             // Hair that is rigidly skinned to the head (no bones of its own, as
             // in the shipped Miku's twintails) still gets a chain built from the
             // mesh geometry.
-            if (_importedHairStrands == 0)
+            if (_data.NativeVrm==null && (_importedHairStrands == 0 || _importedLongHairStrands == 0))
             {
                 BuildHairRig(clothBones, _headBone, headIndex);
             }
@@ -10384,6 +10666,18 @@ namespace MikuPlayerReplacer
 
             // Skinned mesh renderers.
             int rendererLayer = sources.SuitRenderers[0].gameObject.layer;
+            if(nativeRoot!=null)
+            {
+                var native=NativeVrmBinding.AttachPlayer(nativeRoot,_data.NativeVrm,_materials,rendererLayer,_headBone,_neckBone);
+                _nativeBinding=native;
+                _headRenderer=native.FirstRenderer as SkinnedMeshRenderer;
+                _bodyRenderer=_headRenderer;
+                RecordNativeParts(nativeRoot,_data,_materials,false);
+                nativeRoot.SetActive(true);
+                Logger.LogInfo("Native VRM hierarchy bound directly; no PMX meshes or materials reconstructed");
+            }
+            else
+            {
             int rootBoneIndex = 0;
             for (int i = 0; i < boneCount; i++)
             {
@@ -10557,6 +10851,7 @@ namespace MikuPlayerReplacer
             }
 
             // The game does not light dynamic objects from a global ambient: a
+            }
             // SkyApplier writes the ambient/IBL of the biome, or of the base
             // interior the player is currently in, into a per-renderer material
             // property block. Without one our meshes only get the very dark
@@ -10572,6 +10867,12 @@ namespace MikuPlayerReplacer
                 {
                     SkyApplier sky = containerGo.AddComponent<SkyApplier>();
                     sky.renderers = lit;
+                    if(_nativeBinding!=null)_nativeBinding.BindLighting(
+                        ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.SH.cBuffer:null,
+                        ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.MasterIntensity*sky.InspectorApplySky.DiffIntensity:0f);
+                    if(_nativeBinding!=null)_nativeBinding.BindSpecular(
+                        ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.SpecularCube:null,
+                        ()=>sky!=null&&sky.InspectorApplySky!=null?NativeVrmLighting.SpecularDecode(sky.InspectorApplySky.SpecularCube,sky.InspectorApplySky.HDRSpec,sky.InspectorApplySky.MasterIntensity*sky.InspectorApplySky.SpecIntensity):new Vector4(1,1,0,0));
                     sky.dynamic = true;
                     sky.anchorSky = Skies.Auto;
                     // The model can be attached while the player is already inside
@@ -10843,6 +11144,9 @@ namespace MikuPlayerReplacer
 
         private void BuildHairRig(List<Transform> extraBones, Transform headBone, int headIndex)
         {
+            // An explicit VRM spring definition (including an empty one) owns
+            // physics selection; do not add a second geometry-based solver.
+            if(_data.VrmSource && _data.HasAuthoredSpringDefinition) return;
             if (headBone == null || headIndex < 0)
             {
                 return;
@@ -10907,7 +11211,16 @@ namespace MikuPlayerReplacer
             {
                 // Vertices already driven by the model's own hair bones keep that
                 // rig; only hair bound rigidly to the head needs one built here.
-                bool[] hairBone = nativeHairBones;
+                // Classification alone does not mean a solver accepted a bone.
+                // Only exclude vertices whose authored chains actually simulate.
+                HashSet<string> drivenHair = new HashSet<string>(StringComparer.Ordinal);
+                foreach (ClothChain strand in _clothChains)
+                    if (strand.Hair && strand.Bones != null)
+                        foreach (Transform bone in strand.Bones)
+                            if (bone != null) drivenHair.Add(bone.name);
+                bool[] hairBone = new bool[_data.Bones.Count];
+                for (int i = 0; i < hairBone.Length; i++)
+                    hairBone[i] = drivenHair.Contains(_data.Bones[i].Name);
                 for (int v = 0; v < hair.Length; v++)
                 {
                     if (!hair[v])
@@ -11128,7 +11441,7 @@ namespace MikuPlayerReplacer
             // for models without MMD physics. Running it here re-weighted hair
             // that the native rig drives and then simulated only the shells its
             // scan happened to find, which is what left parts of the hair stiff.
-            if (_imported && _data.HasNativeHairPhysics)
+            if (_imported && _data.HasNativeHairPhysics && _importedLongHairStrands > 0)
             {
                 Logger.LogInfo("Hair physics: native PMX rig in use; skipping synthetic bundles.");
                 return;
@@ -12025,6 +12338,10 @@ namespace MikuPlayerReplacer
 
                 bones[shoulder].rotation = qWorld * bones[shoulder].rotation;
 
+                // Original bind poses already skin the mesh through this bone
+                // rotation. Rewriting vertices as well would apply it twice.
+                if(_data.NativeVrm!=null)continue;
+
                 if (_data.ArmPoseBaked)
                 {
                     // Vertices were already rotated by an earlier build; only the fresh
@@ -12118,6 +12435,7 @@ namespace MikuPlayerReplacer
         }
         private void BuildImportedHairRig(Transform[] bones)
         {
+            _importedHairStrands = _importedLongHairStrands = 0;
             if (bones == null || _data == null || _data.Bones.Count != bones.Length)
             {
                 return;
@@ -12170,6 +12488,7 @@ namespace MikuPlayerReplacer
                 }
                 int p = _data.Bones[i].Parent;
                 if (p >= 0 && p < n && chain[p]
+                    && ReferenceEquals(_data.Bones[p].Spring,_data.Bones[i].Spring)
                     && (PmxConverter.MotionKind(_data.Bones[p]) & ~PmxConverter.MotionLightHair)
                         == (PmxConverter.MotionKind(_data.Bones[i]) & ~PmxConverter.MotionLightHair))
                 {
@@ -12185,6 +12504,7 @@ namespace MikuPlayerReplacer
             int lightMade = 0;
             int skirtMade = 0;
             int hairStrands = 0;
+            _importedLongHairStrands = 0;
             if (_verbose.Value)
             {
                 Logger.LogInfo("Imported hair rig input: chainBones=" + chainBones + " hair=" + hairBones
@@ -12202,6 +12522,7 @@ namespace MikuPlayerReplacer
                 // branch. Anything else is the middle of an existing strand.
                 int parent = _data.Bones[i].Parent;
                 if (parent >= 0 && parent < n && chain[parent]
+                    && ReferenceEquals(_data.Bones[parent].Spring,_data.Bones[i].Spring)
                     && (PmxConverter.MotionKind(_data.Bones[parent]) & ~PmxConverter.MotionLightHair)
                         == (PmxConverter.MotionKind(_data.Bones[i]) & ~PmxConverter.MotionLightHair) &&
                     ChainChildren(children[parent], chain) < 2)
@@ -12239,6 +12560,7 @@ namespace MikuPlayerReplacer
                     if (PmxConverter.IsSecondaryHair(_data.Bones[strand[0]]))
                     {
                         hairStrands++;
+                        if (!lightStrand) _importedLongHairStrands++;
                     }
                     if (lightStrand)
                     {
@@ -12296,7 +12618,7 @@ namespace MikuPlayerReplacer
             // segment its length. Only bones MMD simulates (mode 1/2 bodies) are
             // taken, so a rigid one-bone accessory cannot start swaying.
             bool single = chain.Count == 1;
-            if (single && !_data.Bones[chain[0]].PhysicsDriven) return false;
+            if (single && !_data.Bones[chain[0]].PhysicsDriven && _data.Bones[chain[0]].Spring==null) return false;
             if (chain.Count < 1) return false;
             int segments = chain.Count;
             Transform[] chainBones = new Transform[segments];
@@ -12335,6 +12657,11 @@ namespace MikuPlayerReplacer
                     ? _data.Bones[chain[0]].GraphTail
                     : _data.Bones[chain[0]].Tail;
                 tail = chainBones[0].TransformPoint(offset) - chainBones[0].position;
+                if(_data.Bones[chain[0]].Spring!=null && tail.sqrMagnitude<1e-8f)
+                {
+                    Vector3 direction=chainBones[0].position-root.position;
+                    tail=(direction.sqrMagnitude>1e-8f?direction.normalized:root.up)*(.07f*Math.Abs(_container.lossyScale.x));
+                }
             }
             else
             {
@@ -12381,7 +12708,7 @@ namespace MikuPlayerReplacer
             for (int k = 0; k < chain.Count; k++)
             {
                 BoneData source = _data.Bones[chain[k]];
-                if (source.PhysicsDriven)
+                if (source.PhysicsDriven || source.Spring != null)
                 {
                     physicsDriven = true;
                     break;
@@ -12426,6 +12753,24 @@ namespace MikuPlayerReplacer
             ch.Light = light;
             ch.Skirt = skirt;
             ch.Root = root;
+            ch.Spring = _data.Bones[chain[0]].Spring;
+            if(ch.Spring!=null)
+            {
+                if(skirt) ch.SpringSwingLimit=20f*Mathf.Deg2Rad;
+                // Headwear should retain a small secondary sway without turning
+                // inside out during acceleration. Keep hair/cloth unrestricted.
+                foreach(int boneIndex in chain)
+                {
+                    string name=_data.Bones[boneIndex].Name.ToLowerInvariant();
+                    if(name.StartsWith("hat",StringComparison.Ordinal)
+                        ||name.Contains("_hat")||name.Contains("helmet")||name.Contains("帽"))
+                        ch.SpringSwingLimit=25f*Mathf.Deg2Rad;
+                }
+                ch.SpringColliderBones=new Transform[ch.Spring.Colliders.Count];
+                for(int c=0;c<ch.SpringColliderBones.Length;c++)
+                    for(int b=0;b<bones.Length;b++)
+                        if(bones[b].name==ch.Spring.Colliders[c].BoneName){ch.SpringColliderBones[c]=bones[b];break;}
+            }
             ch.RestRootRot = root.rotation;
             ch.FlowPhase = 0.9f + index * 1.37f;
             if (skirt)
@@ -12548,7 +12893,15 @@ namespace MikuPlayerReplacer
             ch.Hair = hair;
             ch.Clothes = clothes;
             ch.Accessory = !hair && !skirt && !clothes;
-            ch.Cloth = skirt || clothes;
+            if(_data.VrmSource && hair && ch.Spring!=null && ch.SpringSwingLimit<=0f)
+            {
+                // Restore the pre-native-spring hair simulation. Authored VRM
+                // definitions still identify strands; headwear and skirts retain
+                // their separate native path and limits.
+                ch.Spring=null;
+                ch.SpringColliderBones=null;
+                Logger.LogInfo("VRM hair uses legacy secondary motion: "+ch.Name);
+            }
             _clothChains.Add(ch);
             return true;
         }
@@ -13927,8 +14280,87 @@ namespace MikuPlayerReplacer
                 vz + q.w * tz + (q.x * ty - q.y * tx));
         }
 
+        private void SimulateNativeSpring(ClothChain ch,float dt)
+        {
+            NativeSpring settings=ch.Spring;
+            Vector3 root=ch.Root.position;
+            bool reset=!ch.HasLastRoot || (root-ch.LastRoot).sqrMagnitude>1f;
+            Quaternion rotation=ch.Root.rotation*ch.RestRootInverse;
+            if(reset) for(int i=0;i<ch.Points.Length;i++)
+                ch.Points[i]=ch.Prev[i]=ch.Root.TransformPoint(ch.RestLocal[i]);
+            if(!reset && ch.Skirt)
+            {
+                // Transport position and history together. Translation retains a
+                // small inertial lag; root rotation cannot pull adjacent panels apart.
+                Quaternion turn=ch.Root.rotation*Quaternion.Inverse(ch.LastRootRotation);
+                Vector3 lag=(root-ch.LastRoot)*.15f;
+                for(int i=0;i<ch.Points.Length;i++)
+                {
+                    ch.Points[i]=root+turn*(ch.Points[i]-ch.LastRoot)-lag;
+                    ch.Prev[i]=root+turn*(ch.Prev[i]-ch.LastRoot)-lag;
+                }
+            }
+            int steps=Math.Max(1,(int)Math.Ceiling(dt*60f));
+            float step=dt/steps;
+            float drag=(float)Math.Pow(1f-settings.Drag,step*60f);
+            for(int pass=0;pass<steps;pass++)
+            {
+                ch.Points[0]=ch.Root.TransformPoint(ch.RestLocal[0]);
+                for(int i=1;i<ch.Points.Length;i++)
+                {
+                    Vector3 current=ch.Points[i];
+                    Vector3 velocity=(current-ch.Prev[i])*(ch.SpringStep>0?step/ch.SpringStep:1f)*drag;
+                    Vector3 rest=(ch.Root.TransformPoint(ch.RestLocal[i])-ch.Root.TransformPoint(ch.RestLocal[i-1])).normalized;
+                    Vector3 point=current+velocity+rest*(settings.Stiffness*step)
+                        +settings.GravityDirection*(settings.Gravity*step*step);
+                    Vector3 origin=ch.Points[i-1];
+                    Vector3 direction=point-origin;
+                    point=origin+(direction.sqrMagnitude>1e-12f?direction.normalized:rest)*ch.Length[i-1];
+                    velocity=point-current;
+                    for(int c=0;c<settings.Colliders.Count;c++)
+                    {
+                        Transform bone=ch.SpringColliderBones[c];if(bone==null)continue;
+                        NativeSpringCollider collider=settings.Colliders[c];
+                        Vector3 center=bone.TransformPoint(collider.Offset);
+                        float radius=(collider.Radius+settings.Radius)*Math.Abs(bone.lossyScale.x);
+                        bool contact;
+                        point=SpringSphere.Resolve(origin,point,center,ch.Length[i-1],radius,rest,out contact);
+                        // Position projection is not momentum. A contact settles
+                        // without feeding the sphere/length correction back as spin.
+                        if(contact) velocity=Vector3.zero;
+                    }
+                    if(ch.SpringSwingLimit>0f)
+                    {
+                        direction=(point-origin).normalized;
+                        if(Vector3.Dot(rest,direction)<Mathf.Cos(ch.SpringSwingLimit))
+                        {
+                            direction=Vector3.RotateTowards(rest,direction,ch.SpringSwingLimit,0f);
+                            point=origin+direction*ch.Length[i-1];
+                            velocity=Vector3.zero;
+                        }
+                    }
+                    ch.Points[i]=point;
+                    ch.Prev[i]=point-velocity;
+                }
+                ch.SpringStep=step;
+            }
+            for(int i=0;i<ch.Bones.Length;i++)
+            {
+                Vector3 direction=ch.Points[i+1]-ch.Points[i];
+                if(direction.sqrMagnitude<1e-12f)continue;
+                ch.Bones[i].rotation=Quaternion.FromToRotation(rotation*ch.RestDirWorld[i],direction)
+                    *rotation*ch.RestRotWorld[i];
+            }
+            ch.LastRoot=root;ch.LastRootRotation=ch.Root.rotation;ch.HasLastRoot=true;
+        }
+
         private void SimulateCloth(float dt)
         {
+            if(_data!=null && _data.NativeVrm!=null)
+            {
+                if(_nativeBinding!=null)_nativeBinding.Simulate(dt);
+                return;
+            }
             if (_clothChains.Count == 0 || dt <= 0f)
             {
                 return;
@@ -13977,6 +14409,7 @@ namespace MikuPlayerReplacer
                     RestPoseChain(ch);
                     continue;
                 }
+                if(ch.Spring!=null) { SimulateNativeSpring(ch,dt); continue; }
                 // Fringe and sideburns are on a leash, and the in-game slider scales
                 // the whole tier: leash, idle current and gravity together. Zero
                 // welds them to the head, 1 is the authored drift.
@@ -14415,6 +14848,19 @@ namespace MikuPlayerReplacer
                     float cx = p.x - (prev.x + v.x);
                     float cy = p.y - (prev.y + v.y);
                     float cz = p.z - (prev.z + v.z);
+                    if (_data.VrmSource)
+                    {
+                        // Collision/length projection is positional correction,
+                        // not spring energy. Do not feed it back into VRM chains.
+                        keep = 0f;
+                        Vector3 correction = new Vector3(cx, cy, cz);
+                        float length2 = correction.sqrMagnitude;
+                        if (length2 > 1e-10f)
+                        {
+                            float inward = Vector3.Dot(v, correction);
+                            if (inward < 0f) v -= correction * (inward / length2);
+                        }
+                    }
                     ch.Prev[i] = new Vector3(p.x - (v.x + cx * keep),
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
@@ -17936,6 +18382,7 @@ namespace MikuPlayerReplacer
         /// </summary>
         private void SetHeadHidden(bool hidden)
         {
+            if(_nativeBinding!=null){_nativeBinding.SetFirstPerson(hidden);return;}
             if (_headRenderer == null)
             {
                 return;
@@ -19125,6 +19572,7 @@ namespace MikuPlayerReplacer
         {
             Logger.LogInfo("OnDestroy called (BepInEx manager).");
             HandleHostDestroyed();
+            NativeVrmLoader.ReleaseAll();
         }
     }
 

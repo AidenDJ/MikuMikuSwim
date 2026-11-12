@@ -48,7 +48,6 @@ namespace MikuPlayerReplacer
                 for(int i=0;i<world.Length;i++)
                 { BoneData bone=data.Bones[i]; world[i]=bone.LocalPos+(bone.Parent>=0?world[bone.Parent]:Vector3.zero); if(bone.Name=="head_rig") head=i; }
                 Check(head>=0,"Missing head");
-                if(data.PreserveYybHairLayout) { Console.WriteLine("YYB_REFERENCE_UNCHANGED "+Path.GetFileName(path)); continue; }
                 int grouped=0,bundles=0;
                 foreach(MeshData mesh in data.Meshes)
                 {

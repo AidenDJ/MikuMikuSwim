@@ -1,0 +1,544 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Threading;
+using UniGLTF;
+using UnityEngine;
+using UnityEngine.Rendering;
+using VRM;
+using VRMShaders;
+using UniVRM10;
+using UniVRM10.FastSpringBones.Blittables;
+using UniVRM10.FastSpringBones.System;
+
+namespace MikuPlayerReplacer
+{
+    // The imported hierarchy, original meshes, morphs, bind poses and materials
+    // remain owned by UniVRM. ModelData below is only metadata for the game driver.
+    internal sealed class NativeVrmAsset
+    {
+        public RuntimeGltfInstance Instance;
+        private bool _disposed;
+        public bool IsAlive {get{return !_disposed&&Instance!=null;}}
+        public int[][] BonePaths;
+        public Dictionary<Transform,int> NodeIndices;
+        public readonly Dictionary<int,FirstPersonFlag> ViewFlags=new Dictionary<int,FirstPersonFlag>();
+        public int HeadIndex;
+        public int NeckIndex=-1;
+        public readonly HashSet<Mesh> Meshes=new HashSet<Mesh>();
+        public void Dispose()
+        {
+            if(_disposed)return;_disposed=true;
+            if(Instance!=null)
+            {
+                if(Application.isPlaying)UnityEngine.Object.Destroy(Instance.gameObject);
+                else UnityEngine.Object.DestroyImmediate(Instance.gameObject);
+            }
+            NativeVrmLoader.Forget(this);
+        }
+        public Transform Resolve(Transform root,int index)
+        {
+            foreach(int child in BonePaths[index])root=root.GetChild(child);
+            return root;
+        }
+        public Transform Map(Transform root,Transform source)
+        {if(source==null)return null;int index;if(!NodeIndices.TryGetValue(source,out index))throw new InvalidDataException("Native node is outside imported hierarchy: "+source.name);return Resolve(root,index);}
+        public Transform[] RestorePose(Transform root,IList<BoneData> metadata)
+        {
+            var bones=new Transform[metadata.Count];
+            for(int i=0;i<bones.Length;i++)bones[i]=Resolve(root,i);
+            for(int i=0;i<bones.Length;i++)
+            {
+                var data=metadata[i];bones[i].localPosition=data.LocalPos;
+                bones[i].localRotation=data.LocalRot;bones[i].localScale=data.LocalScale;
+            }
+            return bones;
+        }
+    }
+
+    internal static class NativeVrmCache
+    {
+        public static void Trim(IDictionary<string,ModelData> cache,ISet<NativeVrmAsset> keep)
+        {
+            var remove=cache.Where(p=>p.Value!=null&&p.Value.NativeVrm!=null&&!keep.Contains(p.Value.NativeVrm)).Select(p=>p.Key).ToArray();
+            foreach(string key in remove){var asset=cache[key].NativeVrm;cache.Remove(key);asset.Dispose();}
+        }
+    }
+
+    internal static class NativeVrmLoader
+    {
+        public static Action<string> Log;
+        public static int MaxTextureSize=2048;
+        public static int TextureLimit(ulong available)
+        {
+            int limit=Mathf.Clamp(MaxTextureSize,256,8192);
+            if(available<768UL*1024*1024)return Math.Min(limit,512);
+            if(available<2UL*1024*1024*1024)return Math.Min(limit,1024);
+            return limit;
+        }
+        private static readonly HashSet<NativeVrmAsset> Assets=new HashSet<NativeVrmAsset>();
+        private static readonly HashSet<Mesh> InstanceMeshes=new HashSet<Mesh>();
+        private static readonly Dictionary<Material,Material> MaterialSources=new Dictionary<Material,Material>();
+        private static readonly Dictionary<string,Shader> Shaders=new Dictionary<string,Shader>();
+        private static AssetBundle _shaderBundle;
+        private static readonly SemaphoreSlim ImportGate=new SemaphoreSlim(1,1);
+        public static bool Owns(Mesh mesh){return mesh!=null&&(InstanceMeshes.Contains(mesh)||Assets.Any(a=>a.Meshes.Contains(mesh)));}
+        public static void RegisterMesh(Mesh mesh){if(mesh!=null)InstanceMeshes.Add(mesh);}
+        public static void ForgetMesh(Mesh mesh){InstanceMeshes.Remove(mesh);}
+        public static void RegisterMaterial(Material material,Material source)
+        {
+            foreach(var dead in MaterialSources.Keys.Where(k=>k==null).ToArray())MaterialSources.Remove(dead);
+            MaterialSources[material]=source;material.SetOverrideTag("MMS_NativeVRM","1");
+        }
+        public static void ApplyGlow(Material material,bool selected,float strength)
+        {
+            Material source;if(!MaterialSources.TryGetValue(material,out source)||source==null)return;
+            material.CopyPropertiesFromMaterial(source);material.SetOverrideTag("MMS_NativeVRM","1");
+            if(!selected||!material.HasProperty("_EmissionColor"))return;
+            Texture emission=source.HasProperty("_EmissionMap")?source.GetTexture("_EmissionMap"):null;
+            Color color=source.GetColor("_EmissionColor");
+            if(emission==null){emission=source.mainTexture;color=Color.white*Mathf.Max(0,strength);}
+            else color*=1f+Mathf.Max(0,strength);
+            if(material.HasProperty("_EmissionMap"))material.SetTexture("_EmissionMap",emission);
+            material.SetColor("_EmissionColor",color);material.EnableKeyword("_EMISSION");
+        }
+        public static void Forget(NativeVrmAsset asset){Assets.Remove(asset);}
+        public static void ReleaseAll(){foreach(var a in Assets.ToArray())a.Dispose();}
+
+        private static void LoadShaders()
+        {
+            if(_shaderBundle!=null)return;
+            using(var source=Assembly.GetExecutingAssembly().GetManifestResourceStream("MMS.NativeVrmShaders"))
+            {
+                if(source==null)throw new InvalidDataException("Native VRM shader resource is missing");
+                var bytes=new byte[checked((int)source.Length)];int offset=0;
+                while(offset<bytes.Length){int count=source.Read(bytes,offset,bytes.Length-offset);if(count==0)throw new EndOfStreamException();offset+=count;}
+                _shaderBundle=AssetBundle.LoadFromMemory(bytes);
+            }
+            if(_shaderBundle==null)throw new InvalidDataException("Native VRM shader bundle could not load");
+            foreach(var shader in _shaderBundle.LoadAllAssets<Shader>())
+            {
+                if(!shader.isSupported)continue;
+                shader.hideFlags=HideFlags.DontUnloadUnusedAsset;Shaders[shader.name]=shader;
+            }
+            foreach(var collection in _shaderBundle.LoadAllAssets<ShaderVariantCollection>())collection.WarmUp();
+            // Built-in shaders are dependency objects, not named Shader assets.
+            // Explicit material carriers provide their exact bundled references.
+            foreach(var carrier in _shaderBundle.LoadAllAssets<Material>())
+                if(carrier.shader!=null&&carrier.shader.isSupported)
+                {carrier.shader.hideFlags=HideFlags.DontUnloadUnusedAsset;Shaders[carrier.shader.name]=carrier.shader;}
+            Shader pbr;if(Shaders.TryGetValue("MMS/NativePBR",out pbr))Shaders["Standard"]=pbr;
+            if(!Shaders.ContainsKey("Standard"))throw new InvalidDataException("Native PBR shader missing from bundle");
+            MaterialFactory.ShaderResolver=name=>{Shader shader;return Shaders.TryGetValue(name,out shader)?shader:null;};
+            if(Log!=null)Log("Native VRM shaders: "+string.Join(", ",Shaders.Keys.ToArray()));
+        }
+
+        public static Task<ModelData> LoadAsync(string path,string modelName,bool incremental)
+        {return LoadCore(path,modelName,incremental,null);}
+        public static Task<ModelData> LoadPreviewAsync(string path,string modelName,Func<bool> current)
+        {return LoadCore(path,modelName,true,current);}
+        private static async Task<ModelData> LoadCore(string path,string modelName,bool incremental,Func<bool> current)
+        {
+            if(!incremental && ImportGate.CurrentCount==0)throw new InvalidOperationException("VRM 正在加载，请等待预览完成后再选择。");
+            await ImportGate.WaitAsync();RuntimeGltfInstance instance=null;
+            var timing=System.Diagnostics.Stopwatch.StartNew();long preparedMs=0,parsedMs=0,importedMs=0;BudgetCaller budget=null;
+            try
+            {
+                Action guard=()=>{if(current!=null&&!current())throw new OperationCanceledException("VRM preview superseded");NativeMemoryBudget.Require(16L*1024*1024);};
+                guard();LoadShaders();
+                int textureLimit=TextureLimit(NativeMemoryBudget.AvailableCommit());
+                string cache=Path.Combine(Path.GetTempPath(),"MMS-NativeVRM");
+                string prepared=incremental?await Task.Run(()=>NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current))
+                    :NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current);
+                guard();NativeMemoryBudget.Require(32L*1024*1024+new FileInfo(prepared).Length*2);
+                if(Log!=null)Log("VRM native buffer: "+new FileInfo(path).Length/1048576+" -> "+new FileInfo(prepared).Length/1048576+" MB");
+                preparedMs=timing.ElapsedMilliseconds;
+                // Disk I/O can run on a worker. Parsing also creates Unity native
+                // buffers, so return to the Unity context before allocating them.
+                var bytes=incremental?await Task.Run(()=>File.ReadAllBytes(prepared)):File.ReadAllBytes(prepared);
+                guard();var parsed=new GlbLowLevelParser(path,bytes).Parse();
+                parsedMs=timing.ElapsedMilliseconds;
+                using(parsed)
+                {
+                    IAwaitCaller caller=incremental?(IAwaitCaller)(budget=new BudgetCaller(new RuntimeOnlyAwaitCaller())):new ImmediateCaller();
+                    var vrm10=Vrm10Data.Parse(parsed);
+                    if(vrm10!=null)
+                    {
+                        using(var importer=new DormantImporter10(vrm10))
+                        {instance=await importer.LoadAsync(new DormantCaller(caller,()=>importer.ImportRoot,guard));importer.Completed=true;}
+                    }
+                    else
+                    {
+                        using(var importer=new DormantImporter(new VRMData(parsed)))
+                        {instance=await importer.LoadAsync(new DormantCaller(caller,()=>importer.ImportRoot,guard));importer.Completed=true;}
+                    }
+                }
+                bytes=null;parsed=null;
+                importedMs=timing.ElapsedMilliseconds;
+                if(NativeMemoryBudget.AvailableCommit()<512UL*1024*1024)GC.Collect();
+                foreach(var material in instance.Materials)
+                {
+                    Shader shader;
+                    if(material.shader==null||!Shaders.TryGetValue(material.shader.name,out shader))
+                        throw new NotSupportedException("Native VRM shader unsupported: "+(material.shader!=null?material.shader.name:"null"));
+                    var keywords=material.shaderKeywords;int queue=material.renderQueue;
+                    material.shader=shader;material.shaderKeywords=keywords;material.renderQueue=queue;
+                    ValidateOpaqueState(material);
+                    material.hideFlags=HideFlags.DontUnloadUnusedAsset;
+                }
+                foreach(var texture in instance.Textures)texture.hideFlags=HideFlags.DontUnloadUnusedAsset;
+                // Converted packed maps are also GPU-only after import. Native
+                // map conversion reads through Graphics.Blit, never GetPixels.
+                foreach(var texture in instance.Textures.OfType<Texture2D>())
+                    if(texture.isReadable)texture.Apply(false,true);
+                foreach(var mesh in instance.Meshes)mesh.hideFlags=HideFlags.DontUnloadUnusedAsset;
+                var data=Snapshot(instance,modelName);
+                instance.gameObject.SetActive(false);
+                if(Application.isPlaying)UnityEngine.Object.DontDestroyOnLoad(instance.gameObject);
+                if(Log!=null)Log("Native UniVRM loaded "+modelName+": "+data.Bones.Count+" nodes, "+data.Materials.Count+" materials; original meshes and bind poses retained");
+                if(Log!=null)Log("VRM load timing "+modelName+": cache="+preparedMs+"ms parse="+(parsedMs-preparedMs)+"ms import="+(importedMs-parsedMs)+"ms snapshot="+(timing.ElapsedMilliseconds-importedMs)+"ms yields="+(budget!=null?budget.Yields:0));
+                return data;
+            }
+            catch
+            {
+                if(instance!=null)
+                {
+                    if(Application.isPlaying)UnityEngine.Object.Destroy(instance.gameObject);
+                    else UnityEngine.Object.DestroyImmediate(instance.gameObject);
+                }
+                throw;
+            }
+            finally{ImportGate.Release();}
+        }
+
+        private sealed class DormantImporter:VRMImporterContext
+        {
+            public DormantImporter(VRMData data):base(data,textureDeserializer:new CompactVrmTextureDeserializer()){}
+            public GameObject ImportRoot {get{return Root;}}
+            public bool Completed;
+            public override void Dispose(){base.Dispose();if(!Completed)DestroyPartial(Root,Nodes);}
+        }
+        internal static void ValidateOpaqueState(Material material)
+        {
+            // Preserve authored transparent materials. Reassert native MToon's
+            // opaque state instead of inheriting any stale exported blend flags.
+            if(material.shader.name!="VRM/MToon"||!material.HasProperty("_BlendMode")||material.GetFloat("_BlendMode")!=0)return;
+            material.SetInt("_SrcBlend",(int)BlendMode.One);material.SetInt("_DstBlend",(int)BlendMode.Zero);
+            material.SetInt("_ZWrite",1);material.DisableKeyword("_ALPHABLEND_ON");material.DisableKeyword("_ALPHATEST_ON");material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            material.SetOverrideTag("RenderType","Opaque");material.renderQueue=(int)RenderQueue.Geometry;
+        }
+        private sealed class DormantImporter10:Vrm10Importer
+        {
+            public DormantImporter10(Vrm10Data data):base(data,textureDeserializer:new CompactVrmTextureDeserializer(),doNormalize:false){}
+            public GameObject ImportRoot {get{return Root;}}
+            public bool Completed;
+            public override void Dispose(){base.Dispose();if(!Completed)DestroyPartial(Root,Nodes);}
+        }
+        private static void DestroyPartial(GameObject root,IEnumerable<Transform> nodes)
+        {
+            foreach(var node in nodes)if(node!=null)
+            {if(Application.isPlaying)UnityEngine.Object.Destroy(node.gameObject);else UnityEngine.Object.DestroyImmediate(node.gameObject);}
+            if(root!=null){if(Application.isPlaying)UnityEngine.Object.Destroy(root);else UnityEngine.Object.DestroyImmediate(root);}
+        }
+
+        private sealed class DormantCaller:IAwaitCaller
+        {
+            private readonly IAwaitCaller _inner;private readonly Func<GameObject> _root;private readonly Action _guard;
+            public DormantCaller(IAwaitCaller inner,Func<GameObject> root,Action guard){_inner=inner;_root=root;_guard=guard;}
+            public async Task NextFrame(){_guard();var root=_root();if(root!=null)root.SetActive(false);await _inner.NextFrame();_guard();}
+            public Task Run(Action action){return _inner.Run(action);}
+            public Task<T> Run<T>(Func<T> action){return _inner.Run(action);}
+        }
+        private sealed class BudgetCaller:IAwaitCaller
+        {
+            private readonly IAwaitCaller _inner;
+            private readonly System.Diagnostics.Stopwatch _slice=System.Diagnostics.Stopwatch.StartNew();
+            public int Yields;
+            public BudgetCaller(IAwaitCaller inner){_inner=inner;}
+            public Task NextFrame(){return _slice.ElapsedMilliseconds<4?Task.FromResult(0):YieldFrame();}
+            private async Task YieldFrame(){Yields++;await _inner.NextFrame();_slice.Restart();}
+            public Task Run(Action action){return _inner.Run(action);}
+            public Task<T> Run<T>(Func<T> action){return _inner.Run(action);}
+        }
+
+        private static ModelData Snapshot(RuntimeGltfInstance instance,string name)
+        {
+            foreach(var spring in instance.GetComponentsInChildren<VRMSpringBone>(true))spring.enabled=false;
+            foreach(var vrm in instance.GetComponentsInChildren<Vrm10Instance>(true))
+            {vrm.UpdateType=Vrm10Instance.UpdateTypes.None;vrm.enabled=false;}
+            // Initialize the humanoid's transform lookup without advancing physics.
+            instance.gameObject.SetActive(true);
+            var data=new ModelData();data.VrmSource=true;data.HasAuthoredSpringDefinition=true;
+            var asset=new NativeVrmAsset{Instance=instance};data.NativeVrm=asset;
+            var nodes=instance.GetComponentsInChildren<Transform>(true);
+            var indices=new Dictionary<Transform,int>();for(int i=0;i<nodes.Length;i++)indices[nodes[i]]=i;
+            asset.NodeIndices=indices;
+            var sourceView=instance.GetComponent<VRMFirstPerson>();
+            if(sourceView!=null)foreach(var flag in sourceView.Renderers)
+                if(flag.Renderer!=null)asset.ViewFlags[indices[flag.Renderer.transform]]=flag.FirstPersonFlag;
+            var sourceVrm10=instance.GetComponent<Vrm10Instance>();
+            if(sourceVrm10!=null)foreach(var flag in sourceVrm10.Vrm.FirstPerson.Renderers)
+            {
+                var renderer=flag.GetRenderer(instance.transform);if(renderer==null)continue;
+                asset.ViewFlags[indices[renderer.transform]]=flag.FirstPersonFlag==UniGLTF.Extensions.VRMC_vrm.FirstPersonType.thirdPersonOnly?FirstPersonFlag.ThirdPersonOnly:
+                    flag.FirstPersonFlag==UniGLTF.Extensions.VRMC_vrm.FirstPersonType.firstPersonOnly?FirstPersonFlag.FirstPersonOnly:FirstPersonFlag.Auto;
+            }
+            var roles=new Dictionary<Transform,string>();var animator=instance.GetComponent<Animator>();
+            if(animator==null||animator.avatar==null||!animator.avatar.isHuman)throw new InvalidDataException("VRM humanoid avatar missing");
+            foreach(HumanBodyBones human in Enum.GetValues(typeof(HumanBodyBones)))
+            {
+                if(human==HumanBodyBones.LastBone)continue;
+                string key=human.ToString();key=char.ToLowerInvariant(key[0])+key.Substring(1);string canonical;
+                if(!VrmReader.HumanoidNames.TryGetValue(key,out canonical))continue;
+                var bone=animator.GetBoneTransform(human);if(bone!=null&&!roles.ContainsKey(bone))roles[bone]=canonical;
+            }
+            if(!roles.Values.Contains("head_rig")||!roles.Values.Contains("hips"))throw new InvalidDataException("Native humanoid bone mapping is incomplete");
+            var used=new HashSet<string>();asset.BonePaths=new int[nodes.Length][];
+            asset.HeadIndex=indices[animator.GetBoneTransform(HumanBodyBones.Head)];
+            var neck=animator.GetBoneTransform(HumanBodyBones.Neck);if(neck!=null)asset.NeckIndex=indices[neck];
+            for(int i=0;i<nodes.Length;i++)
+            {
+                var node=nodes[i];string role;if(!roles.TryGetValue(node,out role))role=i==0?"miku_root":node.name;
+                if(!used.Add(role)){role=role+"_native_"+i;used.Add(role);}
+                int parent=node.parent!=null&&indices.ContainsKey(node.parent)?indices[node.parent]:-1;
+                data.Bones.Add(new BoneData{Name=role,Parent=parent,LocalPos=node.localPosition,LocalRot=node.localRotation,LocalScale=node.localScale,SecondaryMotion=0});
+                var path=new List<int>();var current=node;
+                while(current!=instance.transform){path.Add(current.GetSiblingIndex());current=current.parent;}
+                path.Reverse();asset.BonePaths[i]=path.ToArray();
+            }
+            var materialIndices=new Dictionary<Material,int>();
+            foreach(var material in instance.Materials)
+            {
+                materialIndices[material]=data.Materials.Count;
+                Color color=material.HasProperty("_Color")?material.color:Color.white;
+                data.Materials.Add(new MaterialData{Name=material.name,NativeMaterial=material,Diffuse=color,Alpha=color.a,Cull=2});
+            }
+            // Geometry here is for scale fitting only. It is never rebuilt for rendering.
+            foreach(var renderer in instance.SkinnedMeshRenderers)
+            {
+                var source=renderer.sharedMesh;if(source==null)continue;asset.Meshes.Add(source);
+                var vertices=source.vertices;var matrix=renderer.transform.localToWorldMatrix;
+                for(int i=0;i<vertices.Length;i++)vertices[i]=matrix.MultiplyPoint3x4(vertices[i]);
+                var weights=source.boneWeights;var rendererBones=renderer.bones;
+                if(weights.Length!=vertices.Length)
+                {
+                    weights=new BoneWeight[vertices.Length];
+                    int anchor=indices.ContainsKey(renderer.transform)?indices[renderer.transform]:0;
+                    for(int i=0;i<weights.Length;i++)weights[i]=new BoneWeight{boneIndex0=anchor,weight0=1f};
+                    rendererBones=nodes;
+                }
+                for(int i=0;i<weights.Length;i++)
+                {
+                    var w=weights[i];
+                    w.boneIndex0=Remap(rendererBones,w.boneIndex0,indices);w.boneIndex1=Remap(rendererBones,w.boneIndex1,indices);
+                    w.boneIndex2=Remap(rendererBones,w.boneIndex2,indices);w.boneIndex3=Remap(rendererBones,w.boneIndex3,indices);
+                    weights[i]=w;
+                }
+                var normals=source.normals;var normalMatrix=matrix.inverse.transpose;
+                if(normals.Length!=vertices.Length)normals=Enumerable.Repeat(Vector3.up,vertices.Length).ToArray();
+                for(int i=0;i<normals.Length;i++)normals[i]=normalMatrix.MultiplyVector(normals[i]).normalized;
+                var slots=renderer.sharedMaterials;var submeshes=new int[source.subMeshCount][];var materials=new int[submeshes.Length];
+                for(int sub=0;sub<submeshes.Length;sub++)
+                {
+                    submeshes[sub]=source.GetTriangles(sub);int material;
+                    materials[sub]=sub<slots.Length && materialIndices.TryGetValue(slots[sub],out material)?material:0;
+                }
+                var uv=source.uv;if(uv.Length!=vertices.Length)uv=new Vector2[vertices.Length];
+                data.Meshes.Add(new MeshData{Name=name+"_NativeRigMetadata",Role=MeshData.RoleBody,Vertices=vertices,Normals=normals,Uvs=uv,Weights=weights,SubMeshMaterials=materials,Indices=submeshes});
+            }
+            foreach(var renderer in instance.MeshRenderers)
+            {
+                var filter=renderer.GetComponent<MeshFilter>();if(filter==null||filter.sharedMesh==null)continue;
+                asset.Meshes.Add(filter.sharedMesh);
+            }
+            Assets.Add(asset);return data;
+        }
+        private static int Remap(Transform[] bones,int local,Dictionary<Transform,int> indices)
+        {int index;return local>=0&&local<bones.Length&&bones[local]!=null&&indices.TryGetValue(bones[local],out index)?index:0;}
+    }
+
+    // Lives on the cloned native root, keeping native first-person rendering and
+    // physics separate from the PMX renderer/cloth reconstruction.
+    internal sealed class NativeVrmBinding:MonoBehaviour
+    {
+        public NativeVrmAsset Asset;
+        private sealed class Visibility{public Renderer Renderer;public bool First,Third;}
+        private readonly List<Visibility> _visibility=new List<Visibility>();
+        private readonly List<Action<float>> _physics=new List<Action<float>>();
+        private readonly List<Mesh> _ownedMeshes=new List<Mesh>();
+        private readonly List<Mesh> _registeredMeshes=new List<Mesh>();
+        private FastSpringBoneBuffer _spring10;
+        private FastSpringBoneBufferCombiner _combiner10;
+        private FastSpringBoneScheduler _scheduler10;
+        private IVrm10Constraint[] _constraints10;
+        private NativeVrmLighting _lighting;
+        public void BindLighting(Func<Vector4[]> coefficients,Func<float> exposure)
+        {_lighting=gameObject.AddComponent<NativeVrmLighting>();_lighting.Bind(coefficients,exposure);}
+        public void BindSpecular(Func<Texture> cube,Func<Vector4> decode)
+        {if(_lighting!=null)_lighting.BindSpecular(cube,decode);}
+        private int _physicsFrame=-1;
+        private bool _firstPerson;
+        private bool _viewLogged;
+        public Renderer FirstRenderer {get{return _visibility.Select(v=>v.Renderer).OfType<SkinnedMeshRenderer>().OrderByDescending(r=>r.bounds.size.sqrMagnitude).FirstOrDefault();}}
+        public static NativeVrmBinding Attach(GameObject root,NativeVrmAsset asset,IList<Material> materials,int layer)
+        {return AttachCore(root,asset,materials,layer,null,null);}
+        public static NativeVrmBinding AttachPlayer(GameObject root,NativeVrmAsset asset,IList<Material> materials,int layer,Transform head,Transform neck)
+        {return AttachCore(root,asset,materials,layer,head,neck);}
+        private static NativeVrmBinding AttachCore(GameObject root,NativeVrmAsset asset,IList<Material> materials,int layer,Transform head,Transform neck)
+        {
+            var owner=root.GetComponent<RuntimeGltfInstance>();
+            if(owner!=null && owner.RuntimeResources.Count!=0)throw new InvalidOperationException("Cloned VRM unexpectedly owns source resources");
+            var binding=root.AddComponent<NativeVrmBinding>();binding.Asset=asset;
+            var sourceMaterials=asset.Instance.Materials;
+            foreach(var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                var skin=renderer as SkinnedMeshRenderer;
+                if(skin!=null && skin.sharedMesh!=null)
+                {skin.sharedMesh=UnityEngine.Object.Instantiate(skin.sharedMesh);binding._ownedMeshes.Add(skin.sharedMesh);}
+                else
+                {
+                    var filter=renderer.GetComponent<MeshFilter>();
+                    if(filter!=null&&filter.sharedMesh!=null)
+                    {filter.sharedMesh=UnityEngine.Object.Instantiate(filter.sharedMesh);binding._ownedMeshes.Add(filter.sharedMesh);}
+                }
+                var slots=renderer.sharedMaterials;
+                for(int i=0;i<slots.Length;i++)
+                    for(int j=0;j<sourceMaterials.Count;j++)if(slots[i]==sourceMaterials[j]){slots[i]=materials[j];break;}
+                renderer.sharedMaterials=slots;renderer.gameObject.layer=layer;
+                binding._visibility.Add(new Visibility{Renderer=renderer,First=true,Third=true});
+            }
+            if(head==null)head=asset.Resolve(root.transform,asset.HeadIndex);
+            if(neck==null&&asset.NeckIndex>=0)neck=asset.Resolve(root.transform,asset.NeckIndex);
+            binding.BuildNativeViews(root,neck!=null&&head.IsChildOf(neck)?neck:head,layer);
+            var vrm10=root.GetComponent<Vrm10Instance>();
+            if(vrm10!=null){vrm10.UpdateType=Vrm10Instance.UpdateTypes.None;vrm10.enabled=false;}
+            var source10=asset.Instance.GetComponent<Vrm10Instance>();
+            if(source10!=null)
+            {
+                var constraints=new List<IVrm10Constraint>();
+                foreach(var source in asset.Instance.GetComponentsInChildren<MonoBehaviour>(true).Where(c=>c is IVrm10Constraint))
+                {
+                    var target=MapComponent(asset,root.transform,source);
+                    foreach(var field in source.GetType().GetFields(BindingFlags.Public|BindingFlags.Instance))
+                    {var value=field.GetValue(source);field.SetValue(target,value is Transform?asset.Map(root.transform,(Transform)value):value);}
+                    var awake=source.GetType().GetMethod("Awake",BindingFlags.NonPublic|BindingFlags.Instance);if(awake!=null)awake.Invoke(target,null);
+                    constraints.Add((IVrm10Constraint)target);
+                }
+                binding._constraints10=constraints.ToArray();
+                if(source10.SpringBone.Springs.Count>0)
+                {
+                    binding._spring10=new FastSpringBoneBuffer(source10.SpringBone.Springs.Select(s=>new FastSpringBoneSpring{
+                        center=asset.Map(root.transform,s.Center),
+                        colliders=s.ColliderGroups.SelectMany(g=>g.Colliders).Select(c=>new FastSpringBoneCollider{
+                            Transform=asset.Map(root.transform,c.transform),Collider=new BlittableCollider{offset=c.Offset,radius=c.Radius,tail=c.Tail,
+                                colliderType=c.ColliderType==VRM10SpringBoneColliderTypes.Sphere?BlittableColliderType.Sphere:BlittableColliderType.Capsule}}).ToArray(),
+                        joints=s.Joints.Select(j=>new FastSpringBoneJoint{Transform=asset.Map(root.transform,j.transform),Joint=new BlittableJoint{
+                            radius=j.m_jointRadius,dragForce=j.m_dragForce,gravityDir=j.m_gravityDir,
+                            gravityPower=j.m_gravityPower,stiffnessForce=j.m_stiffnessForce}}).ToArray()}).ToArray());
+                    binding._combiner10=new FastSpringBoneBufferCombiner();binding._combiner10.Register(binding._spring10);
+                    binding._scheduler10=new FastSpringBoneScheduler(binding._combiner10);
+                }
+            }
+            foreach(var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if(!binding._visibility.Exists(v=>v.Renderer==renderer))
+                    binding._visibility.Add(new Visibility{Renderer=renderer,First=true,Third=false});
+                renderer.gameObject.layer=layer;
+                var tag=renderer.gameObject.AddComponent<NativeVrmVisibility>();
+                tag.Third=binding._visibility.Find(v=>v.Renderer==renderer).Third;
+                var skin=renderer as SkinnedMeshRenderer;var filter=renderer.GetComponent<MeshFilter>();
+                Mesh mesh=skin!=null?skin.sharedMesh:filter!=null?filter.sharedMesh:null;
+                if(mesh!=null){binding._registeredMeshes.Add(mesh);NativeVrmLoader.RegisterMesh(mesh);}
+            }
+            foreach(var animator in root.GetComponentsInChildren<Animator>(true))animator.enabled=false;
+            var update=typeof(VRMSpringBone).GetMethod("UpdateProcess",BindingFlags.Instance|BindingFlags.NonPublic);
+            if(update==null)throw new MissingMethodException("UniVRM spring update entry unavailable");
+            foreach(var spring in root.GetComponentsInChildren<VRMSpringBone>(true))spring.enabled=false;
+            foreach(var source in asset.Instance.GetComponentsInChildren<VRMSpringBoneColliderGroup>(true))
+            {
+                var target=(VRMSpringBoneColliderGroup)MapComponent(asset,root.transform,source);
+                target.Colliders=source.Colliders.Select(c=>new VRMSpringBoneColliderGroup.SphereCollider{Offset=c.Offset,Radius=c.Radius}).ToArray();
+            }
+            foreach(var source in asset.Instance.GetComponentsInChildren<VRMSpringBone>(true))
+            {
+                var spring=(VRMSpringBone)MapComponent(asset,root.transform,source);
+                spring.m_stiffnessForce=source.m_stiffnessForce;spring.m_gravityPower=source.m_gravityPower;spring.m_gravityDir=source.m_gravityDir;
+                spring.m_dragForce=source.m_dragForce;spring.m_hitRadius=source.m_hitRadius;spring.m_center=asset.Map(root.transform,source.m_center);
+                spring.RootBones=source.RootBones.Select(b=>asset.Map(root.transform,b)).ToList();
+                spring.ColliderGroups=source.ColliderGroups==null?null:source.ColliderGroups.Where(c=>c!=null).Select(c=>(VRMSpringBoneColliderGroup)MapComponent(asset,root.transform,c)).ToArray();
+                spring.Setup(true);
+                spring.enabled=false;
+                binding._physics.Add((Action<float>)Delegate.CreateDelegate(typeof(Action<float>),spring,update));
+            }
+            binding.SetFirstPerson(false);return binding;
+        }
+        private static Component MapComponent(NativeVrmAsset asset,Transform root,Component source)
+        {
+            var node=asset.Map(root,source.transform);var type=source.GetType();
+            int ordinal=Array.IndexOf(source.GetComponents(type),source);var components=node.GetComponents(type);
+            while(components.Length<=ordinal){node.gameObject.AddComponent(type);components=node.GetComponents(type);}
+            return components[ordinal];
+        }
+        private void BuildNativeViews(GameObject root,Transform maskRoot,int layer)
+        {
+            var mapped=new Dictionary<Transform,int>();for(int i=0;i<Asset.BonePaths.Length;i++)mapped[Asset.Resolve(root.transform,i)]=i;
+            foreach(var item in _visibility.ToArray())
+            {
+                FirstPersonFlag flag;int index;
+                if(!mapped.TryGetValue(item.Renderer.transform,out index)||!Asset.ViewFlags.TryGetValue(index,out flag))flag=FirstPersonFlag.Auto;
+                if(flag==FirstPersonFlag.ThirdPersonOnly){item.First=false;continue;}
+                if(flag==FirstPersonFlag.FirstPersonOnly)item.Third=false;
+                var skin=item.Renderer as SkinnedMeshRenderer;
+                if(skin==null){if(item.Renderer.transform==maskRoot||item.Renderer.transform.IsChildOf(maskRoot))item.First=false;continue;}
+                int[] erase=skin.bones.Select((bone,i)=>new{bone,i}).Where(v=>v.bone!=null&&(v.bone==maskRoot||v.bone.IsChildOf(maskRoot))).Select(v=>v.i).ToArray();
+                if(erase.Length==0)continue;
+                item.First=false;
+                var mesh=UniGLTF.MeshUtility.BoneMeshEraser.CreateErasedMesh(skin.sharedMesh,erase);
+                if(mesh.triangles.Length==0){if(Application.isPlaying)Destroy(mesh);else DestroyImmediate(mesh);continue;}
+                var go=new GameObject("_headless_"+skin.name);go.layer=layer;go.transform.SetParent(skin.transform,false);
+                var visible=go.AddComponent<SkinnedMeshRenderer>();visible.sharedMesh=mesh;visible.sharedMaterials=skin.sharedMaterials;
+                visible.bones=skin.bones;visible.rootBone=skin.rootBone;visible.localBounds=skin.localBounds;visible.updateWhenOffscreen=true;
+                _ownedMeshes.Add(mesh);_visibility.Add(new Visibility{Renderer=visible,First=true,Third=false});
+            }
+            if(!_visibility.Any(v=>!v.First))throw new InvalidDataException("Native first-person view has no head mask; refusing to expose the unmasked model");
+        }
+        public void SetFirstPerson(bool first)
+        {
+            bool changed=!_viewLogged||_firstPerson!=first;
+            _firstPerson=first;
+            foreach(var item in _visibility)if(item.Renderer!=null)
+            {
+                bool visible=first?item.First:item.Third;
+                item.Renderer.enabled=visible;
+                item.Renderer.shadowCastingMode=visible?ShadowCastingMode.On:ShadowCastingMode.ShadowsOnly;
+            }
+            if(changed&&NativeVrmLoader.Log!=null)
+                NativeVrmLoader.Log("Native view: firstPerson="+first+" visible="+_visibility.Count(v=>first?v.First:v.Third)+" hidden="+_visibility.Count(v=>first?!v.First:!v.Third));
+            _viewLogged=true;
+        }
+        public void RestoreVisibility(){SetFirstPerson(_firstPerson);}
+        public void Simulate(float deltaTime)
+        {
+            if(_physicsFrame==Time.frameCount)return;_physicsFrame=Time.frameCount;
+            if(_lighting!=null)_lighting.Apply();
+            foreach(var update in _physics)update(Mathf.Clamp(deltaTime,0f,.05f));
+            if(_constraints10!=null)foreach(var constraint in _constraints10)constraint.Process();
+            if(_scheduler10!=null)_scheduler10.Schedule(Mathf.Clamp(deltaTime,0f,.05f)).Complete();
+        }
+        private void OnDestroy()
+        {
+            if(_scheduler10!=null){_scheduler10.Dispose();_scheduler10=null;}
+            if(_spring10!=null){_spring10.Dispose();_spring10=null;}
+            foreach(var mesh in _registeredMeshes)NativeVrmLoader.ForgetMesh(mesh);
+            foreach(var mesh in _ownedMeshes)if(mesh!=null)
+            {
+                if(Application.isPlaying)UnityEngine.Object.Destroy(mesh);
+                else UnityEngine.Object.DestroyImmediate(mesh);
+            }
+        }
+    }
+    internal sealed class NativeVrmVisibility:MonoBehaviour {public bool Third;}
+}

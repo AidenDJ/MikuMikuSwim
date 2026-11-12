@@ -1,0 +1,25 @@
+param([string]$Name='MMS-NativeVRM-preview')
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot -Parent
+$stage=Join-Path $root "build\native-vrm-support\$Name"
+if(Test-Path -LiteralPath $stage){throw "Package staging directory already exists: $stage"}
+Expand-Archive -LiteralPath (Join-Path $root 'dist\MMS-0.1.5.zip') -DestinationPath $stage
+$plugins=@(Get-ChildItem -LiteralPath $stage -Filter PlayerModelReplacer.dll -Recurse)
+if($plugins.Count -ne 1){throw 'Expected one plugin in the baseline archive'}
+$target=$plugins[0].Directory.FullName
+Copy-Item -LiteralPath (Join-Path $root 'build\adaptive-ik\PlayerModelReplacer.dll') -Destination $target -Force
+Get-ChildItem -LiteralPath (Join-Path $root 'build\native-vrm-support\runtime') -Filter '*.dll' | Copy-Item -Destination $target -Force
+$licenses=Join-Path $target 'Licenses\UniVRM'
+New-Item -ItemType Directory -Path $licenses -Force | Out-Null
+$assets=Join-Path $root 'build\native-vrm-project\Assets'
+foreach($component in @('VRM','UniGLTF','VRMShaders')){
+    Copy-Item -LiteralPath (Join-Path $assets "$component\LICENSE.md") -Destination (Join-Path $licenses "$component-LICENSE.md")
+}
+Copy-Item -LiteralPath (Join-Path $assets 'VRMShaders\VRM\MToon\LICENSE') -Destination (Join-Path $licenses 'MToon-LICENSE.txt')
+Copy-Item -LiteralPath (Join-Path $root 'docs\native-vrm-support-20261112.md') -Destination (Join-Path $stage 'NATIVE-VRM-PREVIEW.md')
+$integration=Join-Path $root 'docs\native-vrm-integration-20261113.md'
+if(Test-Path -LiteralPath $integration){Copy-Item -LiteralPath $integration -Destination (Join-Path $stage 'NATIVE-VRM-INTEGRATION.md')}
+$zip=Join-Path $root "dist\$Name.zip"
+if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+Get-FileHash -LiteralPath $zip -Algorithm SHA256

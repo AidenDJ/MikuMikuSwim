@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -94,6 +94,7 @@ namespace MikuPlayerReplacer
             Quaternion[] worldRot;
             float[] worldScale;
             BuildBones(g, roleByNode, data, out worldPos, out worldRot, out worldScale);
+            ReadSprings(g, roleByNode, data, worldScale);
             BuildMeshes(g, path, data, worldPos, worldRot, worldScale);
             RotateModel(data, yawDegrees);
 
@@ -124,6 +125,54 @@ namespace MikuPlayerReplacer
         // humanoid
         // ------------------------------------------------------------------
 
+        private static float SpringFloat(Dictionary<string,object> obj,string key,float fallback)
+        { object value; return obj!=null&&obj.TryGetValue(key,out value)&&value is double?(float)(double)value:fallback; }
+        private static Vector3 SpringVector(Dictionary<string,object> obj)
+        { return new Vector3(SpringFloat(obj,"x",0),SpringFloat(obj,"y",0),SpringFloat(obj,"z",0)); }
+        private static void ReadSprings(Gltf g,Dictionary<int,string> humanoid,PmxData data,float[] worldScale)
+        {
+            var vrm=g.Extension("VRM");
+            var secondary=Gltf.Obj(vrm,"secondaryAnimation");
+            if(secondary==null)return;
+            data.VrmSpringDefined=true;
+            object value;
+            var groups=secondary.TryGetValue("boneGroups",out value)?value as List<object>:null;
+            var colliderGroups=secondary.TryGetValue("colliderGroups",out value)?value as List<object>:null;
+            if(groups==null)return;
+            foreach(object item in groups)
+            {
+                var group=item as Dictionary<string,object>;if(group==null)continue;
+                var setting=new NativeSpring { Drag=Mathf.Clamp01(SpringFloat(group,"dragForce",.4f)),
+                    Stiffness=Math.Max(0,SpringFloat(group,"stiffiness",1)),Gravity=Math.Max(0,SpringFloat(group,"gravityPower",0)),
+                    Radius=Math.Max(0,SpringFloat(group,"hitRadius",0)),GravityDirection=ToUnity(SpringVector(Gltf.Obj(group,"gravityDir"))) };
+                var references=group.TryGetValue("colliderGroups",out value)?value as List<object>:null;
+                if(references!=null && colliderGroups!=null)foreach(object reference in references)
+                {
+                    int index=(int)(double)reference;if(index<0||index>=colliderGroups.Count)continue;
+                    var cg=colliderGroups[index] as Dictionary<string,object>;int node=Gltf.Int(cg,"node",-1);
+                    if(node<0||node>=data.Bones.Count)continue;
+                    var colliders=cg.TryGetValue("colliders",out value)?value as List<object>:null;if(colliders==null)continue;
+                    foreach(object collider in colliders)
+                    {
+                        var c=collider as Dictionary<string,object>;if(c==null)continue;
+                        setting.Colliders.Add(new NativeSpringCollider { BoneName=data.Bones[node].Name,
+                            Offset=ToUnity(SpringVector(Gltf.Obj(c,"offset")))*worldScale[node],
+                            Radius=Math.Max(0,SpringFloat(c,"radius",0))*Math.Abs(worldScale[node]) });
+                    }
+                }
+                var roots=group.TryGetValue("bones",out value)?value as List<object>:null;if(roots==null)continue;
+                foreach(object root in roots)
+                {
+                    var pending=new Stack<int>();var seen=new HashSet<int>();pending.Push((int)(double)root);
+                    while(pending.Count>0)
+                    {
+                        int node=pending.Pop();if(node<0||node>=data.Bones.Count||!seen.Add(node)||humanoid.ContainsKey(node))continue;
+                        data.Springs[node]=setting;
+                        foreach(int child in g.NodeChildren(node))pending.Push(child);
+                    }
+                }
+            }
+        }
         private static Dictionary<int, string> ReadHumanoid(Gltf g, bool mirrorSides, float yawDegrees)
         {
             Dictionary<int, string> map = new Dictionary<int, string>();
@@ -199,7 +248,7 @@ namespace MikuPlayerReplacer
         }
 
         /// <summary>VRM humanoid role -> the internal bone names the PMX importer emits.</summary>
-        private static readonly Dictionary<string, string> HumanoidNames =
+        internal static readonly Dictionary<string, string> HumanoidNames =
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 { "hips", "hips" },
@@ -329,6 +378,15 @@ namespace MikuPlayerReplacer
             float half = yawDegrees * Mathf.Deg2Rad * 0.5f;
             Quaternion r = new Quaternion(0f, Mathf.Sin(half), 0f, Mathf.Cos(half));
             Quaternion inv = Inv(r);
+            // Bind rotations are conjugated below, so their local collider
+            // vectors must use that same basis. Shared group settings rotate once.
+            var springs = new HashSet<NativeSpring>(data.Springs.Values);
+            foreach (NativeSpring spring in springs)
+            {
+                spring.GravityDirection = Rot(r, spring.GravityDirection);
+                foreach (NativeSpringCollider collider in spring.Colliders)
+                    collider.Offset = Rot(r, collider.Offset);
+            }
             for (int i = 0; i < data.Positions.Length; i++)
             {
                 data.Positions[i] = Rot(r, data.Positions[i]);
@@ -1214,7 +1272,7 @@ namespace MikuPlayerReplacer
         // minimal JSON
         // ------------------------------------------------------------------
 
-        private sealed class Json
+        internal sealed class Json
         {
             private readonly string _text;
             private int _at;

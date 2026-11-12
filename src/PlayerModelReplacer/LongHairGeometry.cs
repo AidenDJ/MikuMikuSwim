@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace MikuPlayerReplacer
 {
-    // Data-only grouping before the existing YYB eight-segment bundle solver.
+    // Data-only grouping before the common eight-segment bundle solver.
     internal sealed class LongHairPlan
     {
         public int[] VertexGroup;
