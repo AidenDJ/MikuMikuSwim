@@ -91,7 +91,7 @@ namespace MikuPlayerReplacer
             return Regex.Replace(name.ToLowerInvariant(),@"_\d{2}_\d{2}_\d{4}$","");
         }
         private static string Base(string name)
-        {return Regex.Replace(name,@"(?:_basecolor|_base_color|_albedo|_diffuse|_color|_col|_d|_c)$","");}
+        {return Regex.Replace(name,@"(?:_basecolor|_base_color|_albedo|_diffuse|_color|_col|_da|_d|_c)$","");}
         private static string Find(Dictionary<string,List<string>> index,string[] keys,string[] suffixes,string root,string diffuse)
         {
             string adjacent=null;

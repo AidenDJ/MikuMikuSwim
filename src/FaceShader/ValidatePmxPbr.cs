@@ -41,6 +41,11 @@ public static class ValidatePmxPbr
         var apply=type("PmxPbrDiscovery").GetMethod("Apply");apply.Invoke(null,new[]{data,(object)path});var pbr=Get(material,"Pbr");
         if(pbr==null||(string)Get(pbr,"Normal")!=normal||(string)Get(pbr,"Packed")!=rmo||Get(legacy,"Pbr")!=null)throw new Exception("PBR companion discovery failed: normal="+(pbr!=null?Get(pbr,"Normal"):null)+" expected="+normal+" packed="+(pbr!=null?Get(pbr,"Packed"):null));
         Debug.Log("PMX_PBR_DISCOVERY_PASS datedRmo=matched legacy=unchanged");
+        Set(material,"Name","ClothAlpha");Set(material,"Texture","tex/body_da.png");
+        apply.Invoke(null,new[]{data,(object)path});pbr=Get(material,"Pbr");
+        if(pbr==null||(string)Get(pbr,"Normal")!=normal)throw new Exception("Diffuse-alpha normal companion not found");
+        Set(material,"Name","Body");Set(material,"Texture","tex/body_d.png");
+        Debug.Log("PMX_NORMAL_DIFFUSE_ALPHA_PASS");
         Directory.CreateDirectory(Path.Combine(root,"duplicate"));File.Copy(normal,Path.Combine(root,"duplicate/body_n.png"));
         apply.Invoke(null,new[]{data,(object)path});if(Get(Get(material,"Pbr"),"Normal")!=null)throw new Exception("Ambiguous normal silently selected");
         File.WriteAllText(Path.ChangeExtension(path,".mms-materials.json"),"{\"materials\":{\"Body\":{\"normal\":\"tex/normalmap/body_n.png\",\"normalScale\":1.7,\"flipNormalY\":true,\"layout\":\"ORM\"}}}");

@@ -1,0 +1,9 @@
+{
+  "materials": {
+    "发饰": {
+      "normal": "tex/ncl_n.png",
+      "normalScale": 1.0,
+      "flipNormalY": false
+    }
+  }
+}
