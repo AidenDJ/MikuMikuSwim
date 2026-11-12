@@ -136,6 +136,9 @@ namespace MikuPlayerReplacer
             if(Log!=null)Log("Native VRM shaders: "+string.Join(", ",Shaders.Keys.ToArray()));
         }
 
+        internal static Shader GetShader(string name)
+        {LoadShaders();Shader shader;if(!Shaders.TryGetValue(name,out shader))throw new NotSupportedException("Bundled shader unavailable: "+name);return shader;}
+
         public static Task<ModelData> LoadAsync(string path,string modelName,bool incremental)
         {return LoadCore(path,modelName,incremental,null);}
         public static Task<ModelData> LoadPreviewAsync(string path,string modelName,Func<bool> current)

@@ -50,6 +50,7 @@ namespace MikuPlayerReplacer
 
     internal sealed class MaterialData
     {
+        public PmxPbrData Pbr;
         public bool FlatFace;
         public Material NativeMaterial;
         public string Name;
@@ -533,6 +534,7 @@ namespace MikuPlayerReplacer
         private SkinnedMeshRenderer _bodyRenderer;
         private SkinnedMeshRenderer _headRenderer;
         private NativeVrmBinding _nativeBinding;
+        private NativeVrmLighting _pmxPbrLighting;
         private Task<ModelData> _nativePlayerLoad;
         private ModelEntry _nativePlayerEntry;
         private float _nextNativePlayerLoad;
@@ -1058,6 +1060,7 @@ namespace MikuPlayerReplacer
             {
                 TryCaptureHoldPose();
                 FrameLate();
+                if(_pmxPbrLighting!=null)_pmxPbrLighting.Apply();
                 // The model pose is final here (both retarget passes are done and
                 // the game's own LateUpdate has already animated the tool socket),
                 // so the held tool can be rebuilt from the model's hand.
@@ -4714,6 +4717,7 @@ namespace MikuPlayerReplacer
             _bodyRenderer = null;
             _headRenderer = null;
             _nativeBinding = null;
+            _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
             _colliders.Clear();
@@ -5256,6 +5260,7 @@ namespace MikuPlayerReplacer
                         _previewParts.Add(part);
                         mesh.SetTriangles(md.Indices[s], s);
                     }
+                    if(data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
                     mesh.RecalculateBounds();
 
                     MeshFilter filter = meshGo.AddComponent<MeshFilter>();
@@ -6103,6 +6108,7 @@ namespace MikuPlayerReplacer
             _bodyRenderer = null;
             _headRenderer = null;
             _nativeBinding = null;
+            _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
             _colliders.Clear();
@@ -6714,6 +6720,8 @@ namespace MikuPlayerReplacer
             bool glow = IsGlowMaterial(name, modelId);
             if(m.GetTag("MMS_NativeVRM",false)=="1")
             {NativeVrmLoader.ApplyGlow(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f);return;}
+            if(m.GetTag("MMS_PmxPBR",false)=="1")
+            {PmxPbrRendering.Glow(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f);return;}
             float fill = _emissionFill != null ? Mathf.Max(0f, _emissionFill.Value) : 0f;
             float highlight = glow && _highlightGlow != null
                 ? Mathf.Max(0f, _highlightGlow.Value) : 0f;
@@ -7779,7 +7787,7 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < _materials.Count; i++)
             {
                 if (_materials[i] == null) dead++;
-                else if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i])) other++;
+                else if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i]) && !PmxPbrRendering.IsCompatible(_materials[i],_data.Materials[i])) other++;
             }
             if (dead == 0 && other == 0) return false;
             Logger.LogInfo("Materials: " + dead + " unloaded by the game, " + other
@@ -7787,7 +7795,7 @@ namespace MikuPlayerReplacer
             return true;
 #else
             for (int i = 0; i < _materials.Count; i++)
-                if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i])) return true;
+                if (!IsGameSuitMaterial(_materials[i]) && !IsFlatFaceMaterial(_materials[i],_data.Materials[i]) && !IsNativeVrmMaterial(_materials[i],_data.Materials[i]) && !PmxPbrRendering.IsCompatible(_materials[i],_data.Materials[i])) return true;
             return false;
 #endif
         }
@@ -8949,6 +8957,20 @@ namespace MikuPlayerReplacer
                 NativeVrmLoader.RegisterMaterial(native,md.NativeMaterial);
                 return native;
             }
+            if(md.Pbr!=null)
+            {
+                var pbrShader=NativeVrmLoader.GetShader("MMS/NativePBR");
+                var material=PmxPbrRendering.Create(md,pbrShader,LoadTexture(md.Texture),(path,linear)=>LoadPbrMap(path,linear,linear&&path==md.Pbr.Normal,md.Pbr.FlipNormalY),
+                    p=>
+                    {
+                        string key="pbr-pack|"+string.Join("|",new[]{p.Packed,p.Layout,p.MetallicMap,p.RoughnessMap,p.SmoothnessMap,p.Occlusion,p.Metallic.ToString("R",System.Globalization.CultureInfo.InvariantCulture),p.Roughness.ToString("R",System.Globalization.CultureInfo.InvariantCulture)});
+                        Texture2D map;if(!_textures.TryGetValue(key,out map)||map==null)
+                        {_textures[key]=map=PmxPbrRendering.Pack(p,NativeVrmLoader.GetShader("Hidden/MMS/PmxMaps"),(path,linear)=>LoadPbrMap(path,linear));}
+                        return map;
+                    },blend,cutoff);
+                Logger.LogInfo("PMX PBR material: "+md.Name+" normal="+(md.Pbr.Normal??"none")+" packed="+(md.Pbr.Packed??"none"));
+                return material;
+            }
             if(md.FlatFace)
             {
                 Shader flat=LoadFlatFaceShader();
@@ -9982,6 +10004,13 @@ namespace MikuPlayerReplacer
             return count;
         }
 
+        private Texture2D LoadPbrMap(string path,bool linear,bool normal=false,bool flip=false)
+        {
+            string key="pbr-map|"+linear+"|"+normal+"|"+flip+"|"+path;Texture2D texture;
+            if(!_textures.TryGetValue(key,out texture)||texture==null)_textures[key]=texture=PmxPbrRendering.Load(path,linear,flip,normal);
+            return texture;
+        }
+
         private Texture2D LoadTexture(string file)
         {
             if (string.IsNullOrEmpty(file))
@@ -10806,6 +10835,7 @@ namespace MikuPlayerReplacer
                     bindposes[i] = renderBones[i].worldToLocalMatrix * smrLocalToWorld;
                 }
                 mesh.bindposes = bindposes;
+                if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
                 mesh.RecalculateBounds();
 
                 Material[] meshMaterials = new Material[subIndices.Length];
@@ -10867,6 +10897,17 @@ namespace MikuPlayerReplacer
                 {
                     SkyApplier sky = containerGo.AddComponent<SkyApplier>();
                     sky.renderers = lit;
+                    if(_nativeBinding==null&&_data.Materials.Exists(m=>m.Pbr!=null))
+                    {
+                        _pmxPbrLighting=containerGo.AddComponent<NativeVrmLighting>();
+                        _pmxPbrLighting.Bind(
+                            ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.SH.cBuffer:null,
+                            ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.MasterIntensity*sky.InspectorApplySky.DiffIntensity:0f);
+                        _pmxPbrLighting.RestrictToPbr();
+                        _pmxPbrLighting.BindSpecular(
+                            ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.SpecularCube:null,
+                            ()=>sky!=null&&sky.InspectorApplySky!=null?NativeVrmLighting.SpecularDecode(sky.InspectorApplySky.SpecularCube,sky.InspectorApplySky.HDRSpec,sky.InspectorApplySky.MasterIntensity*sky.InspectorApplySky.SpecIntensity):new Vector4(1,1,0,0));
+                    }
                     if(_nativeBinding!=null)_nativeBinding.BindLighting(
                         ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.SH.cBuffer:null,
                         ()=>sky!=null&&sky.InspectorApplySky!=null?sky.InspectorApplySky.MasterIntensity*sky.InspectorApplySky.DiffIntensity:0f);
@@ -12250,6 +12291,7 @@ namespace MikuPlayerReplacer
                 mesh.SetTriangles(triangleGroups[s], s);
             }
             mesh.bindposes = bindposes;
+            if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
             mesh.RecalculateBounds();
 
             Material[] materials = new Material[triangleGroups.Length];

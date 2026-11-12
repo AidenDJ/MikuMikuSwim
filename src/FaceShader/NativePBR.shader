@@ -3,6 +3,7 @@ Shader "MMS/NativePBR"
     Properties
     {
         _Color ("Color", Color) = (1,1,1,1)
+        [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull", Float) = 2
         _MainTex ("Albedo", 2D) = "white" {}
         _Cutoff ("Alpha Cutoff", Range(0,1)) = 0.5
         _Glossiness ("Smoothness", Range(0,1)) = 0.5
@@ -34,6 +35,7 @@ Shader "MMS/NativePBR"
     {
         Tags { "RenderType"="Opaque" "PerformanceChecks"="False" }
         LOD 300
+        Cull [_Cull]
         // Preserve deferred depth/G-buffer output required by the game's
         // composition pipeline, as well as forward/additive/shadow rendering.
         UsePass "Standard/FORWARD"

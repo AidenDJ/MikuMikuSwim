@@ -27,17 +27,20 @@ public static class ValidateNativeVrm
             Directory.CreateDirectory("Assets/NativeBuild");
             var workspace=Directory.GetParent(Directory.GetParent(Application.dataPath).FullName).Parent.FullName;
             File.Copy(Path.Combine(workspace,"src/FaceShader/NativePBR.shader"),"Assets/NativeBuild/NativePBR.shader",true);
+            File.Copy(Path.Combine(workspace,"src/FaceShader/PmxMaps.shader"),"Assets/NativeBuild/PmxMaps.shader",true);
+            AssetDatabase.ImportAsset("Assets/NativeBuild/PmxMaps.shader",ImportAssetOptions.ForceSynchronousImport);
             AssetDatabase.ImportAsset("Assets/NativeBuild/NativePBR.shader",ImportAssetOptions.ForceSynchronousImport);
             // A newly added PBR model can introduce feature combinations absent
             // from the local fixtures. Keep their Standard variants explicitly.
             foreach(var pbr in new[]{Shader.Find("Standard"),AssetDatabase.LoadAssetAtPath<Shader>("Assets/NativeBuild/NativePBR.shader")})
-            for(int mask=0;mask<8;mask++)
+            for(int mask=0;mask<16;mask++)
                 foreach(string alpha in new[]{"","_ALPHATEST_ON","_ALPHABLEND_ON","_ALPHAPREMULTIPLY_ON"})
                 {
                     var keys=new List<string>();
                     if((mask&1)!=0)keys.Add("_NORMALMAP");
                     if((mask&2)!=0)keys.Add("_EMISSION");
                     if((mask&4)!=0)keys.Add("_METALLICGLOSSMAP");
+                    if((mask&8)!=0)keys.Add("_PARALLAXMAP");
                     if(alpha!="")keys.Add(alpha);
                     foreach(var pass in new[]{PassType.ForwardBase,PassType.ForwardAdd,PassType.Deferred,PassType.ShadowCaster})
                         try{variants.Add(new ShaderVariantCollection.ShaderVariant(pbr,pass,keys.ToArray()));}catch(ArgumentException){}
@@ -88,6 +91,7 @@ public static class ValidateNativeVrm
             Directory.CreateDirectory("Output");
             var shaderPaths=AssetDatabase.FindAssets("t:Shader",new[]{"Assets/VRMShaders"}).Select(AssetDatabase.GUIDToAssetPath).ToList();
             shaderPaths.Add("Assets/NativeBuild/NativePBR.shader");
+            shaderPaths.Add("Assets/NativeBuild/PmxMaps.shader");
             shaderPaths.Add("Assets/NativeBuild/NativeVariants.shadervariants");
             foreach(string shaderName in new[]{"Standard","Unlit/Texture"})
             {

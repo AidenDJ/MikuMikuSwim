@@ -19,6 +19,8 @@ Copy-Item -LiteralPath (Join-Path $assets 'VRMShaders\VRM\MToon\LICENSE') -Desti
 Copy-Item -LiteralPath (Join-Path $root 'docs\native-vrm-support-20261112.md') -Destination (Join-Path $stage 'NATIVE-VRM-PREVIEW.md')
 $integration=Join-Path $root 'docs\native-vrm-integration-20261113.md'
 if(Test-Path -LiteralPath $integration){Copy-Item -LiteralPath $integration -Destination (Join-Path $stage 'NATIVE-VRM-INTEGRATION.md')}
+$pmx=Join-Path $root 'docs\pmx-pbr-support-20261113.md'
+if(Test-Path -LiteralPath $pmx){Copy-Item -LiteralPath $pmx -Destination (Join-Path $stage 'PMX-PBR-SUPPORT.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

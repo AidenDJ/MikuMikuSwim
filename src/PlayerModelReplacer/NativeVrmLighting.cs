@@ -1,6 +1,7 @@
 using System;
 using UnityEngine;
 using UnityEngine.Rendering;
+using System.Linq;
 
 namespace MikuPlayerReplacer
 {
@@ -22,6 +23,8 @@ namespace MikuPlayerReplacer
         {
             _specular=cube;_decode=decode;
         }
+        public void RestrictToPbr()
+        {_renderers=_renderers.Where(r=>r.sharedMaterials.Any(m=>m!=null&&m.GetTag("MMS_PmxPBR",false)=="1")).ToArray();}
         public void Apply()
         {
             if(_coefficients==null||_renderers==null)return;

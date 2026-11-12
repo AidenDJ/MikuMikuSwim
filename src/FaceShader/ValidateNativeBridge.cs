@@ -167,6 +167,7 @@ public static class ValidateNativeBridge
             }
             loader.GetMethod("ReleaseAll").Invoke(null,null);
             if(Application.isPlaying)await ValidateSourceLifetime(assembly,loader,paths[0],paths[1]);
+            ValidatePmxPbr.Validate(assembly,root);
             Debug.Log("NATIVE_BRIDGE_ALL_PASS");EditorApplication.Exit(0);
         }
         catch(Exception error){Debug.LogException(error);EditorApplication.Exit(1);}

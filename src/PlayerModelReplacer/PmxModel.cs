@@ -36,6 +36,7 @@ namespace MikuPlayerReplacer
 
     internal sealed class PmxMaterial
     {
+        public PmxPbrData Pbr;
         public string Name;
         public string EnglishName;
         public string Texture;
@@ -446,6 +447,7 @@ namespace MikuPlayerReplacer
                 data.PhysicsMetadataOffset=br.BaseStream.Position;
                 ReadPhysicsMetadata(br, data, utf8, vertexIndexSize, materialIndexSize,
                     boneIndexSize, morphIndexSize, rigidIndexSize);
+                PmxPbrDiscovery.Apply(data,path);
                 return data;
             }
         }
@@ -2079,6 +2081,7 @@ namespace MikuPlayerReplacer
                 PmxMaterial pm = src.Materials[i];
                 MaterialData m = new MaterialData();
                 m.Name = pm.Name;
+                m.Pbr=pm.Pbr;
                 string materialName=(pm.Name??"").ToLowerInvariant();
                 bool baseFace=materialName=="顔"||materialName=="顔エッジ"
                     ||materialName=="face"||materialName=="face edge"||materialName=="脸"||materialName=="臉";
