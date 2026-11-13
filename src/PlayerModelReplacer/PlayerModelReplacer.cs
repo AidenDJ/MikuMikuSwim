@@ -20,6 +20,9 @@ namespace MikuPlayerReplacer
     internal sealed class BoneData
     {
         public NativeSpring Spring;
+        public bool AuthoredKinematic;
+        public int AuthoredBodyMode=-1;
+        public float AuthoredMass,AuthoredDrag;
         public SoftBoneSettings SoftMotion;
         public Vector3 LocalScale=Vector3.one;
         public string Name;
@@ -87,13 +90,14 @@ namespace MikuPlayerReplacer
         public int[][] Indices;
     }
 
+    internal sealed class HairDistanceLink {public int A,B;}
     internal sealed class ModelData
     {
+        public readonly List<HairDistanceLink> HairLinks=new List<HairDistanceLink>();
         public bool HasEyeAnchor;
         public Vector3 EyePosition;
         public NativeVrmAsset NativeVrm;
         public bool HasAuthoredSpringDefinition;
-        public bool PreserveYybHairLayout;
         // The PMX carries an authored MMD hair rig (simulated bodies joined to
         // hair bones). Its own chains drive the hair; the synthetic long-shell
         // rebuild must not re-weight them onto head-bound bundles.
@@ -841,6 +845,7 @@ namespace MikuPlayerReplacer
             public float SpringStep;
             public float SpringSwingLimit;
             public int ScalpSegments;
+            public bool HasAuthoredHairPhysics;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
             public Transform[] Bones;
@@ -4624,9 +4629,9 @@ namespace MikuPlayerReplacer
         private static ModelData CloneModel(ModelData src)
         {
             ModelData dst = new ModelData();
+            dst.HairLinks.AddRange(src.HairLinks);
             dst.NativeVrm=src.NativeVrm;
             dst.HasEyeAnchor=src.HasEyeAnchor;dst.EyePosition=src.EyePosition;
-            dst.PreserveYybHairLayout = src.PreserveYybHairLayout;
             dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
             dst.VrmSource = src.VrmSource;
             dst.HasAuthoredSpringDefinition = src.HasAuthoredSpringDefinition;
@@ -4734,6 +4739,9 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
+            _hairRigLinks.Clear();
+            _hairPoseQueue.Clear();
+            _activeHairChains.Clear();
             _softBones.Clear();
             _colliders.Clear();
             _bodySlices.Clear();
@@ -6222,6 +6230,9 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
+            _hairRigLinks.Clear();
+            _hairPoseQueue.Clear();
+            _activeHairChains.Clear();
             _softBones.Clear();
             _colliders.Clear();
             _bodySlices.Clear();
@@ -10128,6 +10139,9 @@ namespace MikuPlayerReplacer
             _playerView = pv;
             _maleGeo = male;
             _clothChains.Clear();
+            _hairRigLinks.Clear();
+            _hairPoseQueue.Clear();
+            _activeHairChains.Clear();
             _softBones.Clear();
             _hairRenderer = null;
             _clothVertexMask = null;
@@ -10307,6 +10321,8 @@ namespace MikuPlayerReplacer
             {
                 BuildSkirtRig(clothBones, bones, boneIndexByName);
             }
+
+            BuildHairLinks(bones);
 
             // Align the model's head bone with the game's bind-pose head bone.
             Vector3 modelHeadLocal = _headBone != null
@@ -11149,7 +11165,7 @@ namespace MikuPlayerReplacer
         private void PrepareStandardLongHair(int headIndex)
         {
             _standardHairPlan=null; _standardHairBones=null;
-            if(_data.PreserveYybHairLayout || _headBone==null || headIndex<0) return;
+            if(_headBone==null || headIndex<0) return;
             // An authored MMD physics rig (rigid bodies + joints on the hair
             // bones) already moves every strand the artist built. Re-weighting
             // those vertices onto synthetic eight-segment bundles discarded that
@@ -12496,7 +12512,7 @@ namespace MikuPlayerReplacer
                 // fs2_11...), so the name classifier leaves it unsimulated. Its
                 // joint graph does say what it is, so it is taken anyway.
                 bool graphTail = _data.Bones[i].PhysicsDriven && _data.Bones[i].HasGraphTail;
-                if (_data.Bones[i].IkControl || _data.Bones[i].SoftMotion!=null
+                if (_data.Bones[i].IkControl || (PmxConverter.IsSecondaryHair(_data.Bones[i]) && (_data.Bones[i].AuthoredBodyMode==0 || _data.Bones[i].AuthoredKinematic)) || _data.Bones[i].SoftMotion!=null
                     || (PmxConverter.MotionKind(_data.Bones[i]) == 0 && !graphTail)
                     || _standardHairBones!=null && _standardHairBones[i])
                 {
@@ -12936,8 +12952,16 @@ namespace MikuPlayerReplacer
             ch.Hair = hair;
             if(hair)
             {
-                Vector3 source=_armature.InverseTransformPoint(joint[0]);
-                ch.FlowPhase=.4f+source.x*2f+source.z*2f;
+                float drag=0;int definitions=0;
+                foreach(int boneIndex in chain)
+                {
+                    var definition=_data.Bones[boneIndex];
+                    if(definition.AuthoredBodyMode>0){definitions++;drag+=definition.AuthoredDrag;}
+                }
+                ch.HasAuthoredHairPhysics=definitions>0;
+                // Authored static roots stay on the animated skeleton; only the
+                // dynamic continuation enters the solver. No scalp-distance guess.
+                if(definitions>0)ch.DampingScale=Mathf.Lerp(.75f,2f,Mathf.Clamp01(drag/definitions));
             }
             ch.Clothes = clothes;
             ch.Accessory = !hair && !skirt && !clothes;
@@ -13643,14 +13667,6 @@ namespace MikuPlayerReplacer
             if ((!hairOn && !skirtOn) || _container == null)
             {
                 return;
-            }
-            if(hairOn)
-            {
-                if(CinematicActive() && Camera.main!=null)
-                {
-                    var camera=Camera.main;float radius=Mathf.Clamp(camera.nearClipPlane*.7f+.02f,.035f,.08f);
-                    _hairBodyCapsules.Add(Collider(camera.transform.position,camera.transform.position,radius));
-                }
             }
             // A fitted body volume beats anything we can guess at. When the model
             // has one it is the only body collider, so the cloth is blocked by the
@@ -14505,6 +14521,8 @@ namespace MikuPlayerReplacer
             float waterGravity = Mathf.Max(0f, _hairGravity.Value);
             float airGravity = _airGravity != null ? Mathf.Max(0f, _airGravity.Value) : waterGravity;
 
+            _hairPoseQueue.Clear();
+            _activeHairChains.Clear();
             for (int c = 0; c < _clothChains.Count; c++)
             {
                 ClothChain ch = _clothChains[c];
@@ -14765,7 +14783,7 @@ namespace MikuPlayerReplacer
 
                 // Keep the segments rigid. Three passes: with eight joints per tail,
                 // two leave visible kinks when the soft tip is pushed around.
-                if(ch.Hair && !ch.Light)
+                if(ch.Hair && !ch.Light && !ch.HasAuthoredHairPhysics)
                     ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);
                 ConstrainLengths(ch, 3);
 
@@ -14978,6 +14996,34 @@ namespace MikuPlayerReplacer
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
 
+                if(ch.Hair) { _hairPoseQueue.Add(ch); _activeHairChains.Add(ch); }
+                else PoseClothChain(ch,dt);
+            }
+
+            SolveHairLinks(hairCollide);
+            foreach(var hair in _hairPoseQueue) PoseClothChain(hair,dt);
+
+            if (_verbose.Value && Time.unscaledTime >= _nextHairLog)
+            {
+                _nextHairLog = Time.unscaledTime + 2f;
+                for (int c = 0; c < _clothChains.Count; c++)
+                {
+                    ClothChain ch = _clothChains[c];
+                    int last = ch.Points.Length - 1;
+                    Vector3 rigid = ch.Root.TransformPoint(ch.RestLocal[last]);
+                    Logger.LogInfo("Cloth " + ch.Name
+                        + ": tipLocal=" + ch.Root.InverseTransformPoint(ch.Points[last])
+                        + " swing=" + Vector3.Distance(ch.Points[last], rigid).ToString("F3")
+                        + " peak=" + ch.MaxSwing.ToString("F3"));
+                    ch.MaxSwing = 0f;
+                }
+                Logger.LogInfo("Cloth resets in last interval: " + _clothResets);
+                _clothResets = 0;
+            }
+        }
+
+        private void PoseClothChain(ClothChain ch,float dt)
+        {
                 // Point the bones along the simulated segments, relative to the pose the
                 // mesh was bound in. The particle chain lives in world space: it does
                 // not rotate just because the player turned. Posing the bone as
@@ -15129,24 +15175,78 @@ namespace MikuPlayerReplacer
                 PerformanceProbe.Add(PerformanceProbe.Pose,
                     PerformanceProbe.Since(stampPose));
 #endif
-            }
+        }
 
-            if (_verbose.Value && Time.unscaledTime >= _nextHairLog)
+        private sealed class HairLinkPoint
+        {
+            public ClothChain Chain; public int Index; public Transform Anchor;
+            public Vector3 Position { get { return Chain!=null ? Chain.Points[Index] : Anchor.position; } }
+            public float Weight;
+            public void Shift(Vector3 d)
             {
-                _nextHairLog = Time.unscaledTime + 2f;
-                for (int c = 0; c < _clothChains.Count; c++)
+                if(Chain==null || Index==0)return;
+                Chain.Points[Index]+=d; Chain.Prev[Index]+=d;
+            }
+        }
+        private sealed class HairRigLink
+        {
+            public HairLinkPoint A,B; public float Length;
+        }
+        private readonly List<HairRigLink> _hairRigLinks=new List<HairRigLink>();
+        private readonly List<ClothChain> _hairPoseQueue=new List<ClothChain>();
+        private readonly HashSet<ClothChain> _activeHairChains=new HashSet<ClothChain>();
+        private void BuildHairLinks(Transform[] bones)
+        {
+            _hairRigLinks.Clear(); _hairPoseQueue.Clear();
+            var points=new Dictionary<Transform,HairLinkPoint>();
+            foreach(var ch in _clothChains)
+            {
+                if(!ch.Hair || ch.Spring!=null)continue;
+                for(int i=0;i<ch.Bones.Length;i++)
+                    points[ch.Bones[i]]=new HairLinkPoint{Chain=ch,Index=i,Weight=i==0?0f:1f};
+            }
+            var seen=new HashSet<long>();
+            foreach(var definition in _data.HairLinks)
+            {
+                int a=definition.A,b=definition.B;
+                if(a<0 || b<0 || a>=bones.Length || b>=bones.Length)continue;
+                long key=((long)Math.Min(a,b)<<32)|(uint)Math.Max(a,b);
+                if(!seen.Add(key))continue;
+                HairLinkPoint pa,pb;
+                if(!points.TryGetValue(bones[a],out pa))pa=new HairLinkPoint{Anchor=bones[a]};
+                if(!points.TryGetValue(bones[b],out pb))pb=new HairLinkPoint{Anchor=bones[b]};
+                if(pa.Weight+pb.Weight==0 || pa.Chain==pb.Chain)continue;
+                // Inverse mass shares corrections without moving animated anchors.
+                if(pa.Weight>0)pa.Weight=1f/Mathf.Max(.001f,_data.Bones[a].AuthoredMass);
+                if(pb.Weight>0)pb.Weight=1f/Mathf.Max(.001f,_data.Bones[b].AuthoredMass);
+                _hairRigLinks.Add(new HairRigLink{A=pa,B=pb,Length=Vector3.Distance(pa.Position,pb.Position)});
+            }
+            Logger.LogInfo("Authored hair graph: "+_hairRigLinks.Count+" cross-strand connections");
+        }
+        private void SolveHairLinks(bool collision)
+        {
+            if(_hairPoseQueue.Count==0 || _hairRigLinks.Count==0)return;
+            for(int iteration=0;iteration<3;iteration++)
+            {
+                foreach(var link in _hairRigLinks)
                 {
-                    ClothChain ch = _clothChains[c];
-                    int last = ch.Points.Length - 1;
-                    Vector3 rigid = ch.Root.TransformPoint(ch.RestLocal[last]);
-                    Logger.LogInfo("Cloth " + ch.Name
-                        + ": tipLocal=" + ch.Root.InverseTransformPoint(ch.Points[last])
-                        + " swing=" + Vector3.Distance(ch.Points[last], rigid).ToString("F3")
-                        + " peak=" + ch.MaxSwing.ToString("F3"));
-                    ch.MaxSwing = 0f;
+                    // Disabled or separately simulated strands must never be dragged.
+                    if((link.A.Chain!=null && !_activeHairChains.Contains(link.A.Chain)) ||
+                       (link.B.Chain!=null && !_activeHairChains.Contains(link.B.Chain)))continue;
+                    Vector3 da,db;
+                    HairLinkConstraint.Corrections(link.A.Position,link.B.Position,link.Length,
+                        link.A.Weight,link.B.Weight,out da,out db);
+                    link.A.Shift(da);link.B.Shift(db);
                 }
-                Logger.LogInfo("Cloth resets in last interval: " + _clothResets);
-                _clothResets = 0;
+                foreach(var ch in _hairPoseQueue)
+                {
+                    // Contact corrections and graph corrections are positional;
+                    // carry the history by the same amount to avoid adding energy.
+                    for(int i=0;i<ch.Points.Length;i++)ch.Vel[i]=ch.Points[i]-ch.Prev[i];
+                    ConstrainLengths(ch,3);
+                    if(collision) ResolveClothCollision(ch);
+                    for(int i=0;i<ch.Points.Length;i++)ch.Prev[i]=ch.Points[i]-ch.Vel[i];
+                }
             }
         }
 

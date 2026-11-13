@@ -1803,6 +1803,18 @@ namespace MikuPlayerReplacer
             // them are animated anyway.
             bool[] keep = new bool[boneCount];
             int[] secondaryMotion = ClassifySecondaryMotion(src);
+            var authoredBody=new PmxRigidBody[boneCount];
+            foreach(var definition in src.RigidBodies)
+                if(definition.Bone>=0 && definition.Bone<boneCount && (authoredBody[definition.Bone]==null || definition.Mode>authoredBody[definition.Bone].Mode))authoredBody[definition.Bone]=definition;
+            bool[] anchoredByJoint=new bool[boneCount];
+            foreach(var joint in src.Joints)
+            {
+                if(joint.Type!=0 || joint.RigidA<0 || joint.RigidB<0 || joint.RigidA>=src.RigidBodies.Count || joint.RigidB>=src.RigidBodies.Count)continue;
+                if(joint.MoveMin.sqrMagnitude+joint.MoveMax.sqrMagnitude+joint.RotationMin.sqrMagnitude+joint.RotationMax.sqrMagnitude>1e-10f)continue;
+                var ra=src.RigidBodies[joint.RigidA];var rb=src.RigidBodies[joint.RigidB];
+                if(ra.Mode==0 && rb.Bone>=0 && rb.Bone<boneCount)anchoredByJoint[rb.Bone]=true;
+                if(rb.Mode==0 && ra.Bone>=0 && ra.Bone<boneCount)anchoredByJoint[ra.Bone]=true;
+            }
             SoftBoneSettings[] softMotion = BuildSoftMotion(src);
             bool[] rigidSleeve=new bool[boneCount];
             string identity=(src.Name??"")+" "+modelName;
@@ -2049,7 +2061,6 @@ namespace MikuPlayerReplacer
             if(eyeCount>=2){model.HasEyeAnchor=true;model.EyePosition=eyeSum/eyeCount;}
             model.VrmSource = src.AlreadyUnitySpace;
             model.HasAuthoredSpringDefinition = src.VrmSpringDefined;
-            model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
             model.HasNativeHairPhysics=HasNativeHairPhysics(src);
             // Lattice cloth rigs point their bones' joints at the ring below; that
             // is the only usable segment direction such a bone has.
@@ -2079,6 +2090,9 @@ namespace MikuPlayerReplacer
                     }
                 }
                 b.Name = boneName;
+                b.AuthoredKinematic=anchoredByJoint[i];
+                if(authoredBody[i]!=null)
+                {b.AuthoredBodyMode=authoredBody[i].Mode;b.AuthoredMass=authoredBody[i].Mass;b.AuthoredDrag=authoredBody[i].MoveDamping;}
                 b.SecondaryMotion = secondaryMotion[i];
                 b.SoftMotion = softMotion[i];
                 NativeSpring spring;
@@ -2135,6 +2149,14 @@ namespace MikuPlayerReplacer
                 b.GraphTail = ToGame(graphTails[i]);
                 b.HasGraphTail = hasGraphTail[i] && !rigidSleeve[i];
                 model.Bones.Add(b);
+            }
+
+            foreach(var joint in src.Joints)
+            {
+                if(joint.Type!=0 || joint.RigidA<0 || joint.RigidB<0 || joint.RigidA>=src.RigidBodies.Count || joint.RigidB>=src.RigidBodies.Count)continue;
+                int sa=src.RigidBodies[joint.RigidA].Bone,sb=src.RigidBodies[joint.RigidB].Bone;
+                if(sa<0||sb<0||sa>=boneCount||sb>=boneCount || (secondaryMotion[sa]&MotionHair)==0 || (secondaryMotion[sb]&MotionHair)==0)continue;
+                int ra=resolve[sa],rb=resolve[sb];if(ra!=rb && ra>=0 && rb>=0)model.HairLinks.Add(new HairDistanceLink{A=ra,B=rb});
             }
 
             // ---- materials

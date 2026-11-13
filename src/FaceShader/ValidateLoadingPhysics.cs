@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.IO;
 using System.Linq;
@@ -25,6 +25,7 @@ public static class ValidateLoadingPhysics
                     if(File.Exists(Path.Combine(dir,name)))return Assembly.LoadFile(Path.Combine(dir,name));return null;};
             var assembly=Assembly.LoadFile(Path.Combine(root,"build/adaptive-ik/PlayerModelReplacer.dll"));
             ValidateSoftBones.Validate(assembly);
+            ValidateHairGraph(assembly);
             var hair=assembly.GetType("MikuPlayerReplacer.HairMotion",true);
             var contact=hair.GetMethod("Contact");
             Vector3 sample=new Vector3(.1f,0,0),pushed=new Vector3(.14f,0,0),overlap=new Vector3(.04f,0,0);
@@ -79,6 +80,7 @@ public static class ValidateLoadingPhysics
             {
                 var source=reader.GetMethod("Read").Invoke(null,new object[]{file});
                 var converted=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)Path.GetFileNameWithoutExtension(file)});
+                ValidateHairDefinitions(converted,Path.GetFileName(file));
                 bool hasEyes=(bool)converted.GetType().GetField("HasEyeAnchor").GetValue(converted);
                 Vector3 eyePosition=(Vector3)converted.GetType().GetField("EyePosition").GetValue(converted);
                 if(!hasEyes || float.IsNaN(eyePosition.y))throw new Exception("PMX eye anchor was not preserved");
@@ -101,6 +103,7 @@ public static class ValidateLoadingPhysics
                 string file=Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/"+folder,"*.pmx",SearchOption.AllDirectories).First();
                 var source=reader.GetMethod("Read").Invoke(null,new object[]{file});
                 var converted=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)folder});
+                ValidateHairDefinitions(converted,folder);
                 if(!(bool)converted.GetType().GetField("HasEyeAnchor").GetValue(converted))throw new Exception("Reported model has no eye anchor: "+folder);
                 Debug.Log("REPORTED_MODEL_EYE_PASS "+folder+" position="+converted.GetType().GetField("EyePosition").GetValue(converted));
             }
@@ -180,6 +183,50 @@ public static class ValidateLoadingPhysics
         }
         if(changed==0)throw new Exception("Skadi wrist rim was not detected");
         UnityEngine.Object.DestroyImmediate(root);Debug.Log("SKADI_SLEEVE_RIM_PASS changed="+changed+" verticesMoved=0 weights=normalized");
+    }
+
+    static void ValidateHairGraph(Assembly assembly)
+    {
+        var solve=assembly.GetType("MikuPlayerReplacer.HairLinkConstraint",true).GetMethod("Corrections");
+        foreach(float pitch in new[]{0f,90f,180f})
+        {
+            Quaternion turn=Quaternion.Euler(pitch,120,35);
+            Vector3 offset=new Vector3(1,2,-3),a=offset,b=offset+turn*Vector3.right*.5f;
+            for(int i=0;i<200;i++)
+            {
+                object[] args={a,b,.12f,0f,1f,Vector3.zero,Vector3.zero};solve.Invoke(null,args);
+                if((Vector3)args[5]!=Vector3.zero)throw new Exception("Hair graph moves the animated attachment");
+                a+=(Vector3)args[5];b+=(Vector3)args[6];
+            }
+            if(Vector3.Distance(a,b)>.130f || Vector3.Distance(a,b)<.119f)throw new Exception("Hair graph does not converge in rotated body frame");
+            object[] weighted={Vector3.zero,turn*Vector3.right*.5f,.12f,1f,3f,Vector3.zero,Vector3.zero};solve.Invoke(null,weighted);
+            Vector3 da=(Vector3)weighted[5],db=(Vector3)weighted[6];
+            if((da*3+db).magnitude>1e-6f || Vector3.Cross(da,turn*Vector3.right).magnitude>1e-6f)throw new Exception("Hair graph ignores mass or orientation");
+            object[] slack={Vector3.zero,turn*Vector3.right*.12f,.12f,1f,1f,Vector3.zero,Vector3.zero};solve.Invoke(null,slack);
+            if((Vector3)slack[5]!=Vector3.zero || (Vector3)slack[6]!=Vector3.zero)throw new Exception("Hair graph pumps a resting strand");
+        }
+        Debug.Log("HAIR_GRAPH_CONSTRAINT_PASS anchor=fixed mass=weighted pitch=0,90,180 convergence=200 restImpulse=0");
+    }
+
+    static void ValidateHairDefinitions(object model,string name)
+    {
+        var bones=(IList)model.GetType().GetField("Bones").GetValue(model);int fixedRoots=0,dynamicBones=0;
+        foreach(var bone in bones)
+        {
+            var type=bone.GetType();int kind=(int)type.GetField("SecondaryMotion").GetValue(bone);
+            if((kind&1)==0)continue;
+            int mode=(int)type.GetField("AuthoredBodyMode").GetValue(bone);
+            float drag=(float)type.GetField("AuthoredDrag").GetValue(bone);
+            if(float.IsNaN(drag)||drag<0||drag>1)throw new Exception("Invalid authored damping");
+            if(mode==0 || (bool)type.GetField("AuthoredKinematic").GetValue(bone))fixedRoots++;else if(mode>0)dynamicBones++;
+        }
+        var links=(IList)model.GetType().GetField("HairLinks").GetValue(model);
+        foreach(var link in links)
+        {
+            int a=(int)link.GetType().GetField("A").GetValue(link),b=(int)link.GetType().GetField("B").GetValue(link);
+            if(a<0||b<0||a>=bones.Count||b>=bones.Count||a==b)throw new Exception("Invalid hair graph indices");
+        }
+        Debug.Log("GENERIC_HAIR_DEFINITION_PASS "+name+" kinematic="+fixedRoots+" dynamic="+dynamicBones+" links="+links.Count);
     }
 
 }
