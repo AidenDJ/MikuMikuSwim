@@ -54,6 +54,18 @@ namespace MikuPlayerReplacer
                     if(a<0 || b<0 || c<0 || a>=count || b>=count || c>=count || !hair[a] || !hair[b] || !hair[c]) continue;
                     Union(parent,a,b); Union(parent,a,c);
                 }
+            // PMX splits vertex indices at material/UV seams. The visible long
+            // strip is still continuous there; independent bundles would leave
+            // its curl/tip attached to the head instead of the strand above.
+            var seamVertices=new Dictionary<Vector3Int,int>();
+            for(int i=0;i<count;i++)
+            {
+                if(!hair[i] || mesh.Vertices[i].y>head.y-.08f)continue;
+                Vector3 p=mesh.Vertices[i];var key=new Vector3Int(Mathf.RoundToInt(p.x*10000f),Mathf.RoundToInt(p.y*10000f),Mathf.RoundToInt(p.z*10000f));
+                int other;
+                if(seamVertices.TryGetValue(key,out other) && (p-mesh.Vertices[other]).sqrMagnitude<1e-8f)Union(parent,i,other);
+                else seamVertices[key]=i;
+            }
             Dictionary<int,List<int>> shells=new Dictionary<int,List<int>>();
             for(int i=0;i<count;i++) if(hair[i])
             {

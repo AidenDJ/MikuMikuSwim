@@ -61,14 +61,53 @@ public static class ValidateAuthoredHairCollision
                 UnityEngine.Object.DestroyImmediate(root);
                 Debug.Log("AUTHORED_HAIR_CONTACT_PASS shape="+shape+" pitch="+pitch+" length=fixed mask=honored fringe=protected frames=100");
             }
+            // Two independently indexed hair strips meet at a material seam.
+            // Their disconnected tip must follow the same bundle as the root.
+            var meshType=asm.GetType("MikuPlayerReplacer.MeshData");var seamMesh=Activator.CreateInstance(meshType);
+            var seamVertices=new Vector3[80];var seamFaces=new System.Collections.Generic.List<int>();
+            for(int piece=0;piece<2;piece++)for(int row=0;row<20;row++)
+            {
+                float y=1.3f-piece*.6f-row*(.6f/19f);if(row==19)y=.7f-piece*.6f;
+                int i=piece*40+row*2;seamVertices[i]=new Vector3(-.2f,y,.1f);seamVertices[i+1]=new Vector3(-.18f,y,.1f);
+                if(row<19){seamFaces.AddRange(new[]{i,i+1,i+2,i+1,i+3,i+2});}
+            }
+            Set(seamMesh,"Vertices",seamVertices);Set(seamMesh,"Indices",new[]{seamFaces.ToArray()});
+            var seamGeometry=asm.GetType("MikuPlayerReplacer.LongHairGeometry");
+            var seamPlan=seamGeometry.GetMethod("Build").Invoke(null,new object[]{seamMesh,Enumerable.Repeat(true,80).ToArray(),new Vector3(0,1.4f,0)});
+            if(((Vector3[])seamPlan.GetType().GetField("Roots").GetValue(seamPlan)).Length!=1)throw new Exception("Material seam splits a continuous hair strand");
+            Debug.Log("HAIR_MATERIAL_SEAM_PASS strips=2 bundles=1");
             var reader=asm.GetType("MikuPlayerReplacer.PmxReader");var converter=asm.GetType("MikuPlayerReplacer.PmxConverter");
             string catalog="G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models";
             var paths=Directory.GetFiles(catalog+"/YYB Hatsune Miku_10th new model","*.pmx").ToList();
-            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装","YYB Miku"})paths.Add(Directory.GetFiles(catalog+"/"+folder,"*.pmx",SearchOption.AllDirectories).First());
+            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装","YYB Miku","拟花夜蛉ver1.2"})paths.Add(Directory.GetFiles(catalog+"/"+folder,"*.pmx",SearchOption.AllDirectories).First());
             foreach(string path in paths)
             {
                 var source=reader.GetMethod("Read").Invoke(null,new object[]{path});
                 int[] classified=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
+                if(Path.GetFileName(path).Contains("拟花") && classified.Count(kind=>(kind&1)!=0)<=18)
+                {
+                    var sourceType=source.GetType();var materialList=(IList)sourceType.GetField("Materials").GetValue(source);
+                    var boneList=(IList)sourceType.GetField("Bones").GetValue(source);var vertexBones=(int[][])sourceType.GetField("VertexBones").GetValue(source);
+                    var vertexWeights=(float[][])sourceType.GetField("VertexWeights").GetValue(source);var triangles=(int[])sourceType.GetField("Indices").GetValue(source);int cursor=0;
+                    foreach(var material in materialList)
+                    {
+                        string name=(string)material.GetType().GetField("Name").GetValue(material);int length=(int)material.GetType().GetField("SurfaceCount").GetValue(material);
+                        if(name.Contains("发")||name.Contains("马尾"))
+                        {
+                            var weights=new System.Collections.Generic.Dictionary<int,float>();
+                            foreach(int v in triangles.Skip(cursor).Take(length).Distinct())for(int k=0;k<4;k++)
+                            {int b=vertexBones[v][k];float w=vertexWeights[v][k];if(b>=0&&w>0){float old;weights.TryGetValue(b,out old);weights[b]=old+w;}}
+                            foreach(var pair in weights.OrderByDescending(x=>x.Value).Take(3))
+                            {
+                                var bone=boneList[pair.Key];bool infer=(bool)converter.GetMethod("CanInferMotion",BindingFlags.NonPublic|BindingFlags.Static).Invoke(null,new[]{bone});
+                                bool control=(bool)converter.GetMethod("IsRootControl",BindingFlags.NonPublic|BindingFlags.Static).Invoke(null,new[]{source,(object)pair.Key});
+                                Debug.Log("HAIR_CLASS_TRACE material="+name+" bone="+bone.GetType().GetField("Name").GetValue(bone)+" english="+bone.GetType().GetField("EnglishName").GetValue(bone)+" kind="+classified[pair.Key]+" weight="+pair.Value+" canInfer="+infer+" control="+control);
+                            }
+                        }
+                        cursor+=length;
+                    }
+                    throw new Exception("Nihua long hair still classified as cloth");
+                }
                 Debug.Log("HAIR_RIG_CLASSIFICATION "+Path.GetFileName(Path.GetDirectoryName(path))+" hairBones="+classified.Count(kind=>(kind&1)!=0));
                 var data=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)Path.GetFileName(path)});
                 var definition=data.GetType().GetField("MmdHair").GetValue(data);if(definition==null)throw new Exception("Missing authored definition");
@@ -78,6 +117,31 @@ public static class ValidateAuthoredHairCollision
                     var info=meta[i];var type=info.GetType();int parent=(int)type.GetField("Parent").GetValue(info);
                     bones[i]=new GameObject((string)type.GetField("Name").GetValue(info)).transform;bones[i].SetParent(parent>=0?bones[parent]:root.transform,false);
                     bones[i].localPosition=(Vector3)type.GetField("LocalPos").GetValue(info);bones[i].localRotation=(Quaternion)type.GetField("LocalRot").GetValue(info);
+                }
+                int explicitLong=0,inferred=0;
+                for(int i=0;i<meta.Count;i++)
+                {
+                    var info=meta[i];var type=info.GetType();int kind=(int)type.GetField("SecondaryMotion").GetValue(info);
+                    if((kind&1)==0)continue;
+                    bool inferredHair=(bool)type.GetField("InferredHair").GetValue(info);if(inferredHair)inferred++;else if((kind&2)==0)explicitLong++;
+                }
+                if(inferred>0 && explicitLong<4)
+                {
+                    var meshes=(IList)data.GetType().GetField("Meshes").GetValue(data);var materials=(IList)data.GetType().GetField("Materials").GetValue(data);
+                    var geometry=asm.GetType("MikuPlayerReplacer.LongHairGeometry");bool checkedLong=false;
+                    foreach(var mesh in meshes)
+                    {
+                        if((int)mesh.GetType().GetField("Role").GetValue(mesh)!=1)continue;
+                        Func<int,bool> hairMaterial=index=>(bool)geometry.GetMethod("IsHairMaterialName").Invoke(null,new object[]{(string)materials[index].GetType().GetField("Name").GetValue(materials[index])});
+                        var mask=(bool[])geometry.GetMethod("HairMask").Invoke(null,new object[]{data,mesh,hairMaterial});
+                        Transform head=bones.FirstOrDefault(bone=>bone.name=="head_rig");if(head==null)throw new Exception("No model head");
+                        var plan=geometry.GetMethod("Build").Invoke(null,new object[]{mesh,mask,head.position});
+                        int vertices=(int)plan.GetType().GetField("VertexCount").GetValue(plan);var roots=(Vector3[])plan.GetType().GetField("Roots").GetValue(plan);
+                        if(vertices>0 && roots.Length>0 && roots.Length<=16)checkedLong=true;
+                        Debug.Log("GEOMETRIC_HAIR_ROUTE "+Path.GetFileName(path)+" inferredBones="+inferred+" explicitLong="+explicitLong+" bundles="+roots.Length+" vertices="+vertices);
+                    }
+                    if((Path.GetFileName(path).Contains("拟花")||Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku")&&!checkedLong)
+                        throw new Exception("Reported model has no usable long-hair fallback");
                 }
                 var collision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});int count=(int)collisionType.GetProperty("Count").GetValue(collision,null);
                 if(count==0)throw new Exception("No authored obstacles imported: "+path);

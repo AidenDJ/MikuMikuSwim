@@ -14,7 +14,7 @@ namespace MikuPlayerReplacer
     {
         sealed class Primitive
         {
-            public int Source,Shape;public bool Head;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
+            public int Source,Shape;public bool Head,Hair;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
         }
         sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame;public Vector3 Min,Max;}
         readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
@@ -44,7 +44,7 @@ namespace MikuPlayerReplacer
                 Matrix4x4 world=armature.localToWorldMatrix*Matrix4x4.TRS(p,r,Vector3.one);
                 string name=bones[bone].name;
                 var primitive=new Primitive{Source=i,Shape=body.Shape,Bone=bones[bone],Offset=bones[bone].worldToLocalMatrix*world,Size=body.Size*.08f,
-                    Head=name=="head_rig"||name=="head"||name=="頭"||name=="头"};
+                    Head=name=="head_rig"||name=="head"||name=="頭"||name=="头",Hair=data.Hair[source]};
                 colliders.Add(primitive);if(primitive.Head)headObstacles.Add(primitive);
             }
             foreach(var joint in data.Joints)
@@ -79,7 +79,7 @@ namespace MikuPlayerReplacer
         bool Eligible(Transform bone,Primitive target,out float radius)
         {
             radius=.002f;int own;
-            if(!owners.TryGetValue(bone,out own))return true;
+            if(!owners.TryGetValue(bone,out own))return !target.Hair;
             var a=data.Bodies[own];var b=data.Bodies[target.Source];
             radius=Mathf.Max(.001f,a.Size.x*.08f*target.Scale);
             return own!=target.Source&&!linked.Contains(Pair(own,target.Source))

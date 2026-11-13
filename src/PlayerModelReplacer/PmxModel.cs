@@ -977,7 +977,7 @@ namespace MikuPlayerReplacer
             "髪", "髮", "ヘア", "hair", "ツインテ", "twin", "テール", "tail", "三つ編",
             "braid", "リボン", "ribbon", "アホ毛", "もみあげ", "ポニー", "ponytail",
             "ウィッグ", "wig", "头发", "頭髮", "前发", "后发", "後髮", "侧发",
-            "发絮", "发毛", "马尾", "馬尾", "maegami", "fringe", "bangs"
+            "发絮", "发毛", "发团", "发束", "发丝", "发梢", "髮束", "髮絲", "髮梢", "马尾", "馬尾", "maegami", "fringe", "bangs"
         };
 
         // Hair that may drift a little but must never flap: the fringe in front of
@@ -1110,14 +1110,7 @@ namespace MikuPlayerReplacer
                 children[parent].Add(i);
             }
             for(int i=0;i<count;i++) ResolveMotionKind(source,i,kinds,state,children);
-            int[] named=(int[])kinds.Clone();
-            bool hasNamedHair=Array.Exists(named,kind=>(kind&MotionHair)!=0);
             InferSecondaryMotion(source,kinds,children);
-            // A material shared by several helpers is not evidence that each
-            // helper is another independently simulated hair strand. Prefer the
-            // named/inherited rig; geometry fallback handles unnamed long shells.
-            if(hasNamedHair)
-                for(int i=0;i<count;i++)if((named[i]&MotionHair)==0 && (kinds[i]&MotionHair)!=0)kinds[i]=named[i];
             if(source.VrmSpringDefined)
                 for(int i=0;i<count;i++)
                 {
@@ -1133,6 +1126,14 @@ namespace MikuPlayerReplacer
                     }
                 }
             return kinds;
+        }
+
+        public static bool[] NamedHairBones(PmxData source)
+        {
+            int count=source.Bones.Count;int[] kinds=new int[count];byte[] state=new byte[count];var children=new List<int>[count];
+            for(int i=0;i<count;i++){int parent=source.Bones[i].Parent;if(parent<0||parent>=count)continue;if(children[parent]==null)children[parent]=new List<int>();children[parent].Add(i);}
+            for(int i=0;i<count;i++)ResolveMotionKind(source,i,kinds,state,children);
+            return Array.ConvertAll(kinds,kind=>(kind&MotionHair)!=0);
         }
 
         /// <summary>
@@ -1457,7 +1458,7 @@ namespace MikuPlayerReplacer
         private static void InferSecondaryMotion(PmxData source,int[] kinds,List<int>[] children)
         {
             int n=kinds.Length;
-            float[] total=new float[n], hair=new float[n], skirt=new float[n], clothes=new float[n], accessory=new float[n];
+            float[] total=new float[n], hair=new float[n], explicitHair=new float[n], skirt=new float[n], clothes=new float[n], accessory=new float[n];
             bool[] dynamic=new bool[n], anchored=new bool[n];
             int[] physicalName=new int[n];
             foreach(PmxRigidBody body in source.RigidBodies)
@@ -1478,6 +1479,7 @@ namespace MikuPlayerReplacer
             for(int m=0;m<source.Materials.Count;m++)
             {
                 PmxMaterial material=source.Materials[m]; int kind=MaterialMotionKind(material);
+                bool labelledHair=(ClassifyMotionName(material.Name)&MotionHair)!=0 || (ClassifyMotionName(material.EnglishName)&MotionHair)!=0;
                 int end=(int)Math.Min(source.Indices.Length,(long)cursor+Math.Max(0,material.SurfaceCount));
                 for(int at=cursor;at<end;at++)
                 {
@@ -1490,6 +1492,7 @@ namespace MikuPlayerReplacer
                         if(b<0 || b>=n || w<=0f) continue;
                         total[b]+=w;
                         if((kind&MotionHair)!=0) hair[b]+=w;
+                        if(labelledHair) explicitHair[b]+=w;
                         if((kind&MotionSkirt)!=0) skirt[b]+=w;
                         if((kind&MotionClothes)!=0) clothes[b]+=w;
                         if((kind&MotionAccessory)!=0) accessory[b]+=w;
@@ -1507,7 +1510,12 @@ namespace MikuPlayerReplacer
                 if(MapBone(source.Bones[i].Name)=="head_rig") { head=source.Bones[i].Position; hasHead=true; break; }
             for(int i=0;i<n;i++)
             {
-                if(kinds[i]!=0 || !CanInferMotion(source.Bones[i]) || IsRootControl(source,i) || total[i]<0.05f) continue;
+                if(!CanInferMotion(source.Bones[i]) || total[i]<0.05f) continue;
+                // Cloth-generation tools can name a hair rig 裙_0_0. Actual
+                // hair-labelled material ownership is stronger than that name.
+                if((kinds[i]&(MotionSkirt|MotionClothes))!=0 && explicitHair[i]>=total[i]*.8f)
+                    kinds[i]=MotionHair;
+                if(kinds[i]!=0 || IsRootControl(source,i))continue;
                 int kind=0; float required=total[i]*0.65f;
                 if(hair[i]>=required) kind=MotionHair;
                 else if(skirt[i]>=required) kind=MotionSkirt;
@@ -1800,6 +1808,7 @@ namespace MikuPlayerReplacer
             // them are animated anyway.
             bool[] keep = new bool[boneCount];
             int[] secondaryMotion = ClassifySecondaryMotion(src);
+            bool[] namedHair=NamedHairBones(src);
             var authoredBody=new PmxRigidBody[boneCount];
             foreach(var definition in src.RigidBodies)
                 if(definition.Bone>=0 && definition.Bone<boneCount && (authoredBody[definition.Bone]==null || definition.Mode>authoredBody[definition.Bone].Mode))authoredBody[definition.Bone]=definition;
@@ -2091,6 +2100,7 @@ namespace MikuPlayerReplacer
                 if(authoredBody[i]!=null)
                 {b.AuthoredBodyMode=authoredBody[i].Mode;b.AuthoredMass=authoredBody[i].Mass;b.AuthoredDrag=authoredBody[i].MoveDamping;}
                 b.SecondaryMotion = secondaryMotion[i];
+                b.InferredHair=!src.AlreadyUnitySpace && (secondaryMotion[i]&MotionHair)!=0 && !namedHair[i];
                 b.SoftMotion = softMotion[i];
                 NativeSpring spring;
                 if(src.Springs.TryGetValue(i,out spring)) b.Spring=spring;

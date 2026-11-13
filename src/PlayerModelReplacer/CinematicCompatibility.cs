@@ -272,7 +272,8 @@ namespace MikuPlayerReplacer
                     || bounds.Contains(cam.transform.position + cam.transform.forward * cam.nearClipPlane);
             }
             SetHeadHidden(hide);
-            foreach(var part in _cinematicHairParts)if(part!=null)part.enabled=cinematic && hide;
+            // The first-person split already retains distant tails. Do not
+            // restore fringe/root triangles while the camera is inside the head.
             // Keep the visible tails and their simulation during scripted looks.
             // Interior protection belongs to the skull renderer, not the hair.
             if (cinematic && _hairRenderer != null)

@@ -34,12 +34,13 @@ actual=actual.replace("            if(_mmdHair!=null)_mmdHair.Refresh();\n", "")
 a=actual.index("                if(ch.Hair && ch.Light && _mmdHair!=null)")
 b=actual.index("                // Point the bones",a)
 actual=actual[:a]+actual[b:]
-actual=actual.replace("if (i == 0 && !ch.Hair)","if (i == 0)")
-start=actual.index("                    else if(ch.Hair)")
+actual=actual.replace("if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))","if (i == 0)")
+start=actual.index("                    else if(ch.Hair && ch.HasAuthoredHairPhysics)")
 end=actual.index("                    else if (i == 0)",start)
 actual=actual[:start]+actual[end:]
 actual=actual.replace("                if(ch.Hair && !ch.Light && !ch.HasAuthoredHairPhysics)\n                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);\n","")
 actual=actual.replace("if (collide && (_mmdHair!=null || _colliders.Count > 0 || _bodySlices.Count > 0))", "if (collide && (_colliders.Count > 0 || _bodySlices.Count > 0))")
+actual=actual.replace("                    // Reconstructed strands must use the accepted joint positions,\n                    // not a second accumulated transform hierarchy.\n                    if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];\n", "")
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current

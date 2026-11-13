@@ -21,6 +21,7 @@ namespace MikuPlayerReplacer
     {
         public NativeSpring Spring;
         public bool AuthoredKinematic;
+        public bool InferredHair;
         public int AuthoredBodyMode=-1;
         public float AuthoredMass,AuthoredDrag;
         public SoftBoneSettings SoftMotion;
@@ -4741,7 +4742,6 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -6234,7 +6234,6 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -10145,7 +10144,6 @@ namespace MikuPlayerReplacer
             _playerView = pv;
             _maleGeo = male;
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -10870,26 +10868,6 @@ namespace MikuPlayerReplacer
                     bindposes[i] = renderBones[i].worldToLocalMatrix * smrLocalToWorld;
                 }
                 mesh.bindposes = bindposes;
-                if(md.Role==MeshData.RoleHead && _imported)
-                {
-                    var completeGroups=new List<int[]>();var completeMaterials=new List<int>();
-                    bool[] fullHair=LongHairGeometry.HairMask(_data,md,index=>IsHairMaterialName(MaterialName(index)));
-                    for(int part=0;part<subIndices.Length;part++)
-                    {
-                        var selected=new List<int>();int[] triangles=subIndices[part];
-                        for(int t=0;t+2<triangles.Length;t+=3)
-                            if(fullHair[triangles[t]]&&fullHair[triangles[t+1]]&&fullHair[triangles[t+2]])
-                            {selected.Add(triangles[t]);selected.Add(triangles[t+1]);selected.Add(triangles[t+2]);}
-                        if(selected.Count>0){completeGroups.Add(selected.ToArray());completeMaterials.Add(md.SubMeshMaterials[part]);}
-                    }
-                    if(completeGroups.Count>0)
-                    {
-                        var complete=BuildHairRenderer(md,mesh.vertices,bindposes,renderBones,rootBoneIndex,
-                            completeGroups.ToArray(),completeMaterials.ToArray(),rendererLayer);
-                        complete.name="CinematicHairRoots";complete.enabled=false;
-                        complete.shadowCastingMode=ShadowCastingMode.Off;_cinematicHairParts.Add(complete);
-                    }
-                }
                 if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
                 mesh.RecalculateBounds();
 
@@ -11065,8 +11043,7 @@ namespace MikuPlayerReplacer
             // Part hiding and the PDA preview both work off the finished renderers.
             if (_container != null)
             {
-                _previewRenderers = Array.FindAll(_container.GetComponentsInChildren<Renderer>(true),
-                    renderer=>!_cinematicHairParts.Contains(renderer as SkinnedMeshRenderer));
+                _previewRenderers = _container.GetComponentsInChildren<Renderer>(true);
                 _previewLayers = new int[_previewRenderers.Length];
                 _previewShadows = new ShadowCastingMode[_previewRenderers.Length];
                 ApplyPartVisibility();
@@ -11210,7 +11187,8 @@ namespace MikuPlayerReplacer
             // those vertices onto synthetic eight-segment bundles discarded that
             // rig, and any shell the bundle scan missed stayed welded to the
             // head - the "part of the hair does not sway" failure.
-            if(_data.HasNativeHairPhysics) return;
+            // The caller already excludes a usable named long-hair rig.
+            // Physics on the fringe alone must not disable long-hair fallback.
             MeshData md=null;
             foreach(MeshData mesh in _data.Meshes) if(mesh.Role==MeshData.RoleHead) { md=mesh; break; }
             if(md==null) return;
@@ -11231,7 +11209,7 @@ namespace MikuPlayerReplacer
 #endif
             }
             _standardHairPlan=plan;
-            Logger.LogInfo("YYB reference hair: "+plan.Roots.Length+" bundles, "+plan.VertexCount+" vertices; eight segments per bundle.");
+            Logger.LogInfo("Geometry hair plan: "+plan.Roots.Length+" bundles, "+plan.VertexCount+" vertices; eight segments per bundle.");
         }
         private void MarkStandardHairBone(int index,float weight)
         {
@@ -12524,7 +12502,8 @@ namespace MikuPlayerReplacer
                 {
                     continue;
                 }
-                if (PmxConverter.IsSecondaryHair(bone) && ++hair >= 4)
+                if (PmxConverter.IsSecondaryHair(bone) && !bone.InferredHair
+                    && (PmxConverter.MotionKind(bone)&PmxConverter.MotionLightHair)==0 && ++hair >= 4)
                 {
                     return true;
                 }
@@ -12551,7 +12530,7 @@ namespace MikuPlayerReplacer
                 // fs2_11...), so the name classifier leaves it unsimulated. Its
                 // joint graph does say what it is, so it is taken anyway.
                 bool graphTail = _data.Bones[i].PhysicsDriven && _data.Bones[i].HasGraphTail;
-                if (_data.Bones[i].IkControl || (PmxConverter.IsSecondaryHair(_data.Bones[i]) && (_data.Bones[i].AuthoredBodyMode==0 || _data.Bones[i].AuthoredKinematic)) || _data.Bones[i].SoftMotion!=null
+                if (_data.Bones[i].IkControl || _data.Bones[i].InferredHair || (PmxConverter.IsSecondaryHair(_data.Bones[i]) && (_data.Bones[i].AuthoredBodyMode==0 || _data.Bones[i].AuthoredKinematic)) || _data.Bones[i].SoftMotion!=null
                     || (PmxConverter.MotionKind(_data.Bones[i]) == 0 && !graphTail)
                     || _standardHairBones!=null && _standardHairBones[i])
                 {
@@ -13850,7 +13829,7 @@ namespace MikuPlayerReplacer
                     int bone=Mathf.Min(i-1,ch.Bones.Length-1);
                     ch.Points[i]=_mmdHair.ResolveSurface(ch.Bones[bone],ch.Points[i-1],ch.Points[i],ch.Length[i-1],
                         ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized,
-                        ShellOffset(ch,bone),ShellOffset(ch,Mathf.Min(i,ch.Bones.Length-1)),JointPad(ch,i,bone));
+                        ShellOffset(ch,bone),ShellOffset(ch,Mathf.Min(i,ch.Bones.Length-1)),0f);
                 }
                 return;
             }
@@ -15156,6 +15135,9 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < ch.Bones.Length; i++)
                 {
                     Transform b = ch.Bones[i];
+                    // Reconstructed strands must use the accepted joint positions,
+                    // not a second accumulated transform hierarchy.
+                    if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];
                     if (ch.Light)
                     {
                         b.rotation = lightDelta * ch.RestRotWorld[i];
@@ -15168,7 +15150,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0 && !ch.Hair)
+                    if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or
@@ -15204,7 +15186,7 @@ namespace MikuPlayerReplacer
                         up = Vector3.Slerp(carried.normalized, bodyUp.normalized,
                             1f - Mathf.Exp(-rate * dt));
                     }
-                    else if(ch.Hair)
+                    else if(ch.Hair && ch.HasAuthoredHairPhysics)
                     {
                         up=Quaternion.FromToRotation(rootDelta*ch.RestDirWorld[i],aim)*(rootDelta*ch.RestUpWorld[i]);
                     }
@@ -15252,7 +15234,6 @@ namespace MikuPlayerReplacer
         }
 
         private AuthoredHairCollision _mmdHair;
-        private readonly List<SkinnedMeshRenderer> _cinematicHairParts=new List<SkinnedMeshRenderer>();
 
         private sealed class HairLinkPoint
         {
