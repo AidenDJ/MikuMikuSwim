@@ -23,12 +23,16 @@ public static class ValidateNativeBridge
             };
             var assembly=Assembly.LoadFile(Path.Combine(root,"build/adaptive-ik/PlayerModelReplacer.dll"));
             ValidateHeldArmPole.Validate(assembly);
+            ValidatePdaRefresh.Validate(assembly);
             var loader=assembly.GetType("MikuPlayerReplacer.NativeVrmLoader",true);
             loader.GetField("Log").SetValue(null,(Action<string>)(message=>Debug.Log(message)));
             var bindingType=assembly.GetType("MikuPlayerReplacer.NativeVrmBinding",true);
+            loader.GetField("PreserveOriginal4K").SetValue(null,false);
             if((int)loader.GetMethod("TextureLimit").Invoke(null,new object[]{700UL*1024*1024})!=512)throw new Exception("Low-memory texture limit not selected");
             if((int)loader.GetMethod("NormalTextureLimit").Invoke(null,new object[]{700UL*1024*1024})!=1024
                 ||(int)loader.GetMethod("NormalTextureLimit").Invoke(null,new object[]{128UL*1024*1024})!=512)throw new Exception("Normal-map low-memory policy invalid");
+            loader.GetField("PreserveOriginal4K").SetValue(null,true);
+            if((int)loader.GetMethod("TextureLimit").Invoke(null,new object[]{128UL*1024*1024})<4096)throw new Exception("Authored 4K was silently reduced");
             using(var arrays=new UniGLTF.NativeArrayManager())
             {
                 var a=arrays.GetZeroArray<Vector3>(100);var b=arrays.GetZeroArray<Vector3>(100);
@@ -57,9 +61,9 @@ public static class ValidateNativeBridge
                 ValidateNativeLightingRender.Validate(assembly,instance.Materials);
                 ValidateNativeNormals.Validate(instance.Materials);
                 var normalTextures=new HashSet<Texture>(instance.Materials.Where(m=>m.HasProperty("_BumpMap")).Select(m=>m.GetTexture("_BumpMap")).Where(t=>t!=null));
-                if(textures.Any(t=>t.isReadable||t.width>(normalTextures.Contains(t)?4096:2048)||t.height>(normalTextures.Contains(t)?4096:2048)))throw new Exception("Native texture budget/readability regression");
+                if(textures.Any(t=>t.isReadable||t.width>4096||t.height>4096))throw new Exception("Native texture budget/readability regression");
                 long textureBytes=textures.Sum(t=>UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(t));
-                Debug.Log("NATIVE_TEXTURE_MEMORY "+Path.GetFileName(path)+" count="+textures.Length+" residentBytes="+textureBytes+" maxColor=2048 maxNormal=4096 cpuCopies=0");
+                Debug.Log("NATIVE_TEXTURE_MEMORY "+Path.GetFileName(path)+" count="+textures.Length+" residentBytes="+textureBytes+" maxColor=4096 maxNormal=4096 cpuCopies=0");
                 var originalMeshes=instance.SkinnedMeshRenderers.Select(r=>r.sharedMesh).ToArray();
                 var clone=UnityEngine.Object.Instantiate(instance.gameObject);
                 var originalsByPath=new Transform[((int[][])asset.GetType().GetField("BonePaths").GetValue(asset)).Length];
@@ -207,10 +211,10 @@ public static class ValidateNativeBridge
             var baseline=await new VRMShaders.UnityTextureDeserializer().LoadTextureAsync(info,caller);
             var optimized=await compact.LoadTextureAsync(info,caller);
             long before=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(baseline),after=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(optimized);
-            if(optimized.isReadable||optimized.width>2048||optimized.height!=optimized.width/4||after>=before*.75)throw new Exception("Texture memory did not decrease");
+            if(optimized.isReadable||optimized.width!=4096||optimized.height!=1024)throw new Exception("Original 4K dimensions/readability changed: "+optimized.width+"x"+optimized.height+" readable="+optimized.isReadable);
             var a=Sample(baseline);var b=Sample(optimized);
             if(Math.Abs(a.r-b.r)>.02||Math.Abs(a.g-b.g)>.02||Math.Abs(a.b-b.b)>.02||Math.Abs(a.a-b.a)>.01)throw new Exception("Texture color/alpha changed during resize");
-            Debug.Log("COMPACT_TEXTURE_PASS "+color+" before="+before+" after="+after+" alpha="+b.a);
+            Debug.Log("ORIGINAL_4K_TEXTURE_PASS "+color+" before="+before+" after="+after+" alpha="+b.a);
             UnityEngine.Object.DestroyImmediate(baseline);UnityEngine.Object.DestroyImmediate(optimized);
         }
     }

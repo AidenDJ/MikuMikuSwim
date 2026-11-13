@@ -23,6 +23,8 @@ $pmx=Join-Path $root 'docs\pmx-pbr-support-20261113.md'
 if(Test-Path -LiteralPath $pmx){Copy-Item -LiteralPath $pmx -Destination (Join-Path $stage 'PMX-PBR-SUPPORT.md')}
 $quality=Join-Path $root 'docs\vrm-quality-opacity-ik-20261113.md'
 if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination (Join-Path $stage 'VRM-QUALITY-OPACITY-IK.md')}
+$pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
+if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
 if(Test-Path -LiteralPath $overrides){
     $models=Join-Path $target 'Models'

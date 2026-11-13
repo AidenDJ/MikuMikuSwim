@@ -71,11 +71,19 @@ namespace MikuPlayerReplacer
     internal static class NativeVrmLoader
     {
         public static Action<string> Log;
-        public static int MaxTextureSize=2048;
+        public static int MaxTextureSize=4096;
+        public static bool PreserveOriginal4K=true;
+        public static string CacheDirectory=DefaultCacheDirectory();
+        private static string DefaultCacheDirectory()
+        {
+            string directory=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            return Path.Combine(string.IsNullOrEmpty(directory)?Path.GetTempPath():directory,"Cache","NativeVRM");
+        }
         public static int MaxNormalTextureSize=4096;
         public static int NormalTextureLimit(ulong available)
         {
             int limit=Mathf.Clamp(MaxNormalTextureSize,256,8192);
+            if(PreserveOriginal4K)return Math.Max(4096,limit);
             if(available<384UL*1024*1024)return Math.Min(limit,512);
             if(available<768UL*1024*1024)return Math.Min(limit,1024);
             if(available<2UL*1024*1024*1024)return Math.Min(limit,2048);
@@ -84,6 +92,7 @@ namespace MikuPlayerReplacer
         public static int TextureLimit(ulong available)
         {
             int limit=Mathf.Clamp(MaxTextureSize,256,8192);
+            if(PreserveOriginal4K)return Math.Max(4096,limit);
             if(available<768UL*1024*1024)return Math.Min(limit,512);
             if(available<2UL*1024*1024*1024)return Math.Min(limit,1024);
             return limit;
@@ -184,12 +193,13 @@ namespace MikuPlayerReplacer
                 int textureLimit=TextureLimit(NativeMemoryBudget.AvailableCommit());
                 int normalLimit=NormalTextureLimit(NativeMemoryBudget.AvailableCommit());
                 long normalBudget=(long)Math.Min(768UL*1024*1024,Math.Max(64UL*1024*1024,NativeMemoryBudget.AvailableCommit()/3/(64UL*1024*1024)*(64UL*1024*1024)));
-                string cache=Path.Combine(Path.GetTempPath(),"MMS-NativeVRM");
+                if(PreserveOriginal4K)normalBudget=long.MaxValue;
+                string cache=CacheDirectory;
                 string prepared=incremental?await Task.Run(()=>NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current,normalLimit,normalBudget))
                     :NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current,normalLimit,normalBudget);
                 guard();NativeMemoryBudget.Require(32L*1024*1024+new FileInfo(prepared).Length*2);
                 if(Log!=null)Log("VRM native buffer: "+new FileInfo(path).Length/1048576+" -> "+new FileInfo(prepared).Length/1048576+" MB");
-                if(Log!=null)Log("VRM texture limits: color="+textureLimit+" normalMaximum="+normalLimit+" normalBudgetMB="+normalBudget/1048576);
+                if(Log!=null)Log("VRM texture limits: color="+textureLimit+" normalMaximum="+normalLimit+" quality="+(PreserveOriginal4K?"authored4k":"adaptive"));
                 preparedMs=timing.ElapsedMilliseconds;
                 // Disk I/O can run on a worker. Parsing also creates Unity native
                 // buffers, so return to the Unity context before allocating them.

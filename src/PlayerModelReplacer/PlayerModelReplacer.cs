@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -3503,6 +3503,8 @@ namespace MikuPlayerReplacer
                 "Maximum native VRM texture dimension (256-8192). Lower values reduce texture memory. Takes effect for newly loaded models after restarting.").Value,256,8192);
             NativeVrmLoader.MaxNormalTextureSize=Mathf.Clamp(Config.Bind("Model","VrmMaxNormalTextureSize",4096,
                 "Maximum native VRM normal-map dimension. A separate model-wide memory budget can reduce it. Restart to reload textures.").Value,256,8192);
+            NativeVrmLoader.PreserveOriginal4K=Config.Bind("Model","PreserveOriginal4KTextures",true,
+                "Keep original texture detail up to 4K, including preview. Prevents automatic 1K/2K downgrades; allocation guards still stop an unsafe load.").Value;
             _activeModel = Config.Bind("Model", "ActiveModel", "",
                 "Model to wear, as listed in the PDA page. A folder name selects " +
                 "that folder's default PMX (model.pmx if present, otherwise the " +
@@ -4796,6 +4798,9 @@ namespace MikuPlayerReplacer
             get { return _previewModelIndex; }
         }
 
+        private bool _previewRequested;
+        internal bool PreviewRequested { get { return _previewRequested; } }
+
         internal string PreviewModelId
         {
             get { return _previewModelId ?? ""; }
@@ -4829,6 +4834,7 @@ namespace MikuPlayerReplacer
             }
             ModelEntry entry = _modelCatalog[index];
             string id = ModelId(entry);
+            _previewRequested = true;
             if (_previewRoot != null && id == (_previewModelId ?? ""))
             {
                 // Already built; just move the highlight. Clicking back to the
@@ -5447,6 +5453,7 @@ namespace MikuPlayerReplacer
                 new List<Texture2D>(_previewDerivedTextures);
             _previewDerivedTextures.Clear();
             string donatedModel = _previewModelId;
+            _previewRequested = false;
             ReleasePreviewModel();
             _pendingTextures = donated;
             _pendingMaterials = donatedMaterials;
@@ -6139,7 +6146,15 @@ namespace MikuPlayerReplacer
 
         internal void RefreshCatalog()
         {
+            string selected=_pendingPreview!=null?_pendingPreview.Id:_previewModelId;
             ScanModels();
+            _previewModelIndex=-1;
+            for(int i=0;i<_modelCatalog.Count;i++)if(ModelId(_modelCatalog[i])==selected){_previewModelIndex=i;break;}
+            if(_pendingPreview!=null)
+            {
+                if(_previewModelIndex<0)_pendingPreview=null;
+                else _pendingPreview.Index=_previewModelIndex;
+            }
             // A model folder may have been replaced: do not keep alpha results
             // computed from the old files.
             _blendCache.Clear();
@@ -6826,7 +6841,7 @@ namespace MikuPlayerReplacer
         internal void TickPreview(Camera cam, Light fill, float orbitYaw = 0f,
             float orbitPitch = 0f, float zoom = 1f, float panX = 0f, float panY = 0f)
         {
-            if (cam == null)
+            if (cam == null || !PdaPreviewPolicy.Render(PreviewBuilt,PreviewPending))
             {
                 return;
             }

@@ -31,7 +31,7 @@ public static class ValidateOmStockingNormals
             var loader=assembly.GetType("MikuPlayerReplacer.NativeVrmLoader",true);
             string sourcePath=Path.GetFullPath("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/Om/Om.vrm");
             var prepare=assembly.GetType("MikuPlayerReplacer.NativeVrmPreprocessor",true).GetMethod("Prepare");
-            string cache=Path.Combine(Path.GetTempPath(),"MMS-NativeVRM");
+            string cache=(string)loader.GetField("CacheDirectory").GetValue(null);
             string first=(string)prepare.Invoke(null,new object[]{sourcePath,cache,2048,null,4096,128L*1024*1024});
             string second=(string)prepare.Invoke(null,new object[]{sourcePath,cache,2048,null,4096,192L*1024*1024});
             if(first!=second)throw new Exception("Equivalent normal budgets rebuilt separate caches");

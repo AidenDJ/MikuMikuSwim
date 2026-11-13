@@ -601,9 +601,9 @@ namespace MikuPlayerReplacer
 
         // The preview is a static T-pose, so it only needs to be re-rendered
         // when something actually changed: the model, the camera orbit/zoom/pan,
-        // or the material visibility. The worn model fallback is animated and
-        // still renders every frame.
+        // or the material visibility. Pending selections retain a static frame.
         private bool _previewDirty = true;
+        private bool _hasPreviewFrame;
 #if ANDROID_PORT
         // Draws keep going until this moment after every open and every model
         // switch. The first frames can land in the texture before the model's
@@ -1245,7 +1245,7 @@ namespace MikuPlayerReplacer
             // model back as soon as that happens; it reuses the worn assets, so it is
             // cheap. Only once per build, so a model that cannot be previewed does not
             // retry every frame.
-            if (!p.PreviewBuilt && p.IsModelBuilt && p.ModelCount > 0 &&
+            if (!p.PreviewBuilt && !p.PreviewPending && !p.PreviewRequested && p.IsModelBuilt && p.ModelCount > 0 &&
                 p.BuildGeneration != _lastAutoPreviewGen)
             {
                 _lastAutoPreviewGen = p.BuildGeneration;
@@ -1258,7 +1258,7 @@ namespace MikuPlayerReplacer
 
             UpdateStatus();
 
-            bool canRender = p.PreviewBuilt || (p.IsModelBuilt && p.ModelVisibleInWorld);
+            bool canRender = PdaPreviewPolicy.Show(p.PreviewBuilt,_hasPreviewFrame);
             if (_previewImage != null && _previewImage.enabled != canRender)
             {
                 _previewImage.enabled = canRender;
@@ -1270,7 +1270,7 @@ namespace MikuPlayerReplacer
             // A model was just clicked and is still parsing/decoding. The copy on
             // screen is the previous preview; leave its last frame alone (the view
             // was reset under it) until the clicked model's T-pose is ready.
-            if (p.PreviewPending && p.PreviewBuilt)
+            if (!PdaPreviewPolicy.Render(p.PreviewBuilt,p.PreviewPending))
             {
                 return;
             }
@@ -1300,7 +1300,7 @@ namespace MikuPlayerReplacer
 
             // The standalone preview is a static T-pose, so it only needs to be
             // drawn when the model, the camera or a visibility toggle changed.
-            // The worn model fallback still animates, so it keeps rendering.
+            // Pending selections never render the worn character.
             bool standalone = p.PreviewBuilt;
 #if ANDROID_PORT
             // Every probe reads back one frame, so every probe frame has to draw.
@@ -1339,6 +1339,7 @@ namespace MikuPlayerReplacer
                 Time.unscaledTime + 0.001f);
             _previewDirty = false;
             _lastRenderPreviewGen = p.PreviewGeneration;
+            _hasPreviewFrame = true;
             _lastRenderYaw = _orbitYaw;
             _lastRenderPitch = _orbitPitch;
             _lastRenderZoom = _zoom;
@@ -1758,7 +1759,11 @@ namespace MikuPlayerReplacer
                 message = UiText.T("MMS 已关闭（按 F2 打开控制台开启）",
                     "MMS is off (open the console with F2 to enable it)");
             }
-            else if (ReferenceEquals(p, null) || (!p.PreviewBuilt && !p.IsModelBuilt))
+            else if (!ReferenceEquals(p,null) && p.PreviewRequested && !p.PreviewPending && !p.PreviewBuilt)
+            {
+                message = UiText.T("预览未就绪，请重新选择模型", "Preview unavailable; select a model to retry");
+            }
+            else if (ReferenceEquals(p, null) || p.PreviewPending || !p.PreviewBuilt)
             {
                 message = UiText.T("正在加载模型…", "Loading model...");
             }
@@ -1854,6 +1859,7 @@ namespace MikuPlayerReplacer
         /// </summary>
         private void CreateRenderTexture()
         {
+            _hasPreviewFrame = false;
             float aspect = PreviewAspect;
             int height = _previewImage != null
                 ? Mathf.Clamp(Mathf.CeilToInt(_previewImage.rectTransform.rect.height), 320, 640)
@@ -2078,8 +2084,7 @@ namespace MikuPlayerReplacer
             _modelContent = null;
             _materialContent = null;
             _tuneContent = null;
-            _modelButtons.Clear();
-            _modelLabels.Clear();
+            PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
             _materialRows.Clear();
             _materialListKey = null;
             BuildUi();
@@ -2774,20 +2779,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Text row = _modelLabels[index];
-            LayoutElement le = _modelRowLayouts[index];
-            float width = row.rectTransform.rect.width;
-            float needed = row.preferredWidth;
-            float line = row.fontSize + 6f;
-            int lines = (width > 10f && needed > width)
-                ? Mathf.Clamp(Mathf.CeilToInt(needed / width), 2, 4)
-                : 1;
-            float height = Mathf.Max(TouchRow(34f), lines * line + 4f);
-            if (Mathf.Abs(le.preferredHeight - height) > 0.5f)
-            {
-                le.preferredHeight = height;
-                le.minHeight = height;
-            }
+            PdaModelRows.Fit(_modelLabels[index],_modelRowLayouts[index],_modelContent.rect.width,TouchRow(34f));
         }
         private void BuildModelList()
         {
@@ -2804,8 +2796,7 @@ namespace MikuPlayerReplacer
             {
                 if (_modelButtons.Count == 0 && _modelContent.childCount > 0) return;
                 ClearChildren(_modelContent);
-                _modelButtons.Clear();
-                _modelLabels.Clear();
+                PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
                 // The mod no longer ships a model, so an empty list is a normal
                 // first-run state and has to say what to do about it.
                 Text empty = NewText(_modelContent,
@@ -2823,8 +2814,7 @@ namespace MikuPlayerReplacer
             if (_modelButtons.Count != p.ModelCount)
             {
                 ClearChildren(_modelContent);
-                _modelButtons.Clear();
-                _modelLabels.Clear();
+                PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
                 for (int i = 0; i < p.ModelCount; i++)
                 {
                     int index = i;
@@ -2834,12 +2824,14 @@ namespace MikuPlayerReplacer
                     b.onClick.AddListener(MmsDelegates.Act(() => OnModelClicked(index)));
                     _modelButtons.Add(b);
                     Text rowText = b.GetComponentInChildren<Text>();
+                    PdaModelRows.Configure(rowText,le);
                     // Left aligned so a truncated tail never hides the name's start.
                     rowText.alignment = TextAnchor.MiddleLeft;
                     _modelLabels.Add(rowText);
                     _modelRowLayouts.Add(le);
                 }
             }
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_modelContent);
             for (int i = 0; i < p.ModelCount; i++)
             {
                 bool worn = p.IsActiveModel(i);
