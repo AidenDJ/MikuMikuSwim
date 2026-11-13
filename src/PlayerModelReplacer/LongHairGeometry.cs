@@ -99,13 +99,34 @@ namespace MikuPlayerReplacer
             int[] bundles=new int[pieces.Count]; for(int i=0;i<bundles.Length;i++) bundles[i]=i;
             for(int i=0;i<roots.Count;i++) for(int j=0;j<i;j++)
                 if((roots[i]-roots[j]).sqrMagnitude<.13f*.13f) Union(bundles,i,j);
+            // A disconnected lower card can begin halfway down a tail. Attach
+            // it to the nearby upper strip at that height, not to the head.
+            for(int i=0;i<roots.Count;i++)
+            {
+                int nearest=-1;float best=.13f*.13f;
+                for(int j=0;j<roots.Count;j++)
+                {
+                    if(roots[j].y<=roots[i].y+.13f)continue;
+                    foreach(int v in pieces[j])
+                    {
+                        float distance=(mesh.Vertices[v]-roots[i]).sqrMagnitude;
+                        if(distance<best){best=distance;nearest=j;}
+                    }
+                }
+                if(nearest>=0)Union(bundles,i,nearest);
+            }
+            var anchorHeight=new Dictionary<int,float>();
+            for(int i=0;i<roots.Count;i++)
+            {int key=Root(bundles,i);float top;if(!anchorHeight.TryGetValue(key,out top)||roots[i].y>top)anchorHeight[key]=roots[i].y;}
             Dictionary<int,int> groupIds=new Dictionary<int,int>(); List<Vector3> centers=new List<Vector3>(); List<int> weights=new List<int>();
             for(int i=0;i<pieces.Count;i++)
             {
                 int key=Root(bundles,i),group;
                 if(!groupIds.TryGetValue(key,out group))
                 { group=groupIds.Count; groupIds[key]=group; centers.Add(Vector3.zero); weights.Add(0); }
-                centers[group]+=roots[i]*pieces[i].Count; weights[group]+=pieces[i].Count;
+                // Lower islands contribute geometry, not a second root anchor.
+                if(roots[i].y>=anchorHeight[key]-.08f)
+                {centers[group]+=roots[i]*pieces[i].Count; weights[group]+=pieces[i].Count;}
                 foreach(int v in pieces[i]) groups[v]=group;
             }
             for(int i=0;i<centers.Count;i++) centers[i]/=weights[i];

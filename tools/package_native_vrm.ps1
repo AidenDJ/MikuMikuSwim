@@ -26,6 +26,8 @@ if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination
 $pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
 if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
+$islandContact=Join-Path $root 'docs\hair-island-contact-20261114.md'
+if(Test-Path -LiteralPath $islandContact){Copy-Item -LiteralPath $islandContact -Destination (Join-Path $stage 'HAIR-ISLAND-CONTACT.md')}
 $routing=Join-Path $root 'docs\hair-routing-visibility-20261114.md'
 if(Test-Path -LiteralPath $routing){Copy-Item -LiteralPath $routing -Destination (Join-Path $stage 'HAIR-ROUTING-VISIBILITY.md')}
 $rigidHair=Join-Path $root 'docs\pmx-rigid-hair-cinematic-20261113.md'

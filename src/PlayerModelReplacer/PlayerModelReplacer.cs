@@ -15022,6 +15022,8 @@ namespace MikuPlayerReplacer
                             if (inward < 0f) v -= correction * (inward / length2);
                         }
                     }
+                    if(ch.Hair && _mmdHair!=null && hairCollide)
+                        v=_mmdHair.FilterVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v);
                     ch.Prev[i] = new Vector3(p.x - (v.x + cx * keep),
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }

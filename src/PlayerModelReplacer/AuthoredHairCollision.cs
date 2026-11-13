@@ -18,7 +18,8 @@ namespace MikuPlayerReplacer
         }
         sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame;public Vector3 Min,Max;}
         readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
-        sealed class Candidate {public Primitive Body;public float Radius;}
+        sealed class Candidate {public Primitive Body;public float Radius;public Vector3 Normal;public int Epoch=-100;}
+        int epoch;
         readonly Dictionary<Transform,Candidate[]> candidateCache=new Dictionary<Transform,Candidate[]>();
         readonly List<Primitive> headObstacles=new List<Primitive>();
         readonly MmdHairDefinition data;readonly List<Primitive> colliders=new List<Primitive>();
@@ -69,6 +70,7 @@ namespace MikuPlayerReplacer
         }
         public void Refresh()
         {
+            epoch++;
             foreach(var p in colliders)
             {
                 p.World=p.Bone.localToWorldMatrix*p.Offset;p.Inverse=p.World.inverse;p.Scale=p.World.MultiplyVector(Vector3.right).magnitude;
@@ -153,6 +155,28 @@ namespace MikuPlayerReplacer
                 }
             return false;
         }
+        public Vector3 FilterVelocity(Transform bone,Vector3 velocity)
+        {
+            foreach(var contact in Candidates(bone))
+            {
+                if(contact.Epoch!=epoch)continue;
+                Vector3 normal=contact.Body.World.MultiplyVector(contact.Normal).normalized;
+                float inward=Vector3.Dot(velocity,normal);
+                if(inward<0f)velocity-=normal*inward;
+            }
+            return velocity;
+        }
+        static void PreferredSurface(Primitive p,Vector3 local,Vector3 preferred,out Vector3 normal,out Vector3 surface)
+        {
+            normal=preferred.normalized;
+            if(p.Shape==0||p.Shape==2)
+            {
+                Vector3 center=Vector3.zero;if(p.Shape==2)center.y=Mathf.Clamp(local.y,-p.Size.y*.5f,p.Size.y*.5f);
+                surface=center+normal*p.Size.x;return;
+            }
+            int axis=Mathf.Abs(normal.x)>Mathf.Abs(normal.y)?(Mathf.Abs(normal.x)>Mathf.Abs(normal.z)?0:2):(Mathf.Abs(normal.y)>Mathf.Abs(normal.z)?1:2);
+            float sign=normal[axis]<0?-1f:1f;normal=Vector3.zero;normal[axis]=sign;surface=local;surface[axis]=sign*p.Size[axis];
+        }
         public Vector3 Resolve(Transform bone,Vector3 origin,Vector3 point,float length,Vector3 rest)
         {return ResolveSurface(bone,origin,point,length,rest,Vector3.zero,Vector3.zero,0f);}
         public Vector3 ResolveSurface(Transform bone,Vector3 origin,Vector3 point,float length,Vector3 rest,Vector3 shell0,Vector3 shell1,float padding)
@@ -169,7 +193,12 @@ namespace MikuPlayerReplacer
                 {
                     float f=k*.25f;Vector3 shell=Vector3.Lerp(shell0,shell1,f),sample=Vector3.Lerp(origin,point,f)+shell,normal,surface;
                     float distance=Distance(p,p.Inverse.MultiplyPoint3x4(sample),out normal,out surface)*p.Scale;
-                    if(distance>=radius)continue;
+                    if(distance>=radius-.0005f)continue;
+                    // Deep contacts retain their previous exit side. Tiny body
+                    // movements must not flip a buried sample to the opposite face.
+                    if(candidate.Epoch>=epoch-1 && candidate.Normal.sqrMagnitude>.5f
+                        && distance<-.002f*p.Scale && Vector3.Dot(normal,candidate.Normal)<.25f)
+                        PreferredSurface(p,p.Inverse.MultiplyPoint3x4(sample),candidate.Normal,out normal,out surface);
                     Vector3 worldNormal=p.World.MultiplyVector(normal).normalized;
                     float plane=(Vector3.Dot(p.World.MultiplyPoint3x4(surface)-shell-origin,worldNormal)+radius)/f;
                     float cosine=plane/length;if(cosine>1||cosine< -1)continue;
@@ -178,6 +207,7 @@ namespace MikuPlayerReplacer
                     if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.ProjectOnPlane(rest,worldNormal);
                     if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.Cross(worldNormal,Mathf.Abs(worldNormal.y)<.8f?Vector3.up:Vector3.right);
                     point=origin+length*(worldNormal*cosine+tangent.normalized*Mathf.Sqrt(Mathf.Max(0,1-cosine*cosine)));
+                    candidate.Normal=normal;candidate.Epoch=epoch;
                 }
             }
             return point;

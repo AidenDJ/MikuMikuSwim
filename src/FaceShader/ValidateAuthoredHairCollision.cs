@@ -58,6 +58,40 @@ public static class ValidateAuthoredHairCollision
                 var surface=(Vector3)collisionType.GetMethod("ResolveSurface").Invoke(surfaceCollision,new object[]{bones[1],surfaceOrigin,surfaceEnd,.3f,rest,shell,shell,0f});
                 if(Mathf.Abs(Vector3.Distance(surfaceOrigin,surface)-.3f)>1e-5f)throw new Exception("Surface collision stretches offset hair");
                 if(Vector3.Distance(surface,surfaceEnd)<.0001f)throw new Exception("Hair card offset ignored");
+                bool filteredContact=false;
+                foreach(Vector3 direction in new[]{Vector3.right,Vector3.left,Vector3.up,Vector3.down,Vector3.forward,Vector3.back})
+                {
+                    Vector3 velocity=root.transform.TransformDirection(direction);
+                    var filtered=(Vector3)collisionType.GetMethod("FilterVelocity").Invoke(surfaceCollision,new object[]{bones[1],velocity});
+                    if(filtered.sqrMagnitude>velocity.sqrMagnitude+1e-5f)throw new Exception("Contact filter adds energy");
+                    if(filtered.sqrMagnitude<velocity.sqrMagnitude-.001f)filteredContact=true;
+                }
+                if(!filteredContact)throw new Exception("Inward contact velocity retained");
+                collisionType.GetMethod("Refresh").Invoke(surfaceCollision,null);collisionType.GetMethod("Refresh").Invoke(surfaceCollision,null);
+                Vector3 released=root.transform.TransformDirection(Vector3.right);
+                if(Vector3.Distance(released,(Vector3)collisionType.GetMethod("FilterVelocity").Invoke(surfaceCollision,new object[]{bones[1],released}))>1e-5f)
+                    throw new Exception("Released contact still filters hair velocity");
+                // Repeated gravity contact against a slightly moving body,
+                // including release/history updates, must settle without snapping.
+                var movingCollision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});
+                Vector3 fixedRoot=root.transform.TransformPoint(new Vector3(-.04f,.2f,0));
+                Vector3 movingPoint=fixedRoot+root.transform.TransformDirection(Vector3.down)*.3f,velocityState=Vector3.zero;
+                float peakSettledStep=0f;
+                for(int frame=0;frame<600;frame++)
+                {
+                    bones[0].localPosition=new Vector3(Mathf.Sin(frame*.07f)*.0002f,0,0);
+                    collisionType.GetMethod("Refresh").Invoke(movingCollision,null);
+                    velocityState=velocityState*Mathf.Exp(-6f/60f)+root.transform.TransformDirection(Vector3.down)*(2.35f/60f);
+                    Vector3 predicted=fixedRoot+(movingPoint+velocityState/60f-fixedRoot).normalized*.3f;
+                    Vector3 accepted=(Vector3)resolve.Invoke(movingCollision,new object[]{bones[1],fixedRoot,predicted,.3f,rest});
+                    velocityState=(Vector3)collisionType.GetMethod("FilterVelocity").Invoke(movingCollision,new object[]{bones[1],velocityState});
+                    velocityState=Vector3.ProjectOnPlane(velocityState,(accepted-fixedRoot).normalized);
+                    if(frame>=480)peakSettledStep=Mathf.Max(peakSettledStep,Vector3.Distance(movingPoint,accepted));
+                    if(float.IsNaN(accepted.x)||Mathf.Abs(Vector3.Distance(fixedRoot,accepted)-.3f)>1e-5f)throw new Exception("Moving collision broke the strand");
+                    movingPoint=accepted;
+                }
+                if(peakSettledStep>.005f)throw new Exception("Repeated contact chatters: "+peakSettledStep);
+                Debug.Log("HAIR_MOVING_CONTACT_PASS shape="+shape+" pitch="+pitch+" frames=600 settledStep="+peakSettledStep);
                 UnityEngine.Object.DestroyImmediate(root);
                 Debug.Log("AUTHORED_HAIR_CONTACT_PASS shape="+shape+" pitch="+pitch+" length=fixed mask=honored fringe=protected frames=100");
             }
@@ -76,6 +110,16 @@ public static class ValidateAuthoredHairCollision
             var seamPlan=seamGeometry.GetMethod("Build").Invoke(null,new object[]{seamMesh,Enumerable.Repeat(true,80).ToArray(),new Vector3(0,1.4f,0)});
             if(((Vector3[])seamPlan.GetType().GetField("Roots").GetValue(seamPlan)).Length!=1)throw new Exception("Material seam splits a continuous hair strand");
             Debug.Log("HAIR_MATERIAL_SEAM_PASS strips=2 bundles=1");
+            // A lower card has a gap, but starts beside the upper strand. Its
+            // anchor must remain the high root, rather than averaging downward.
+            for(int i=40;i<80;i++)seamVertices[i]+=new Vector3(0,-.04f,0);
+            var islandPlan=seamGeometry.GetMethod("Build").Invoke(null,new object[]{seamMesh,Enumerable.Repeat(true,80).ToArray(),new Vector3(0,1.4f,0)});
+            var islandRoots=(Vector3[])islandPlan.GetType().GetField("Roots").GetValue(islandPlan);
+            if(islandRoots.Length!=1||islandRoots[0].y<1.15f)throw new Exception("Lower hair island anchored to head or moved the root");
+            for(int i=40;i<80;i++)seamVertices[i]+=new Vector3(.5f,0,0);
+            var separatePlan=seamGeometry.GetMethod("Build").Invoke(null,new object[]{seamMesh,Enumerable.Repeat(true,80).ToArray(),new Vector3(0,1.4f,0)});
+            if(((Vector3[])separatePlan.GetType().GetField("Roots").GetValue(separatePlan)).Length!=2)throw new Exception("Unrelated strand incorrectly merged");
+            Debug.Log("HAIR_LOWER_ISLAND_PASS nearby=attached distant=separate root=preserved");
             var reader=asm.GetType("MikuPlayerReplacer.PmxReader");var converter=asm.GetType("MikuPlayerReplacer.PmxConverter");
             string catalog="G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models";
             var paths=Directory.GetFiles(catalog+"/YYB Hatsune Miku_10th new model","*.pmx").ToList();
@@ -138,7 +182,19 @@ public static class ValidateAuthoredHairCollision
                         var plan=geometry.GetMethod("Build").Invoke(null,new object[]{mesh,mask,head.position});
                         int vertices=(int)plan.GetType().GetField("VertexCount").GetValue(plan);var roots=(Vector3[])plan.GetType().GetField("Roots").GetValue(plan);
                         if(vertices>0 && roots.Length>0 && roots.Length<=16)checkedLong=true;
+                        if((Path.GetFileName(path).Contains("拟花")||Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku") && roots.Length!=2)
+                            throw new Exception("Reported twintail islands still have separate root chains: "+roots.Length);
                         Debug.Log("GEOMETRIC_HAIR_ROUTE "+Path.GetFileName(path)+" inferredBones="+inferred+" explicitLong="+explicitLong+" bundles="+roots.Length+" vertices="+vertices);
+                        if(Path.GetFileName(path)=="model.pmx"||Path.GetFileName(path).Contains("拟花"))
+                        {
+                            int[] groups=(int[])plan.GetType().GetField("VertexGroup").GetValue(plan);Vector3[] positions=(Vector3[])mesh.GetType().GetField("Vertices").GetValue(mesh);
+                            for(int group=0;group<roots.Length;group++)
+                            {
+                                int size=0;Bounds bounds=new Bounds(roots[group],Vector3.zero);
+                                for(int v=0;v<groups.Length;v++)if(groups[v]==group){bounds.Encapsulate(positions[v]);size++;}
+                                Debug.Log("HAIR_BUNDLE_ATTACHMENT group="+group+" root="+roots[group]+" size="+size+" bounds="+bounds);
+                            }
+                        }
                     }
                     if((Path.GetFileName(path).Contains("拟花")||Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku")&&!checkedLong)
                         throw new Exception("Reported model has no usable long-hair fallback");
