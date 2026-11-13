@@ -69,6 +69,24 @@ public static class ValidateLoadingPhysics
             if(after>=before*.5f)throw new Exception("Mirrored curl remains a second stable solution: "+before+" -> "+after);
             Debug.Log("SIGNED_CURL_RECOVERY_PASS squaredError="+before+" -> "+after);
             UnityEngine.Object.DestroyImmediate(curlRoot);
+            var flowRoot=new GameObject("flow-response");
+            var line=Enumerable.Range(0,9).Select(i=>new Vector3(i*.1f,0,0)).ToArray();
+            var states=new Vector3[2][];float separation=0;
+            for(int strand=0;strand<2;strand++)
+            {
+                var pos=(Vector3[])line.Clone();var prev=(Vector3[])line.Clone();var vel=new Vector3[line.Length];
+                for(int frame=0;frame<180;frame++)
+                {
+                    hair.GetMethod("IntegrateWithFlow").Invoke(null,new object[]{pos,prev,vel,line,Enumerable.Repeat(.1f,8).ToArray(),flowRoot.transform,1f/60,1f/60,5f,.45f,6f,10f,8f,false,0f,false,.03f,strand*2f,frame/60f,1f});
+                    if(frame==0 && vel[8].y>-.00005f)throw new Exception("Gravity was removed from force velocity");
+                    for(int j=1;j<pos.Length;j++)prev[j]=pos[j]-vel[j]; // production post-projection history
+                }
+                states[strand]=pos;
+            }
+            separation=Vector3.Distance(states[0][8],states[1][8]);
+            if(separation<.005f || states[0][8].y>-.005f)throw new Exception("Hair lost independent current or gravity response: "+separation);
+            Debug.Log("HAIR_FORCE_HISTORY_PASS tipY="+states[0][8].y+" strandSeparation="+separation);
+            UnityEngine.Object.DestroyImmediate(flowRoot);
             var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
             var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
             foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))

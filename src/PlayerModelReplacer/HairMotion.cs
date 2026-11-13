@@ -10,6 +10,10 @@ namespace MikuPlayerReplacer
         public static void Integrate(Vector3[] p,Vector3[] previous,Vector3[] velocity,Vector3[] rest,float[] lengths,
             Transform root,float dt,float lastStep,float stiffness,float wetGravity,float dryGravity,
             float wetDrag,float dryDrag,bool surface,float waterY,bool dry)
+        {IntegrateWithFlow(p,previous,velocity,rest,lengths,root,dt,lastStep,stiffness,wetGravity,dryGravity,wetDrag,dryDrag,surface,waterY,dry,0f,0f,0f,1f);}
+        public static void IntegrateWithFlow(Vector3[] p,Vector3[] previous,Vector3[] velocity,Vector3[] rest,float[] lengths,
+            Transform root,float dt,float lastStep,float stiffness,float wetGravity,float dryGravity,
+            float wetDrag,float dryDrag,bool surface,float waterY,bool dry,float flow,float phase,float time,float gravityScale)
         {
             float ratio=lastStep>0?Mathf.Clamp(dt/lastStep,.25f,4f):1;
             for(int i=1;i<p.Length;i++)
@@ -17,8 +21,15 @@ namespace MikuPlayerReplacer
                 var current=p[i];float air=dry?1:surface?Mathf.Clamp01((current.y-waterY+.05f)/.1f):0;
                 var v=(current-previous[i])*ratio*Mathf.Exp(-Mathf.Lerp(wetDrag,dryDrag,air)*dt);
                 v=Vector3.ClampMagnitude(v,2*dt);
-                previous[i]=current;velocity[i]=v;
-                p[i]=current+v+Vector3.down*(Mathf.Lerp(wetGravity,dryGravity,air)*dt*dt);
+                float depth=(float)i/(p.Length-1);
+                float wave=time*1.2f+phase-depth*2f;
+                Vector3 waterForce=new Vector3(Mathf.Sin(wave),.25f*Mathf.Sin(wave*.7f),.7f*Mathf.Cos(wave*.9f))
+                    *(flow*10f*depth*depth*(1-air));
+                Vector3 displacement=v+(waterForce+Vector3.down*(Mathf.Lerp(wetGravity,dryGravity,air)*gravityScale))*dt*dt;
+                previous[i]=current;
+                // The caller removes positional constraint energy. Include the
+                // external forces here, otherwise it also erases gravity/current.
+                velocity[i]=displacement;p[i]=current+displacement;
             }
             p[0]=root.TransformPoint(rest[0]);
             float compliance=1f/(Mathf.Max(.01f,stiffness)*20000f*dt*dt);
@@ -32,7 +43,7 @@ namespace MikuPlayerReplacer
                     Vector3 wanted=root.TransformVector(rest[i]-(rest[i-1]+rest[i+1])*.5f);
                     Vector3 error=p[i]-(p[i-1]+p[i+1])*.5f-wanted;
                     float left=i==1?0:1;
-                    Vector3 correction=error/(1.25f+.25f*left+compliance);
+                    Vector3 correction=error/(1.25f+.25f*left+compliance*(1f+12f*Mathf.Pow((float)i/(p.Length-1),2f)));
                     p[i]-=correction;p[i-1]+=correction*(.5f*left);p[i+1]+=correction*.5f;
                 }
                 for(int i=1;i<p.Length;i++)

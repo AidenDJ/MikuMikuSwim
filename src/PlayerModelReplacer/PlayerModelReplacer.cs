@@ -14469,7 +14469,7 @@ namespace MikuPlayerReplacer
                     // impulse. Carry both Verlet states through the same rigid
                     // transform so the hair follows without injected velocity.
                     Quaternion turn = ch.Root.rotation * Quaternion.Inverse(ch.LastRootRotation);
-                    float carry=cinematic?1f:.88f;
+                    float carry=cinematic?1f:ch.Light?.88f:.65f;
                     HairMotion.Transport(ch.Points,ch.Prev,ch.Vel,ch.LastRoot,rootNow,turn,carry);
                     Quaternion carried=Quaternion.Slerp(Quaternion.identity,turn,carry);
                     ch.SheetFrame = carried * ch.SheetFrame;
@@ -14543,8 +14543,9 @@ namespace MikuPlayerReplacer
                 float dampScale = ch.DampingScale * dt;
                 float phase = ch.FlowPhase;
                 if(ch.Hair)
-                    HairMotion.Integrate(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root,dt,ch.HairStep,
-                        bendK,waterGravity,chainAirGravity,waterDamp,chainAirDamp,surfaceOn,waterY,dryAll);
+                    HairMotion.IntegrateWithFlow(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root,dt,ch.HairStep,
+                        bendK,waterGravity,chainAirGravity,waterDamp,chainAirDamp,surfaceOn,waterY,dryAll,
+                        _hairFlow.Value*ch.FlowScale*sway,ch.FlowPhase,t,ch.GravityScale*sway);
                 else for (int i = 1; i < joints; i++)
                 {
                     float w = (float)i / (joints - 1);
@@ -14803,9 +14804,10 @@ namespace MikuPlayerReplacer
                         float dy = p.y - ry;
                         float dz = p.z - rz;
                         float mag2 = dx * dx + dy * dy + dz * dz;
-                        if (mag2 > maxLag * maxLag)
+                        float jointLag=ch.Hair?maxLag*((float)i/(joints-1)):maxLag;
+                        if (mag2 > jointLag * jointLag)
                         {
-                            float k = maxLag / (float)Math.Sqrt(mag2);
+                            float k = jointLag / (float)Math.Sqrt(mag2);
                             ch.Points[i] = new Vector3(rx + dx * k, ry + dy * k, rz + dz * k);
                         }
                     }
@@ -18009,9 +18011,6 @@ namespace MikuPlayerReplacer
                         Vector3 anchor = pv.position + Quaternion.Euler(0f, _modelYaw, 0f) * localHead;
                         headSrc = Vector3.Lerp(headSrc, anchor, _faceDetach);
                     }
-                    var eyeCamera=Camera.main;
-                    if(_viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
-                        headSrc=eyeCamera.transform.position-eyeCamera.transform.up*.08f-eyeCamera.transform.forward*.06f;
                     _container.position += headSrc - _headBone.position;
                 }
 
