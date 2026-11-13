@@ -44,9 +44,9 @@ public static class ValidateNativeLightingRender
                     if(lit.r<dark.r+.02f)throw new Exception("Native ambient did not reach "+shader+" in "+path+": "+dark+" -> "+lit);
                     if(Math.Abs(lit.a-1)>.02f)throw new Exception("Opaque native shader output alpha is "+lit.a);
                     Debug.Log("NATIVE_LIGHT_RENDER_PASS "+shader+" "+path+" dark="+dark+" lit="+lit);
-                    if(shader=="MMS/NativePBR"&&path==RenderingPath.DeferredShading)
+                    if((shader=="MMS/NativePBR"||shader=="VRM/MToon")&&path==RenderingPath.DeferredShading)
                     {
-                        if(material.FindPass("DEFERRED")<0)throw new Exception("Native PBR deferred pass missing");
+                        if(material.FindPass(shader=="VRM/MToon"?"MMS_DEFERRED":"DEFERRED")<0)throw new Exception("Native opaque deferred pass missing: "+shader);
                         var buffer=new RenderTexture(32,32,0,RenderTextureFormat.ARGB32);
                         var command=new CommandBuffer();command.Blit(BuiltinRenderTextureType.GBuffer2,buffer);
                         camera.AddCommandBuffer(CameraEvent.AfterGBuffer,command);
@@ -54,7 +54,7 @@ public static class ValidateNativeLightingRender
                         {
                             Color normal=Read(camera,buffer);
                             if(normal.r<.2f||normal.r>.8f||normal.g<.2f||normal.g>.8f)throw new Exception("Native opaque surface missing from G-buffer: "+normal);
-                            Debug.Log("NATIVE_PBR_GBUFFER_PASS normal="+normal);
+                            Debug.Log("NATIVE_PBR_GBUFFER_PASS shader="+shader+" normal="+normal);
                         }
                         finally{camera.RemoveCommandBuffer(CameraEvent.AfterGBuffer,command);command.Dispose();buffer.Release();UnityEngine.Object.DestroyImmediate(buffer);}
                     }
@@ -90,6 +90,17 @@ public static class ValidateNativeLightingRender
                         }
                     }
                     finally{RenderSettings.defaultReflectionMode=reflectionMode;RenderSettings.customReflection=reflection;UnityEngine.Object.DestroyImmediate(black);UnityEngine.Object.DestroyImmediate(environment);UnityEngine.Object.DestroyImmediate(neighbour);UnityEngine.Object.DestroyImmediate(neighbourMaterial);}
+                }
+                if(shader=="VRM/MToon")
+                {
+                    sh=new Vector4[9];type.GetMethod("Apply").Invoke(component,null);
+                    var lightGo=new GameObject("MtoonDeferredLight");var light=lightGo.AddComponent<Light>();light.type=LightType.Point;light.range=10;light.intensity=3;lightGo.transform.position=new Vector3(0,0,-2);
+                    try
+                    {
+                        foreach(var path in new[]{RenderingPath.Forward,RenderingPath.DeferredShading})
+                        {camera.renderingPath=path;light.enabled=false;Color dark=Read(camera,target);light.enabled=true;Color lit=Read(camera,target);if(lit.r<dark.r+.02f)throw new Exception("MToon dynamic light missing in "+path);Debug.Log("MTOON_DYNAMIC_LIGHT_PASS "+path+" dark="+dark+" lit="+lit);}
+                    }
+                    finally{UnityEngine.Object.DestroyImmediate(lightGo);}
                 }
             }
             finally

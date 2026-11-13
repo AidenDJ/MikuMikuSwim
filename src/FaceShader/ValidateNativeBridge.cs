@@ -22,10 +22,13 @@ public static class ValidateNativeBridge
                 {string file=Path.Combine(folder,name);if(File.Exists(file))return Assembly.LoadFile(file);}return null;
             };
             var assembly=Assembly.LoadFile(Path.Combine(root,"build/adaptive-ik/PlayerModelReplacer.dll"));
+            ValidateHeldArmPole.Validate(assembly);
             var loader=assembly.GetType("MikuPlayerReplacer.NativeVrmLoader",true);
             loader.GetField("Log").SetValue(null,(Action<string>)(message=>Debug.Log(message)));
             var bindingType=assembly.GetType("MikuPlayerReplacer.NativeVrmBinding",true);
             if((int)loader.GetMethod("TextureLimit").Invoke(null,new object[]{700UL*1024*1024})!=512)throw new Exception("Low-memory texture limit not selected");
+            if((int)loader.GetMethod("NormalTextureLimit").Invoke(null,new object[]{700UL*1024*1024})!=1024
+                ||(int)loader.GetMethod("NormalTextureLimit").Invoke(null,new object[]{128UL*1024*1024})!=512)throw new Exception("Normal-map low-memory policy invalid");
             using(var arrays=new UniGLTF.NativeArrayManager())
             {
                 var a=arrays.GetZeroArray<Vector3>(100);var b=arrays.GetZeroArray<Vector3>(100);
@@ -53,9 +56,10 @@ public static class ValidateNativeBridge
                 ValidateNativeLighting(assembly,instance.Materials);
                 ValidateNativeLightingRender.Validate(assembly,instance.Materials);
                 ValidateNativeNormals.Validate(instance.Materials);
-                if(textures.Any(t=>t.isReadable||t.width>2048||t.height>2048))throw new Exception("Native texture budget/readability regression");
+                var normalTextures=new HashSet<Texture>(instance.Materials.Where(m=>m.HasProperty("_BumpMap")).Select(m=>m.GetTexture("_BumpMap")).Where(t=>t!=null));
+                if(textures.Any(t=>t.isReadable||t.width>(normalTextures.Contains(t)?4096:2048)||t.height>(normalTextures.Contains(t)?4096:2048)))throw new Exception("Native texture budget/readability regression");
                 long textureBytes=textures.Sum(t=>UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(t));
-                Debug.Log("NATIVE_TEXTURE_MEMORY "+Path.GetFileName(path)+" count="+textures.Length+" residentBytes="+textureBytes+" maxSize=2048 cpuCopies=0");
+                Debug.Log("NATIVE_TEXTURE_MEMORY "+Path.GetFileName(path)+" count="+textures.Length+" residentBytes="+textureBytes+" maxColor=2048 maxNormal=4096 cpuCopies=0");
                 var originalMeshes=instance.SkinnedMeshRenderers.Select(r=>r.sharedMesh).ToArray();
                 var clone=UnityEngine.Object.Instantiate(instance.gameObject);
                 var originalsByPath=new Transform[((int[][])asset.GetType().GetField("BonePaths").GetValue(asset)).Length];

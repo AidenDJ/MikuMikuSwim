@@ -76,3 +76,61 @@ replace(assets / 'UniGLTF/Runtime/UniGLTF/IO/GltfData.cs',
         ': (vertexAccessor.sparse == null || vertexAccessor.sparse.count == 0\n'
         '                    ? NativeArrayManager.GetZeroArray<T>(vertexAccessor.count)\n'
         '                    : NativeArrayManager.CreateNativeArray<T>(vertexAccessor.count))')
+
+# Carry texture purpose to the decoder so normal detail has its own bounded
+# resolution budget, instead of silently using the color-map limit.
+replace(assets / 'VRMShaders/GLTF/IO/Runtime/Texture/Importer/DeserializingTextureInfo.cs',
+        'public byte[] ImageData { get; }',
+        'public byte[] ImageData { get; }\n        public bool IsNormalMap { get; set; }')
+factory=assets / 'VRMShaders/GLTF/IO/Runtime/Texture/Importer/TextureFactory.cs'
+source=factory.read_text(encoding='utf-8-sig')
+before,marker,tail=source.partition('case TextureImportTypes.NormalMap:')
+normal,following,after=tail.partition('case TextureImportTypes.StandardMap:')
+if not marker or not following:
+    raise RuntimeError('Normal texture import branch unavailable')
+if 'IsNormalMap = true' not in normal:
+    old='ColorSpace.Linear, texDesc.Sampler),'
+    if old not in normal:
+        raise RuntimeError('Normal texture decoder call unavailable')
+    normal=normal.replace(old,'ColorSpace.Linear, texDesc.Sampler) { IsNormalMap = true },',1)
+    factory.write_text(before+marker+normal+following+after,encoding='utf-8')
+
+# Keep opaque MToon surfaces in the game's depth/G-buffer composition, retaining
+# the original toon/rim/matcap/outline color computation.
+shader_dir=assets / 'VRMShaders/VRM/MToon/MToon/Resources/Shaders'
+import shutil
+shutil.copyfile(Path(__file__).resolve().parents[1] / 'src/FaceShader/MToonDeferred.cginc', shader_dir / 'MToonDeferred.cginc')
+shader=shader_dir / 'MToon.shader'
+source=shader.read_text(encoding='utf-8-sig')
+if 'Name "MMS_DEFERRED"' not in source:
+    passes=[]
+    for outline in (False, True):
+        name='MMS_DEFERRED_OUTLINE' if outline else 'MMS_DEFERRED'
+        vertex='vert_forward_base_outline' if outline else 'vert_forward_base'
+        cull='_OutlineCullMode' if outline else '_CullMode'
+        extra=('#pragma multi_compile _ MTOON_OUTLINE_WIDTH_WORLD MTOON_OUTLINE_WIDTH_SCREEN\n'
+               '#pragma multi_compile _ MTOON_OUTLINE_COLOR_FIXED MTOON_OUTLINE_COLOR_MIXED\n'
+               '#define MTOON_CLIP_IF_OUTLINE_IS_NONE\n') if outline else ''
+        passes.append(f'''
+        Pass
+        {{
+            Name "{name}"
+            Tags {{ "LightMode" = "Deferred" }}
+            Cull [{cull}]
+            ZWrite On ZTest LEqual Blend One Zero
+            {'Offset 1, 1' if outline else ''}
+            CGPROGRAM
+            #pragma target 3.0
+            #pragma exclude_renderers nomrt
+            #pragma vertex {vertex}
+            #pragma fragment frag_mms_deferred
+            #pragma multi_compile _ _NORMALMAP
+            #pragma multi_compile _ _ALPHATEST_ON _ALPHABLEND_ON
+            #pragma multi_compile_prepassfinal
+            {extra}
+            #include "./MToonDeferred.cginc"
+            ENDCG
+        }}
+''')
+    source=source.replace('        // Forward Base\n',''.join(passes)+'\n        // Forward Base\n',1)
+    shader.write_text(source,encoding='utf-8')

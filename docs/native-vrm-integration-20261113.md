@@ -104,3 +104,11 @@ The regression now checks actual G-buffer pixel differences, not just texture bi
 Log: `build/native-vrm-project/native-normal-keywords-release.log` (`NATIVE_BRIDGE_ALL_PASS`). Actual game lighting remains subject to user confirmation. No original VRM textures or authored normal strength values were modified.
 
 Current replacement package: MMS-NativeVRM-normal-keywords-fix.zip.
+
+## Subsequent quality, opacity and load changes
+
+The subsequent implementation separates normal-map resolution from color maps, bounds total normal storage by the model's available-memory budget, and preserves normal sampling with per-texture anisotropy. Equivalent effective resolutions reuse one cache across memory-budget changes. Shader prewarming is restricted to the selected model's actual feature combinations and uses the import scheduling budget.
+
+Opaque/cutout MToon now writes deferred depth/G-buffers, retains native ambient/rim/matcap/emission/outline calculations, and receives local deferred diffuse lighting. Transparent materials retain their original forward path. Both dynamic-light paths, G-buffer normals and outline coverage have explicit tests. Downward held-arm reach no longer receives the headward-swimming elbow restriction.
+
+See `docs/vrm-quality-opacity-ik-20261113.md` for validation and practical limits. Latest package: `MMS-VRM-quality-opacity-ik-fix.zip`.

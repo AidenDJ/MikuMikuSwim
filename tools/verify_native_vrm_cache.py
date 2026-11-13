@@ -5,6 +5,7 @@ import mmap
 import os
 from pathlib import Path
 import struct
+import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,19 +41,25 @@ def accessor(doc, index, binary, start):
     return result
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8')
     fixtures=json.loads((ROOT/'build/native-vrm-support/model-fixtures.json').read_text(encoding='utf-8-sig'))
     passed=0
     for fixture in fixtures:
         source=Path(fixture['path'])
         candidates=[]
-        for limit in [2048,1024,512]:
-            key=f"{source}|{fixture['length']}|{fixture['ticks']}|{limit}|v2"
-            cached=CACHE/(hashlib.sha256(key.encode()).hexdigest().upper()+'.vrm')
-            if cached.exists():candidates.append(cached)
+        for limit in [256,512,1024,2048,4096,8192]:
+            prefix=f"{source}|{fixture['length']}|{fixture['ticks']}|{limit}"
+            keys=[prefix+'|v2']
+            for normal in [256,512,1024,2048,4096,8192]:
+                keys.append(f'{prefix}|{normal}|v4')
+                keys.extend(f'{prefix}|{normal}|{budget*1048576}|v3' for budget in range(64,769,64))
+            for key in keys:
+                cached=CACHE/(hashlib.sha256(key.encode()).hexdigest().upper()+'.vrm')
+                if cached.exists():candidates.append(cached)
         if not candidates:
             print('CACHE_NOT_READY',source.name)
             continue
-        cached=candidates[0]
+        cached=max(candidates,key=lambda p:p.stat().st_mtime_ns)
         with source.open('rb') as original,cached.open('rb') as compact:
             a,ao=header(original); b,bo=header(compact)
             for field in ['nodes','skins','meshes','materials','extensions','animations']:

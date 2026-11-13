@@ -3501,6 +3501,8 @@ namespace MikuPlayerReplacer
                 "Uniform scale of the Miku model relative to the player skeleton.");
             NativeVrmLoader.MaxTextureSize=Mathf.Clamp(Config.Bind("Model","VrmMaxTextureSize",2048,
                 "Maximum native VRM texture dimension (256-8192). Lower values reduce texture memory. Takes effect for newly loaded models after restarting.").Value,256,8192);
+            NativeVrmLoader.MaxNormalTextureSize=Mathf.Clamp(Config.Bind("Model","VrmMaxNormalTextureSize",4096,
+                "Maximum native VRM normal-map dimension. A separate model-wide memory budget can reduce it. Restart to reload textures.").Value,256,8192);
             _activeModel = Config.Bind("Model", "ActiveModel", "",
                 "Model to wear, as listed in the PDA page. A folder name selects " +
                 "that folder's default PMX (model.pmx if present, otherwise the " +

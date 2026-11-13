@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -248,7 +248,7 @@ namespace MikuPlayerReplacer
                     if (!AdaptiveFinite(constrained) || Vector3.Dot(constrained, rotated) < .49f
                         || Mathf.Abs(Vector3.Dot(constrained, rotation * target.normalized)) > .001f)
                         throw new InvalidOperationException("AdaptiveIK inverted elbow constraint failed");
-                    if (Mathf.Abs(Vector3.Dot(target.normalized, Vector3.up)) > .65f)
+                    if (Vector3.Dot(target.normalized, Vector3.up) > .65f)
                     {
                         Vector3 ventral = Vector3.ProjectOnPlane(rotation * Vector3.forward, rotation * target.normalized);
                         if (Vector3.Dot(constrained, ventral) < -.001f)
@@ -596,42 +596,11 @@ namespace MikuPlayerReplacer
         }
 
         private static Vector3 AnatomicalElbowPole(int side, Vector3 direction, Quaternion torso)
-        {
-            Vector3 outward = torso * (side == 0 ? Vector3.left : Vector3.right);
-            Vector3 down = torso * Vector3.down;
-            // With arms reaching along the body toward the head (prone swim),
-            // "toward hips" projects away. Chest-front keeps the elbow on the
-            // ventral side instead of leaving its up/down choice ambiguous.
-            Vector3 front = torso * Vector3.forward;
-            Vector3 pole = Vector3.ProjectOnPlane(outward * .7f + down * .55f + front * .45f, direction);
-            if (Mathf.Abs(Vector3.Dot(direction, torso * Vector3.up)) > .65f)
-            {
-                Vector3 ventral = Vector3.ProjectOnPlane(front, direction);
-                float ventralLength = ventral.sqrMagnitude;
-                if (ventralLength > 1e-8f && Vector3.Dot(pole, ventral) < 0f)
-                {
-                    pole -= ventral * (Vector3.Dot(pole, ventral) / ventralLength);
-                    pole += ventral.normalized * .2f;
-                }
-            }
-            if (pole.sqrMagnitude < 1e-6f) pole = Vector3.ProjectOnPlane(outward, direction);
-            if (pole.sqrMagnitude < 1e-6f) pole = Vector3.ProjectOnPlane(down, direction);
-            return pole.normalized;
-        }
+        { return HeldArmPole.Anatomical(side,direction,torso); }
 
         private static Vector3 ConstrainBodyElbowPole(int side, Vector3 candidate,
             Vector3 direction, Quaternion torso)
-        {
-            Vector3 safe = AnatomicalElbowPole(side, direction, torso);
-            Vector3 limited = ConstrainElbowPole(candidate, safe, direction);
-            if (Mathf.Abs(Vector3.Dot(direction, torso * Vector3.up)) > .65f)
-            {
-                Vector3 ventral = Vector3.ProjectOnPlane(torso * Vector3.forward, direction);
-                if (ventral.sqrMagnitude > 1e-8f && Vector3.Dot(limited, ventral) < 0f)
-                    return safe;
-            }
-            return limited;
-        }
+        { return HeldArmPole.Constrain(side,candidate,direction,torso); }
 
         private float BodyPoseTransitionProgress()
         {

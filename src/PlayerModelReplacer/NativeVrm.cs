@@ -72,6 +72,15 @@ namespace MikuPlayerReplacer
     {
         public static Action<string> Log;
         public static int MaxTextureSize=2048;
+        public static int MaxNormalTextureSize=4096;
+        public static int NormalTextureLimit(ulong available)
+        {
+            int limit=Mathf.Clamp(MaxNormalTextureSize,256,8192);
+            if(available<384UL*1024*1024)return Math.Min(limit,512);
+            if(available<768UL*1024*1024)return Math.Min(limit,1024);
+            if(available<2UL*1024*1024*1024)return Math.Min(limit,2048);
+            return limit;
+        }
         public static int TextureLimit(ulong available)
         {
             int limit=Mathf.Clamp(MaxTextureSize,256,8192);
@@ -85,6 +94,7 @@ namespace MikuPlayerReplacer
         private static readonly Dictionary<string,Shader> Shaders=new Dictionary<string,Shader>();
         private static AssetBundle _shaderBundle;
         private static readonly SemaphoreSlim ImportGate=new SemaphoreSlim(1,1);
+        private static readonly HashSet<string> WarmedVariants=new HashSet<string>();
         public static bool Owns(Mesh mesh){return mesh!=null&&(InstanceMeshes.Contains(mesh)||Assets.Any(a=>a.Meshes.Contains(mesh)));}
         public static void RegisterMesh(Mesh mesh){if(mesh!=null)InstanceMeshes.Add(mesh);}
         public static void ForgetMesh(Mesh mesh){InstanceMeshes.Remove(mesh);}
@@ -124,7 +134,8 @@ namespace MikuPlayerReplacer
                 if(!shader.isSupported)continue;
                 shader.hideFlags=HideFlags.DontUnloadUnusedAsset;Shaders[shader.name]=shader;
             }
-            foreach(var collection in _shaderBundle.LoadAllAssets<ShaderVariantCollection>())collection.WarmUp();
+            // Collections retain player variants in the bundle. Warm only the
+            // selected model's variants below, not every model/feature at once.
             // Built-in shaders are dependency objects, not named Shader assets.
             // Explicit material carriers provide their exact bundled references.
             foreach(var carrier in _shaderBundle.LoadAllAssets<Material>())
@@ -138,6 +149,24 @@ namespace MikuPlayerReplacer
 
         internal static Shader GetShader(string name)
         {LoadShaders();Shader shader;if(!Shaders.TryGetValue(name,out shader))throw new NotSupportedException("Bundled shader unavailable: "+name);return shader;}
+
+        private static async Task WarmMaterials(IReadOnlyList<Material> materials,IAwaitCaller caller,Action guard)
+        {
+            foreach(var material in materials)
+            {
+                string key=material.shader.name+"|"+string.Join(" ",material.shaderKeywords.OrderBy(k=>k).ToArray());
+                if(WarmedVariants.Contains(key))continue;guard();
+                var variants=new ShaderVariantCollection();
+                try
+                {
+                    foreach(var pass in new[]{PassType.ForwardBase,PassType.ForwardAdd,PassType.Deferred,PassType.ShadowCaster})
+                        try{variants.Add(new ShaderVariantCollection.ShaderVariant(material.shader,pass,material.shaderKeywords));}catch(ArgumentException){}
+                    variants.WarmUp();WarmedVariants.Add(key);
+                }
+                finally{if(Application.isPlaying)UnityEngine.Object.Destroy(variants);else UnityEngine.Object.DestroyImmediate(variants);}
+                await caller.NextFrame();
+            }
+        }
 
         public static Task<ModelData> LoadAsync(string path,string modelName,bool incremental)
         {return LoadCore(path,modelName,incremental,null);}
@@ -153,11 +182,14 @@ namespace MikuPlayerReplacer
                 Action guard=()=>{if(current!=null&&!current())throw new OperationCanceledException("VRM preview superseded");NativeMemoryBudget.Require(16L*1024*1024);};
                 guard();LoadShaders();
                 int textureLimit=TextureLimit(NativeMemoryBudget.AvailableCommit());
+                int normalLimit=NormalTextureLimit(NativeMemoryBudget.AvailableCommit());
+                long normalBudget=(long)Math.Min(768UL*1024*1024,Math.Max(64UL*1024*1024,NativeMemoryBudget.AvailableCommit()/3/(64UL*1024*1024)*(64UL*1024*1024)));
                 string cache=Path.Combine(Path.GetTempPath(),"MMS-NativeVRM");
-                string prepared=incremental?await Task.Run(()=>NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current))
-                    :NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current);
+                string prepared=incremental?await Task.Run(()=>NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current,normalLimit,normalBudget))
+                    :NativeVrmPreprocessor.Prepare(path,cache,textureLimit,current,normalLimit,normalBudget);
                 guard();NativeMemoryBudget.Require(32L*1024*1024+new FileInfo(prepared).Length*2);
                 if(Log!=null)Log("VRM native buffer: "+new FileInfo(path).Length/1048576+" -> "+new FileInfo(prepared).Length/1048576+" MB");
+                if(Log!=null)Log("VRM texture limits: color="+textureLimit+" normalMaximum="+normalLimit+" normalBudgetMB="+normalBudget/1048576);
                 preparedMs=timing.ElapsedMilliseconds;
                 // Disk I/O can run on a worker. Parsing also creates Unity native
                 // buffers, so return to the Unity context before allocating them.
@@ -192,11 +224,15 @@ namespace MikuPlayerReplacer
                     ValidateOpaqueState(material);
                     material.hideFlags=HideFlags.DontUnloadUnusedAsset;
                 }
+                await WarmMaterials(instance.Materials,incremental?(IAwaitCaller)budget:new ImmediateCaller(),guard);
                 foreach(var texture in instance.Textures)texture.hideFlags=HideFlags.DontUnloadUnusedAsset;
                 // Converted packed maps are also GPU-only after import. Native
                 // map conversion reads through Graphics.Blit, never GetPixels.
                 foreach(var texture in instance.Textures.OfType<Texture2D>())
                     if(texture.isReadable)texture.Apply(false,true);
+                if(Log!=null)foreach(var material in instance.Materials)
+                    if(material.HasProperty("_BumpMap")&&material.GetTexture("_BumpMap")!=null)
+                    {var normal=material.GetTexture("_BumpMap");Log("VRM normal "+material.name+": "+normal.width+"x"+normal.height+" scale="+material.GetFloat("_BumpScale")+" aniso="+normal.anisoLevel+" filtering="+QualitySettings.anisotropicFiltering);}
                 foreach(var mesh in instance.Meshes)mesh.hideFlags=HideFlags.DontUnloadUnusedAsset;
                 var data=Snapshot(instance,modelName);
                 instance.gameObject.SetActive(false);

@@ -18,7 +18,7 @@ namespace MikuPlayerReplacer
                 // The native importer only samples these on the GPU, including
                 // normal and packed PBR conversion. Do not retain decoded CPU data.
                 if(info.ImageData!=null&&!texture.LoadImage(info.ImageData,true))throw new InvalidOperationException("VRM image could not decode");
-                int max=NativeVrmLoader.TextureLimit(NativeMemoryBudget.AvailableCommit());
+                int max=info.IsNormalMap?NativeVrmLoader.NormalTextureLimit(NativeMemoryBudget.AvailableCommit()):NativeVrmLoader.TextureLimit(NativeMemoryBudget.AvailableCommit());
                 if(texture.width>max||texture.height>max)
                 {
                     float scale=(float)max/Mathf.Max(texture.width,texture.height);
@@ -27,6 +27,7 @@ namespace MikuPlayerReplacer
                 }
                 if(texture.isReadable)texture.Apply(info.UseMipmap,true);
                 texture.wrapModeU=info.WrapModeU;texture.wrapModeV=info.WrapModeV;texture.filterMode=info.FilterMode;
+                if(info.IsNormalMap)texture.anisoLevel=8;
                 await caller.NextFrame();return texture;
             }
             catch{Destroy(texture);throw;}

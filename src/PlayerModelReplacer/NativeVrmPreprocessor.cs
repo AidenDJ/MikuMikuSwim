@@ -13,14 +13,27 @@ namespace MikuPlayerReplacer
     // several full-file copies in memory. Output is still a native VRM GLB.
     internal static class NativeVrmPreprocessor
     {
-        public static string Prepare(string path,string cache,int limit,Func<bool> current)
+        public static string Prepare(string path,string cache,int limit,Func<bool> current,int normalLimit=0,long normalBudget=768L*1024*1024)
         {
+            if(normalLimit<=0)normalLimit=limit;
             if(Environment.OSVersion.Platform!=PlatformID.Win32NT)return path;
             Directory.CreateDirectory(cache);
             var file=new FileInfo(path);
+            // Key the cache by the resulting quality, not the changing free-
+            // memory bucket. Equivalent budgets must reuse the same image work.
+            if(current!=null&&!current())throw new OperationCanceledException();
+            using(var header=new BinaryReader(File.OpenRead(path)))
+            {
+                if(header.ReadUInt32()!=0x46546c67||header.ReadUInt32()!=2)throw new InvalidDataException("Invalid VRM GLB");
+                header.ReadUInt32();int count=header.ReadInt32();if(header.ReadUInt32()!=0x4e4f534a)throw new InvalidDataException("VRM JSON chunk missing");
+                var metadata=(Dictionary<string,object>)VrmReader.Json.Parse(Encoding.UTF8.GetString(header.ReadBytes(count)));
+                int normals=NormalImageViews(metadata).Count;
+                if(normals==0)normalLimit=limit;
+                while(normalLimit>256&&(long)normalLimit*normalLimit*normals*16/3>normalBudget)normalLimit=Math.Max(256,normalLimit/2);
+            }
             string key;
             using(var hash=System.Security.Cryptography.SHA256.Create())
-                key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path+"|"+file.Length+"|"+file.LastWriteTimeUtc.Ticks+"|"+limit+"|v2"))).Replace("-","");
+                key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path+"|"+file.Length+"|"+file.LastWriteTimeUtc.Ticks+"|"+limit+"|"+normalLimit+"|v4"))).Replace("-","");
             string output=Path.Combine(cache,key+".vrm");if(File.Exists(output))return output;
             string bin=output+".bin.tmp",temp=output+".tmp";
             try
@@ -35,6 +48,8 @@ namespace MikuPlayerReplacer
                     var buffers=(List<object>)root["buffers"];
                     if(buffers.Count!=1)return path;
                     var views=(List<object>)root["bufferViews"];var imageViews=new HashSet<int>();
+                    var normalViews=NormalImageViews(root);
+                    while(normalLimit>256&&(long)normalLimit*normalLimit*normalViews.Count*16/3>normalBudget)normalLimit=Math.Max(256,normalLimit/2);
                     var replacements=CompactMorphs(root,views,reader,binStart,current);
                     object imageList;if(root.TryGetValue("images",out imageList))foreach(Dictionary<string,object> image in (List<object>)imageList)
                     {
@@ -62,9 +77,10 @@ namespace MikuPlayerReplacer
                                 using(var stream=new MemoryStream(data,false))
                                 using(var image=Image.FromStream(stream,false,false))
                                 {
-                                    if(image.Width>limit||image.Height>limit)
+                                    int imageLimit=normalViews.Contains(i)?normalLimit:limit;
+                                    if(image.Width>imageLimit||image.Height>imageLimit)
                                     {
-                                        double scale=(double)limit/Math.Max(image.Width,image.Height);
+                                        double scale=(double)imageLimit/Math.Max(image.Width,image.Height);
                                         using(var resized=new Bitmap(Math.Max(1,(int)Math.Round(image.Width*scale)),Math.Max(1,(int)Math.Round(image.Height*scale)),PixelFormat.Format32bppArgb))
                                         {
                                             using(var graphics=Graphics.FromImage(resized))
@@ -105,6 +121,26 @@ namespace MikuPlayerReplacer
                 File.Move(temp,output);return output;
             }
             finally{if(File.Exists(bin))File.Delete(bin);if(File.Exists(temp))File.Delete(temp);}
+        }
+        private static HashSet<int> NormalImageViews(Dictionary<string,object> root)
+        {
+            var result=new HashSet<int>();object rawMaterials,rawTextures,rawImages;
+            if(!root.TryGetValue("materials",out rawMaterials)||!root.TryGetValue("textures",out rawTextures)||!root.TryGetValue("images",out rawImages))return result;
+            var textures=(List<object>)rawTextures;var images=(List<object>)rawImages;
+            Action<int> add=index=>
+            {
+                if(index<0||index>=textures.Count)return;object source,view;
+                if(!((Dictionary<string,object>)textures[index]).TryGetValue("source",out source))return;
+                int image=Convert.ToInt32(source);if(image<0||image>=images.Count)return;
+                if(((Dictionary<string,object>)images[image]).TryGetValue("bufferView",out view))result.Add(Convert.ToInt32(view));
+            };
+            foreach(Dictionary<string,object> material in (List<object>)rawMaterials)
+            {object normal,index;if(material.TryGetValue("normalTexture",out normal)&&normal is Dictionary<string,object>&&((Dictionary<string,object>)normal).TryGetValue("index",out index))add(Convert.ToInt32(index));}
+            object extensions,vrm,properties;
+            if(root.TryGetValue("extensions",out extensions)&&((Dictionary<string,object>)extensions).TryGetValue("VRM",out vrm)&&((Dictionary<string,object>)vrm).TryGetValue("materialProperties",out properties))
+                foreach(Dictionary<string,object> material in (List<object>)properties)
+                {object slots,index;if(material.TryGetValue("textureProperties",out slots)&&((Dictionary<string,object>)slots).TryGetValue("_BumpMap",out index))add(Convert.ToInt32(index));}
+            return result;
         }
         private static Dictionary<int,byte[]> CompactMorphs(Dictionary<string,object> root,List<object> views,BinaryReader reader,long binStart,Func<bool> current)
         {
