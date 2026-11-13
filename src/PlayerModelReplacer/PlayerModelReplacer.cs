@@ -10744,6 +10744,11 @@ namespace MikuPlayerReplacer
                 }
                 int[][] allSubIndices = FilterFirstPersonClothing(md);
                 TightenSleeveCuffs(md, bones, boneIndexByName);
+                if(_imported && _data.NativeVrm==null)
+                {
+                    int rim=SleeveRimBinding.Apply(md,_data.Materials,bones,boneIndexByName,_armature);
+                    if(rim>0)Logger.LogInfo("Sleeve wrist-rim binding: "+md.Name+" vertices="+rim);
+                }
 
                 // The twintails get their own renderer so they can stay visible while
                 // the head is hidden in first person, and so only they are re-skinned
@@ -12928,6 +12933,11 @@ namespace MikuPlayerReplacer
             // Every chain kind has its own switch, so the four can be toggled
             // independently: hair, skirt, other garments, hanging accessories.
             ch.Hair = hair;
+            if(hair)
+            {
+                Vector3 source=_armature.InverseTransformPoint(joint[0]);
+                ch.FlowPhase=.4f+source.x*2f+source.z*2f;
+            }
             ch.Clothes = clothes;
             ch.Accessory = !hair && !skirt && !clothes;
             if(_data.VrmSource && hair && ch.Spring!=null && ch.SpringSwingLimit<=0f)
@@ -13785,7 +13795,8 @@ namespace MikuPlayerReplacer
                     if(ch.Shell!=null && boneIndex<ch.Shell.Length)
                         rest+=(ch.Root.rotation*ch.RestRootInverse*ch.RestRotWorld[boneIndex])*ch.Shell[boneIndex];
                     Vector3 allowance=PushSampleOutOfBody(ch,i,boneIndex,pad,rest)-rest;
-                    sample=HairMotion.Contact(ch.Points[i]+shell,sample,allowance);
+                    float scalp=Mathf.Clamp01(1f-Vector3.Distance(ch.Points[0],rest)/.16f);
+                    sample=HairMotion.Contact(ch.Points[i]+shell,sample,allowance*scalp);
                 }
                 ch.Points[i] = sample - shell;
             }
@@ -13796,12 +13807,12 @@ namespace MikuPlayerReplacer
             // why the thighs still showed through the hem when the player ran.
             // Sample each segment at two intermediate positions and push those
             // samples too, spreading the correction over the two end joints.
-            if (!ch.Cloth)
+            if (!ch.Cloth && !ch.Hair)
             {
                 return;
             }
             int bones = ch.Bones != null ? ch.Bones.Length : 0;
-            for (int i = 1; i + 1 < joints; i++)
+            for (int i = ch.Hair?0:1; i + 1 < joints; i++)
             {
                 int b0 = bones > 0 ? Mathf.Min(i, bones - 1) : 0;
                 int b1 = bones > 0 ? Mathf.Min(i + 1, bones - 1) : 0;
@@ -13819,6 +13830,20 @@ namespace MikuPlayerReplacer
                     int nearBone = f < 0.5f ? b0 : b1;
                     Vector3 pushed = PushSampleOutOfBody(ch, near, nearBone, pad,
                         line + shell);
+                    if(ch.Hair)
+                    {
+                        Vector3 rest=ch.Root.TransformPoint(Vector3.Lerp(ch.RestLocal[i],ch.RestLocal[i+1],f));
+                        Vector3 originalShell=Vector3.zero;
+                        if(ch.Shell!=null && b1<ch.Shell.Length)
+                        {
+                            Quaternion frame=ch.Root.rotation*ch.RestRootInverse;
+                            originalShell=Vector3.Lerp(frame*ch.RestRotWorld[b0]*ch.Shell[b0],frame*ch.RestRotWorld[b1]*ch.Shell[b1],f);
+                        }
+                        rest+=originalShell;
+                        Vector3 allowance=PushSampleOutOfBody(ch,near,nearBone,pad,rest)-rest;
+                        float scalp=Mathf.Clamp01(1f-Vector3.Distance(ch.Points[0],rest)/.16f);
+                        pushed=HairMotion.Contact(line+shell,pushed,allowance*scalp);
+                    }
                     Vector3 delta = pushed - (line + shell);
                     if (delta.sqrMagnitude <= 1e-12f)
                     {
@@ -13827,8 +13852,9 @@ namespace MikuPlayerReplacer
                     // Least-squares split: move each end along the segment so the
                     // sampled point lands exactly on the pushed position, and the
                     // two ends move as little as possible.
-                    float denom = (1f - f) * (1f - f) + f * f;
-                    ch.Points[i] += delta * ((1f - f) / denom);
+                    float left=i==0?0f:1f;
+                    float denom = left*(1f - f) * (1f - f) + f * f;
+                    ch.Points[i] += delta * (left*(1f - f) / denom);
                     ch.Points[i + 1] += delta * (f / denom);
                 }
             }
@@ -14859,7 +14885,7 @@ namespace MikuPlayerReplacer
 #endif
                         ConstrainLengths(ch, 1);
                     }
-                    if (ch.Cloth)
+                    if (ch.Cloth || ch.Hair)
                     {
                         // The last length pass is free to pull a panel back into the
                         // thigh - the running knee is the worst case, because the

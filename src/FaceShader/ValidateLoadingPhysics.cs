@@ -65,6 +65,7 @@ public static class ValidateLoadingPhysics
                 if(!(bool)converted.GetType().GetField("HasEyeAnchor").GetValue(converted))throw new Exception("Reported model has no eye anchor: "+folder);
                 Debug.Log("REPORTED_MODEL_EYE_PASS "+folder+" position="+converted.GetType().GetField("EyePosition").GetValue(converted));
             }
+            ValidateSkadiSleeves(assembly,reader,converter);
             var decoder=assembly.GetType("MikuPlayerReplacer.TextureDecoder",true);
             // 2x1 bottom-up 24-bit BMP. Raw decoding must be legal on a worker.
             var bmp=new byte[62];bmp[0]=66;bmp[1]=77;BitConverter.GetBytes(54).CopyTo(bmp,10);BitConverter.GetBytes(40).CopyTo(bmp,14);
@@ -101,4 +102,36 @@ public static class ValidateLoadingPhysics
         }
         catch(Exception e){Debug.LogException(e);EditorApplication.Exit(1);}
     }
+    static void ValidateSkadiSleeves(Assembly assembly,Type reader,Type converter)
+    {
+        string file=Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/Skadi the Corrupting Heart","*.pmx",SearchOption.AllDirectories).First();
+        var source=reader.GetMethod("Read").Invoke(null,new object[]{file});
+        var data=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)"Skadi"});
+        Func<object,string,object> get=(obj,name)=>obj.GetType().GetField(name).GetValue(obj);
+        var metadata=(IList)get(data,"Bones");var root=new GameObject("skadi-rim-validation");
+        var bones=new Transform[metadata.Count];var index=new System.Collections.Generic.Dictionary<string,int>();
+        for(int i=0;i<bones.Length;i++)
+        {
+            var item=metadata[i];string name=(string)get(item,"Name");int parent=(int)get(item,"Parent");
+            bones[i]=new GameObject(name).transform;bones[i].SetParent(parent>=0?bones[parent]:root.transform,false);
+            bones[i].localPosition=(Vector3)get(item,"LocalPos");bones[i].localRotation=(Quaternion)get(item,"LocalRot");index[name]=i;
+        }
+        int changed=0;
+        foreach(var mesh in (IList)get(data,"Meshes"))
+        {
+            var before=(Vector3[])((Vector3[])get(mesh,"Vertices")).Clone();
+            var beforeWeights=(BoneWeight[])((BoneWeight[])get(mesh,"Weights")).Clone();
+            changed+=(int)assembly.GetType("MikuPlayerReplacer.SleeveRimBinding").GetMethod("Apply").Invoke(null,new object[]{mesh,get(data,"Materials"),bones,index,root.transform});
+            if(!before.SequenceEqual((Vector3[])get(mesh,"Vertices")))throw new Exception("Cuff repair moved authored geometry");
+            var slotMaterials=(int[])get(mesh,"SubMeshMaterials");var triangles=(int[][])get(mesh,"Indices");var mats=(IList)get(data,"Materials");
+            for(int sub=0;sub<slotMaterials.Length;sub++)
+                if(((string)get(mats[slotMaterials[sub]],"Name")).ToLowerInvariant().Contains("glove"))
+                    foreach(int v in triangles[sub])if(!beforeWeights[v].Equals(((BoneWeight[])get(mesh,"Weights"))[v]))throw new Exception("Sleeve repair modified glove weights");
+            foreach(var weight in (BoneWeight[])get(mesh,"Weights"))
+                if(Mathf.Abs(weight.weight0+weight.weight1+weight.weight2+weight.weight3-1)>1e-4f)throw new Exception("Cuff repair broke normalized skin weights");
+        }
+        if(changed==0)throw new Exception("Skadi wrist rim was not detected");
+        UnityEngine.Object.DestroyImmediate(root);Debug.Log("SKADI_SLEEVE_RIM_PASS changed="+changed+" verticesMoved=0 weights=normalized");
+    }
+
 }

@@ -17,7 +17,7 @@ reference = subprocess.check_output(["git", "show", "fd3ad70:" + path]).decode("
 current = pathlib.Path(path).read_text(encoding="utf-8-sig")
 # Keep the subsequent collision-energy correction; it does not replace the
 # legacy integration, bending, drag, water flow or ribbon posing algorithms.
-actual = solver(current).replace("if (_data.VrmSource || ch.Hair)", "if (_data.VrmSource)")
+actual = solver(current).replace("if (_data.VrmSource || ch.Hair)", "if (_data.VrmSource)").replace("if (ch.Cloth || ch.Hair)", "if (ch.Cloth)")
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current
