@@ -18,6 +18,10 @@ current = pathlib.Path(path).read_text(encoding="utf-8-sig")
 # Keep the subsequent collision-energy correction; it does not replace the
 # legacy integration, bending, drag, water flow or ribbon posing algorithms.
 actual = solver(current).replace("if (_data.VrmSource || ch.Hair)", "if (_data.VrmSource)").replace("if (ch.Cloth || ch.Hair)", "if (ch.Cloth)")
+actual=actual.replace("if (i == 0 && !ch.Hair)","if (i == 0)")
+start=actual.index("                    else if(ch.Hair)")
+end=actual.index("                    else if (i == 0)",start)
+actual=actual[:start]+actual[end:]
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current

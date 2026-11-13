@@ -1804,6 +1804,25 @@ namespace MikuPlayerReplacer
             bool[] keep = new bool[boneCount];
             int[] secondaryMotion = ClassifySecondaryMotion(src);
             SoftBoneSettings[] softMotion = BuildSoftMotion(src);
+            bool[] rigidSleeve=new bool[boneCount];
+            string identity=(src.Name??"")+" "+modelName;
+            if(identity.IndexOf("Skadi",StringComparison.OrdinalIgnoreCase)>=0 || identity.Contains("濁心スカジ") || identity.Contains("浊心斯卡蒂"))
+            {
+                int offset=0;
+                foreach(var material in src.Materials)
+                {
+                    string label=(material.Name??"").ToLowerInvariant();
+                    if(label.Contains("sleeve") || label.Contains("袖"))
+                        for(int t=offset;t<offset+material.SurfaceCount;t++)
+                        {
+                            int v=src.Indices[t];
+                            for(int k=0;k<4;k++)
+                            {int bone=src.VertexBones[v][k];if(bone>=0 && bone<boneCount && mapped[bone]==null && (secondaryMotion[bone]&MotionHair)==0 && src.VertexWeights[v][k]>.01f)rigidSleeve[bone]=true;}
+                        }
+                    offset+=material.SurfaceCount;
+                }
+                for(int i=0;i<boneCount;i++)if(rigidSleeve[i])secondaryMotion[i]=0;
+            }
             for (int i = 0; i < boneCount; i++)
             {
                 if (mapped[i] != null || secondaryMotion[i] != 0 || softMotion[i] != null
@@ -2065,7 +2084,7 @@ namespace MikuPlayerReplacer
                 NativeSpring spring;
                 if(src.Springs.TryGetValue(i,out spring)) b.Spring=spring;
                 b.IkControl = pb.Ik;
-                b.PhysicsDriven = physicsDriven[i];
+                b.PhysicsDriven = physicsDriven[i] && !rigidSleeve[i];
 
                 int newParent = -1;
                 int parentPmx = physicsParent[i] >= 0 ? physicsParent[i] : pb.Parent;
@@ -2114,7 +2133,7 @@ namespace MikuPlayerReplacer
                 // the parent offset.
                 b.Tail = ToGame(pb.Tail);
                 b.GraphTail = ToGame(graphTails[i]);
-                b.HasGraphTail = hasGraphTail[i];
+                b.HasGraphTail = hasGraphTail[i] && !rigidSleeve[i];
                 model.Bones.Add(b);
             }
 

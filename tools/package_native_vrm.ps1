@@ -26,6 +26,8 @@ if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination
 $pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
 if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
+$fixedContact=Join-Path $root 'docs\fixed-hair-contact-rigid-sleeve-20261113.md'
+if(Test-Path -LiteralPath $fixedContact){Copy-Item -LiteralPath $fixedContact -Destination (Join-Path $stage 'FIXED-HAIR-CONTACT-RIGID-SLEEVE.md')}
 $contact=Join-Path $root 'docs\sleeve-hair-contact-20261113.md'
 if(Test-Path -LiteralPath $contact){Copy-Item -LiteralPath $contact -Destination (Join-Path $stage 'SLEEVE-HAIR-CONTACT.md')}
 $reference=Join-Path $root 'docs\reference-hair-eye-anchor-20261113.md'

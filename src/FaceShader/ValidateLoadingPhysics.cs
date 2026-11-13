@@ -34,6 +34,15 @@ public static class ValidateLoadingPhysics
             if(Mathf.Abs(extra.x-.13f)>1e-6f)throw new Exception("Additional hair penetration was ignored");
             var other=(Vector3)contact.Invoke(null,new object[]{sample,pushed,-overlap});
             if(Vector3.Distance(other,pushed)>1e-6f)throw new Exception("Opposing rest contact suppressed a new collision");
+            var capsule=assembly.GetType("MikuPlayerReplacer.HairCapsuleContact").GetMethod("Resolve");
+            Vector3 origin=new Vector3(-.2f,0,0),end=new Vector3(.2f,0,0);
+            var resolved=(Vector3)capsule.Invoke(null,new object[]{origin,end,Vector3.zero,Vector3.zero,new Vector3(0,-.1f,0),new Vector3(0,.1f,0),.4f,.08f,Vector3.back});
+            if(Mathf.Abs(Vector3.Distance(origin,resolved)-.4f)>1e-5f)throw new Exception("Hair contact stretched segment");
+            Vector3 middle=(origin+resolved)*.5f;
+            if(new Vector2(middle.x,middle.z).magnitude<.079f)throw new Exception("Hair midpoint still crosses torso capsule");
+            for(int step=0;step<100;step++)resolved=(Vector3)capsule.Invoke(null,new object[]{origin,resolved,Vector3.zero,Vector3.zero,new Vector3(0,-.1f,0),new Vector3(0,.1f,0),.4f,.08f,Vector3.back});
+            if(Mathf.Abs(Vector3.Distance(origin,resolved)-.4f)>1e-5f)throw new Exception("Repeated hair contact drifted length");
+            Debug.Log("HAIR_FIXED_LENGTH_CONTACT_PASS midpoint=outside iterations=100 stretch=0");
             var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
             var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
             foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))
@@ -119,6 +128,15 @@ public static class ValidateLoadingPhysics
         int changed=0;
         foreach(var mesh in (IList)get(data,"Meshes"))
         {
+            var slots=(int[])get(mesh,"SubMeshMaterials");var meshTriangles=(int[][])get(mesh,"Indices");var allMaterials=(IList)get(data,"Materials");
+            foreach(int slot in Enumerable.Range(0,slots.Length))
+                if(((string)get(allMaterials[slots[slot]],"Name")).ToLowerInvariant().Contains("sleeve"))
+                    foreach(int v in meshTriangles[slot])
+                    {
+                        var bw=((BoneWeight[])get(mesh,"Weights"))[v];
+                        int[] ids={bw.boneIndex0,bw.boneIndex1,bw.boneIndex2,bw.boneIndex3};float[] ws={bw.weight0,bw.weight1,bw.weight2,bw.weight3};
+                        for(int k=0;k<4;k++)if(ws[k]>.001f && (int)get(metadata[ids[k]],"SecondaryMotion")!=0)throw new Exception("Skadi sleeve remains bound to simulated secondary motion");
+                    }
             var before=(Vector3[])((Vector3[])get(mesh,"Vertices")).Clone();
             var beforeWeights=(BoneWeight[])((BoneWeight[])get(mesh,"Weights")).Clone();
             changed+=(int)assembly.GetType("MikuPlayerReplacer.SleeveRimBinding").GetMethod("Apply").Invoke(null,new object[]{mesh,get(data,"Materials"),bones,index,root.transform});

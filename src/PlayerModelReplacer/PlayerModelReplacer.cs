@@ -13776,6 +13776,24 @@ namespace MikuPlayerReplacer
         {
             int joints = ch.Points.Length;
             SelectSlicesFor(ch);
+            if(ch.Hair)
+            {
+                for(int i=1;i<joints;i++)
+                {
+                    Vector3 origin=ch.Points[i-1],point=ch.Points[i];
+                    Vector3 rest=ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized;
+                    int b0=Mathf.Min(i-1,ch.Bones.Length-1),b1=Mathf.Min(i,ch.Bones.Length-1);
+                    Vector3 shell0=ShellOffset(ch,b0),shell1=ShellOffset(ch,b1);
+                    for(int c=0;c<ch.ActiveCapCount;c++)
+                    {
+                        var capsule=_colliders[ch.ActiveCaps[c]];
+                        float pad=JointPad(ch,i,b1);
+                        point=HairCapsuleContact.Resolve(origin,point,shell0,shell1,capsule.A,capsule.B,ch.Length[i-1],capsule.Radius+pad,rest);
+                    }
+                    ch.Points[i]=point;
+                }
+                return;
+            }
             for (int i = 1; i < joints; i++)
             {
                 // The last simulated point is the strand tip and has no bone of
@@ -15007,7 +15025,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0)
+                    if (i == 0 && !ch.Hair)
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or
@@ -15042,6 +15060,10 @@ namespace MikuPlayerReplacer
                             * Mathf.Lerp(3.2f, 1.0f, w);
                         up = Vector3.Slerp(carried.normalized, bodyUp.normalized,
                             1f - Mathf.Exp(-rate * dt));
+                    }
+                    else if(ch.Hair)
+                    {
+                        up=Quaternion.FromToRotation(rootDelta*ch.RestDirWorld[i],aim)*(rootDelta*ch.RestUpWorld[i]);
                     }
                     else if (i == 0)
                     {
