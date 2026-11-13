@@ -26,6 +26,8 @@ if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination
 $pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
 if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
+$rigidHair=Join-Path $root 'docs\pmx-rigid-hair-cinematic-20261113.md'
+if(Test-Path -LiteralPath $rigidHair){Copy-Item -LiteralPath $rigidHair -Destination (Join-Path $stage 'PMX-RIGID-HAIR-CINEMATIC.md')}
 $genericHair=Join-Path $root 'docs\generic-authored-hair-20261113.md'
 if(Test-Path -LiteralPath $genericHair){Copy-Item -LiteralPath $genericHair -Destination (Join-Path $stage 'GENERIC-AUTHORED-HAIR.md')}
 $ellipse=Join-Path $root 'docs\hair-ellipse-free-root-20261113.md'

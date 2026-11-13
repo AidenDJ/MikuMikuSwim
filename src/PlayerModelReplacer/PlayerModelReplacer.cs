@@ -93,6 +93,7 @@ namespace MikuPlayerReplacer
     internal sealed class HairDistanceLink {public int A,B;}
     internal sealed class ModelData
     {
+        public MmdHairDefinition MmdHair;
         public readonly List<HairDistanceLink> HairLinks=new List<HairDistanceLink>();
         public bool HasEyeAnchor;
         public Vector3 EyePosition;
@@ -4630,6 +4631,7 @@ namespace MikuPlayerReplacer
         {
             ModelData dst = new ModelData();
             dst.HairLinks.AddRange(src.HairLinks);
+            dst.MmdHair=src.MmdHair;
             dst.NativeVrm=src.NativeVrm;
             dst.HasEyeAnchor=src.HasEyeAnchor;dst.EyePosition=src.EyePosition;
             dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
@@ -4738,6 +4740,8 @@ namespace MikuPlayerReplacer
             _nativeBinding = null;
             _pmxPbrLighting = null;
             _hairRenderer = null;
+            if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
+            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -6229,6 +6233,8 @@ namespace MikuPlayerReplacer
             _nativeBinding = null;
             _pmxPbrLighting = null;
             _hairRenderer = null;
+            if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
+            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -10138,6 +10144,8 @@ namespace MikuPlayerReplacer
         {
             _playerView = pv;
             _maleGeo = male;
+            if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
+            _cinematicHairParts.Clear();
             _clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
@@ -10323,6 +10331,16 @@ namespace MikuPlayerReplacer
             }
 
             BuildHairLinks(bones);
+            if(_data.MmdHair!=null)
+            {
+                try
+                {
+                    _mmdHair=new AuthoredHairCollision(_data.MmdHair,bones,_armature);
+                    if(_mmdHair.Count==0)_mmdHair=null;
+                    else Logger.LogInfo("PMX authored hair obstacles: "+_mmdHair.Count+"; fitted body contacts bypassed");
+                }
+                catch(Exception error){Logger.LogError("Authored hair collision unavailable: "+error);if(_mmdHair!=null)_mmdHair.Dispose();_mmdHair=null;}
+            }
 
             // Align the model's head bone with the game's bind-pose head bone.
             Vector3 modelHeadLocal = _headBone != null
@@ -10852,6 +10870,26 @@ namespace MikuPlayerReplacer
                     bindposes[i] = renderBones[i].worldToLocalMatrix * smrLocalToWorld;
                 }
                 mesh.bindposes = bindposes;
+                if(md.Role==MeshData.RoleHead && _imported)
+                {
+                    var completeGroups=new List<int[]>();var completeMaterials=new List<int>();
+                    bool[] fullHair=LongHairGeometry.HairMask(_data,md,index=>IsHairMaterialName(MaterialName(index)));
+                    for(int part=0;part<subIndices.Length;part++)
+                    {
+                        var selected=new List<int>();int[] triangles=subIndices[part];
+                        for(int t=0;t+2<triangles.Length;t+=3)
+                            if(fullHair[triangles[t]]&&fullHair[triangles[t+1]]&&fullHair[triangles[t+2]])
+                            {selected.Add(triangles[t]);selected.Add(triangles[t+1]);selected.Add(triangles[t+2]);}
+                        if(selected.Count>0){completeGroups.Add(selected.ToArray());completeMaterials.Add(md.SubMeshMaterials[part]);}
+                    }
+                    if(completeGroups.Count>0)
+                    {
+                        var complete=BuildHairRenderer(md,mesh.vertices,bindposes,renderBones,rootBoneIndex,
+                            completeGroups.ToArray(),completeMaterials.ToArray(),rendererLayer);
+                        complete.name="CinematicHairRoots";complete.enabled=false;
+                        complete.shadowCastingMode=ShadowCastingMode.Off;_cinematicHairParts.Add(complete);
+                    }
+                }
                 if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
                 mesh.RecalculateBounds();
 
@@ -11027,7 +11065,8 @@ namespace MikuPlayerReplacer
             // Part hiding and the PDA preview both work off the finished renderers.
             if (_container != null)
             {
-                _previewRenderers = _container.GetComponentsInChildren<Renderer>(true);
+                _previewRenderers = Array.FindAll(_container.GetComponentsInChildren<Renderer>(true),
+                    renderer=>!_cinematicHairParts.Contains(renderer as SkinnedMeshRenderer));
                 _previewLayers = new int[_previewRenderers.Length];
                 _previewShadows = new ShadowCastingMode[_previewRenderers.Length];
                 ApplyPartVisibility();
@@ -13804,6 +13843,16 @@ namespace MikuPlayerReplacer
         private void ResolveClothCollision(ClothChain ch)
         {
             int joints = ch.Points.Length;
+            if(ch.Hair && _mmdHair!=null)
+            {
+                for(int i=ch.ScalpSegments+1;i<joints;i++)
+                {
+                    int bone=Mathf.Min(i-1,ch.Bones.Length-1);
+                    ch.Points[i]=_mmdHair.Resolve(ch.Bones[bone],ch.Points[i-1],ch.Points[i],ch.Length[i-1],
+                        ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized);
+                }
+                return;
+            }
             SelectSlicesFor(ch);
             if(ch.Hair)
             {
@@ -14508,6 +14557,7 @@ namespace MikuPlayerReplacer
             }
             // No enabled collision path consumes these body transforms when
             // both hair/accessory collision and skirt simulation are off.
+            if(_mmdHair!=null)_mmdHair.Refresh();
             if (hairCollide || skirtOn) GatherClothColliders();
             // Waterline for the surface/dry split. NaN means no ocean is loaded
             // (main menu), in which case the old all-water behaviour applies.
@@ -14996,11 +15046,34 @@ namespace MikuPlayerReplacer
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
 
+                if(ch.Hair && ch.Light && _mmdHair!=null)
+                {
+                    ch.Swing=_mmdHair.BoundSwing(ch.Bones[0],ch.Swing);
+                    for(int attempt=0;attempt<8;attempt++)
+                    {
+                        bool blocked=false;
+                        for(int i=0;i<ch.Bones.Length;i++)
+                        {
+                            Vector3 origin=ch.Root.TransformPoint(ch.RestLocal[0]);
+                            Vector3 rest=ch.Root.TransformPoint(ch.RestLocal[i+1]);
+                            Vector3 candidate=origin+ch.Swing*(rest-origin);
+                            if(_mmdHair.Deeper(ch.Bones[i],candidate,rest)){blocked=true;break;}
+                        }
+                        if(!blocked)break;
+                        ch.Swing=Quaternion.Slerp(Quaternion.identity,ch.Swing,.5f);
+                    }
+                    Vector3 acceptedRoot=ch.Root.TransformPoint(ch.RestLocal[0]);
+                    for(int point=1;point<ch.Points.Length;point++)
+                    {
+                        Vector3 accepted=acceptedRoot+ch.Swing*(ch.Root.TransformPoint(ch.RestLocal[point])-acceptedRoot);
+                        ch.Prev[point]+=accepted-ch.Points[point];ch.Points[point]=accepted;
+                    }
+                }
                 if(ch.Hair) { _hairPoseQueue.Add(ch); _activeHairChains.Add(ch); }
                 else PoseClothChain(ch,dt);
             }
 
-            SolveHairLinks(hairCollide);
+            if(_mmdHair==null) SolveHairLinks(hairCollide);
             foreach(var hair in _hairPoseQueue) PoseClothChain(hair,dt);
 
             if (_verbose.Value && Time.unscaledTime >= _nextHairLog)
@@ -15176,6 +15249,9 @@ namespace MikuPlayerReplacer
                     PerformanceProbe.Since(stampPose));
 #endif
         }
+
+        private AuthoredHairCollision _mmdHair;
+        private readonly List<SkinnedMeshRenderer> _cinematicHairParts=new List<SkinnedMeshRenderer>();
 
         private sealed class HairLinkPoint
         {

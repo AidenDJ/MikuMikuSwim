@@ -272,6 +272,7 @@ namespace MikuPlayerReplacer
                     || bounds.Contains(cam.transform.position + cam.transform.forward * cam.nearClipPlane);
             }
             SetHeadHidden(hide);
+            foreach(var part in _cinematicHairParts)if(part!=null)part.enabled=cinematic && hide;
             // Keep the visible tails and their simulation during scripted looks.
             // Interior protection belongs to the skull renderer, not the hair.
             if (cinematic && _hairRenderer != null)

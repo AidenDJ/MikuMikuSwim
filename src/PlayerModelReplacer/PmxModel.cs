@@ -1110,17 +1110,7 @@ namespace MikuPlayerReplacer
                 children[parent].Add(i);
             }
             for(int i=0;i<count;i++) ResolveMotionKind(source,i,kinds,state,children);
-            int[] authoredHair = null;
-            // Existing YYB rigs already use the stable mesh-derived ponytail
-            // solver. Extra helper bones inferred from materials/physics must
-            // not replace that binding with several independently curling chains.
-            if((source.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0)
-                for(int i=0;i<count;i++)
-                    if((kinds[i]&MotionHair)!=0) { authoredHair=(int[])kinds.Clone(); break; }
             InferSecondaryMotion(source,kinds,children);
-            if(authoredHair!=null)
-                for(int i=0;i<count;i++)
-                    if(authoredHair[i]==0 && (kinds[i]&MotionHair)!=0) kinds[i]=0;
             if(source.VrmSpringDefined)
                 for(int i=0;i<count;i++)
                 {
@@ -2158,6 +2148,10 @@ namespace MikuPlayerReplacer
                 if(sa<0||sb<0||sa>=boneCount||sb>=boneCount || (secondaryMotion[sa]&MotionHair)==0 || (secondaryMotion[sb]&MotionHair)==0)continue;
                 int ra=resolve[sa],rb=resolve[sb];if(ra!=rb && ra>=0 && rb>=0)model.HairLinks.Add(new HairDistanceLink{A=ra,B=rb});
             }
+
+            if(!src.AlreadyUnitySpace && src.RigidBodies.Count>0)
+                model.MmdHair=new MmdHairDefinition(src.RigidBodies.ToArray(),src.Joints.ToArray(),(int[])resolve.Clone(),
+                    Array.ConvertAll(secondaryMotion,kind=>(kind&MotionHair)!=0),(bool[])anchoredByJoint.Clone());
 
             // ---- materials
             for (int i = 0; i < src.Materials.Count; i++)

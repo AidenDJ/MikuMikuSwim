@@ -1,0 +1,153 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+namespace MikuPlayerReplacer
+{
+    internal sealed class MmdHairDefinition
+    {
+        public readonly PmxRigidBody[] Bodies;public readonly PmxJoint[] Joints;
+        public readonly int[] BoneMap;public readonly bool[] Hair,Fixed;
+        public MmdHairDefinition(PmxRigidBody[] bodies,PmxJoint[] joints,int[] map,bool[] hair,bool[] fixedRoots)
+        {Bodies=bodies;Joints=joints;BoneMap=map;Hair=hair;Fixed=fixedRoots;}
+    }
+    internal sealed class AuthoredHairCollision:IDisposable
+    {
+        sealed class Primitive
+        {
+            public int Source,Shape;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
+        }
+        sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame;public Vector3 Min,Max;}
+        readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
+        readonly MmdHairDefinition data;readonly List<Primitive> colliders=new List<Primitive>();
+        readonly Dictionary<Transform,int> owners=new Dictionary<Transform,int>();readonly HashSet<long> linked=new HashSet<long>();
+        public int Count {get{return colliders.Count;}}
+        static long Pair(int a,int b){return ((long)Math.Min(a,b)<<32)|(uint)Math.Max(a,b);}
+        public AuthoredHairCollision(MmdHairDefinition definition,Transform[] bones,Transform armature)
+        {
+            data=definition;
+            for(int i=0;i<data.Bodies.Length;i++)
+            {
+                var body=data.Bodies[i];int source=body.Bone;
+                if(source<0||source>=data.BoneMap.Length)continue;int bone=data.BoneMap[source];
+                if(bone<0||bone>=bones.Length)continue;
+                if(body.Mode>0 && data.Hair[source])owners[bones[bone]]=i;
+                // Animated body proxies and fully locked attachments are the
+                // authored obstacles. Dynamic hair never collides with itself
+                // through an additional automatically generated body volume.
+                if(body.Mode!=0 && !data.Fixed[source])continue;
+                if(body.Shape<0||body.Shape>2)continue;
+                Vector3 p=new Vector3(-body.Position.x,body.Position.y,-body.Position.z)*.08f;
+                Quaternion r=Quaternion.Euler(-body.Rotation.x*Mathf.Rad2Deg,body.Rotation.y*Mathf.Rad2Deg,-body.Rotation.z*Mathf.Rad2Deg);
+                Matrix4x4 world=armature.localToWorldMatrix*Matrix4x4.TRS(p,r,Vector3.one);
+                colliders.Add(new Primitive{Source=i,Shape=body.Shape,Bone=bones[bone],Offset=bones[bone].worldToLocalMatrix*world,Size=body.Size*.08f});
+            }
+            foreach(var joint in data.Joints)
+            {
+                int a=joint.RigidA,b=joint.RigidB;if(a<0||b<0||a>=data.Bodies.Length||b>=data.Bodies.Length)continue;
+                linked.Add(Pair(a,b));
+                for(int side=0;side<2;side++)
+                {
+                    int own=side==0?a:b,other=side==0?b:a;
+                    var body=data.Bodies[own];var anchor=data.Bodies[other];
+                    if(body.Bone<0||anchor.Bone<0||body.Bone>=data.BoneMap.Length||anchor.Bone>=data.BoneMap.Length)continue;
+                    if(body.Mode==0 || (anchor.Mode!=0&&!data.Fixed[anchor.Bone]))continue;
+                    int ownBone=data.BoneMap[body.Bone],anchorBone=data.BoneMap[anchor.Bone];
+                    if(ownBone<0||anchorBone<0||ownBone>=bones.Length||anchorBone>=bones.Length)continue;
+                    Quaternion frame=armature.rotation*Quaternion.Euler(-joint.Rotation.x*Mathf.Rad2Deg,joint.Rotation.y*Mathf.Rad2Deg,-joint.Rotation.z*Mathf.Rad2Deg);
+                    attachments[bones[ownBone]]=new AngularAttachment{Anchor=bones[anchorBone],Frame=Quaternion.Inverse(bones[anchorBone].rotation)*frame,
+                        Min=new Vector3(-joint.RotationMax.x,joint.RotationMin.y,-joint.RotationMax.z)*Mathf.Rad2Deg,
+                        Max=new Vector3(-joint.RotationMin.x,joint.RotationMax.y,-joint.RotationMin.z)*Mathf.Rad2Deg};
+                }
+            }
+            Refresh();
+        }
+        public void Refresh()
+        {
+            foreach(var p in colliders)
+            {
+                p.World=p.Bone.localToWorldMatrix*p.Offset;p.Inverse=p.World.inverse;p.Scale=p.World.MultiplyVector(Vector3.right).magnitude;
+                float scale=Mathf.Max(p.Scale,Mathf.Max(p.World.MultiplyVector(Vector3.up).magnitude,p.World.MultiplyVector(Vector3.forward).magnitude));
+                p.Center=p.World.GetColumn(3);p.Bound=(p.Shape==0?p.Size.x:p.Shape==2?p.Size.x+p.Size.y*.5f:p.Size.magnitude)*scale;
+            }
+        }
+        bool Eligible(Transform bone,Primitive target,out float radius)
+        {
+            radius=.002f;int own;
+            if(!owners.TryGetValue(bone,out own))return true;
+            var a=data.Bodies[own];var b=data.Bodies[target.Source];
+            radius=Mathf.Max(.001f,a.Size.x*.08f*target.Scale);
+            return own!=target.Source&&!linked.Contains(Pair(own,target.Source))
+                &&(a.NonCollisionMask&(1<<b.Group))==0&&(b.NonCollisionMask&(1<<a.Group))==0;
+        }
+        static float Distance(Primitive p,Vector3 local,out Vector3 normal,out Vector3 surface)
+        {
+            if(p.Shape==0 || p.Shape==2)
+            {
+                Vector3 center=Vector3.zero;
+                if(p.Shape==2)center.y=Mathf.Clamp(local.y,-p.Size.y*.5f,p.Size.y*.5f);
+                Vector3 d=local-center;float length=d.magnitude;
+                normal=length>1e-7f?d/length:Vector3.back;surface=center+normal*p.Size.x;
+                return length-p.Size.x;
+            }
+            Vector3 q=new Vector3(Mathf.Abs(local.x)-p.Size.x,Mathf.Abs(local.y)-p.Size.y,Mathf.Abs(local.z)-p.Size.z);
+            Vector3 outside=new Vector3(Mathf.Max(q.x,0),Mathf.Max(q.y,0),Mathf.Max(q.z,0));
+            if(outside.sqrMagnitude>1e-12f)
+            {
+                surface=new Vector3(Mathf.Clamp(local.x,-p.Size.x,p.Size.x),Mathf.Clamp(local.y,-p.Size.y,p.Size.y),Mathf.Clamp(local.z,-p.Size.z,p.Size.z));
+                normal=(local-surface).normalized;return outside.magnitude;
+            }
+            int axis=q.x>q.y?(q.x>q.z?0:2):(q.y>q.z?1:2);normal=Vector3.zero;normal[axis]=local[axis]<0?-1:1;
+            surface=local;surface[axis]=normal[axis]*p.Size[axis];return q[axis];
+        }
+        public Quaternion BoundSwing(Transform bone,Quaternion swing)
+        {
+            AngularAttachment attachment;if(!attachments.TryGetValue(bone,out attachment))return swing;
+            Quaternion frame=attachment.Anchor.rotation*attachment.Frame;
+            Vector3 angles=(Quaternion.Inverse(frame)*swing*frame).eulerAngles;
+            for(int axis=0;axis<3;axis++)
+            {
+                angles[axis]=Mathf.DeltaAngle(0,angles[axis]);
+                if(attachment.Min[axis]<=attachment.Max[axis])angles[axis]=Mathf.Clamp(angles[axis],attachment.Min[axis],attachment.Max[axis]);
+            }
+            return frame*Quaternion.Euler(angles)*Quaternion.Inverse(frame);
+        }
+        public bool Deeper(Transform bone,Vector3 candidate,Vector3 authored)
+        {
+            foreach(var p in colliders)
+            {
+                float radius;if(!Eligible(bone,p,out radius))continue;
+                if((candidate-p.Center).sqrMagnitude>Mathf.Pow(p.Bound+radius,2))continue;Vector3 n,s;
+                float current=Distance(p,p.Inverse.MultiplyPoint3x4(candidate),out n,out s)*p.Scale;
+                float rest=Distance(p,p.Inverse.MultiplyPoint3x4(authored),out n,out s)*p.Scale;
+                if(current<Mathf.Min(radius,rest)-.001f)return true;
+            }
+            return false;
+        }
+        public Vector3 Resolve(Transform bone,Vector3 origin,Vector3 point,float length,Vector3 rest)
+        {
+            if(length<1e-6f)return point;
+            for(int pass=0;pass<2;pass++)foreach(var p in colliders)
+            {
+                float radius;if(!Eligible(bone,p,out radius))continue;
+                Vector3 axis=point-origin;float fraction=Mathf.Clamp01(Vector3.Dot(p.Center-origin,axis)/Mathf.Max(1e-12f,axis.sqrMagnitude));
+                if((p.Center-origin-axis*fraction).sqrMagnitude>Mathf.Pow(p.Bound+radius,2))continue;
+                for(int k=1;k<=4;k++)
+                {
+                    float f=k*.25f;Vector3 sample=Vector3.Lerp(origin,point,f),normal,surface;
+                    float distance=Distance(p,p.Inverse.MultiplyPoint3x4(sample),out normal,out surface)*p.Scale;
+                    if(distance>=radius)continue;
+                    Vector3 worldNormal=p.World.MultiplyVector(normal).normalized;
+                    float plane=(Vector3.Dot(p.World.MultiplyPoint3x4(surface)-origin,worldNormal)+radius)/f;
+                    float cosine=plane/length;if(cosine>1||cosine< -1)continue;
+                    Vector3 direction=(point-origin).normalized;if(Vector3.Dot(direction,worldNormal)>=cosine)continue;
+                    Vector3 tangent=Vector3.ProjectOnPlane(direction,worldNormal);
+                    if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.ProjectOnPlane(rest,worldNormal);
+                    if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.Cross(worldNormal,Mathf.Abs(worldNormal.y)<.8f?Vector3.up:Vector3.right);
+                    point=origin+length*(worldNormal*cosine+tangent.normalized*Mathf.Sqrt(Mathf.Max(0,1-cosine*cosine)));
+                }
+            }
+            return point;
+        }
+        public void Dispose(){}
+    }
+}
