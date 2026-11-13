@@ -21,18 +21,19 @@ namespace MikuPlayerReplacer
                 p[i]=current+v+Vector3.down*(Mathf.Lerp(wetGravity,dryGravity,air)*dt*dt);
             }
             p[0]=root.TransformPoint(rest[0]);
-            float scale=root.lossyScale.x;
             float compliance=1f/(Mathf.Max(.01f,stiffness)*20000f*dt*dt);
             for(int pass=0;pass<6;pass++)
             {
                 for(int i=1;i+1<p.Length;i++)
                 {
-                    Vector3 delta=p[i+1]-p[i-1];float distance=delta.magnitude;
-                    if(distance<1e-7f)continue;
-                    float target=(rest[i+1]-rest[i-1]).magnitude*Mathf.Abs(scale);
+                    // A span length has two mirrored solutions and no material
+                    // orientation: curly hair could flip to the other solution.
+                    // Constrain the signed rest curvature in the attachment frame.
+                    Vector3 wanted=root.TransformVector(rest[i]-(rest[i-1]+rest[i+1])*.5f);
+                    Vector3 error=p[i]-(p[i-1]+p[i+1])*.5f-wanted;
                     float left=i==1?0:1;
-                    var correction=delta*((distance-target)/(distance*(left+1+compliance)));
-                    p[i-1]+=correction*left;p[i+1]-=correction;
+                    Vector3 correction=error/(1.25f+.25f*left+compliance);
+                    p[i]-=correction;p[i-1]+=correction*(.5f*left);p[i+1]+=correction*.5f;
                 }
                 for(int i=1;i<p.Length;i++)
                 {

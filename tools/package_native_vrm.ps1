@@ -26,6 +26,8 @@ if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination
 $pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
 if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
+$curly=Join-Path $root 'docs\curly-hair-seaglide-20261113.md'
+if(Test-Path -LiteralPath $curly){Copy-Item -LiteralPath $curly -Destination (Join-Path $stage 'CURLY-HAIR-SEAGLIDE.md')}
 $revision=Join-Path $root 'docs\preview-hair-camera-revision-20261113.md'
 if(Test-Path -LiteralPath $revision){Copy-Item -LiteralPath $revision -Destination (Join-Path $stage 'PREVIEW-HAIR-CAMERA-REVISION.md')}
 $soft=Join-Path $root 'docs\soft-bone-motion-20261113.md'

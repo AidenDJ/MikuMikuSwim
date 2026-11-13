@@ -36,9 +36,9 @@ public static class ValidateLoadingPhysics
             if(Vector3.Distance(other,pushed)>1e-6f)throw new Exception("Opposing rest contact suppressed a new collision");
             foreach(int fps in new[]{30,60,144})
             {
-                var rootGo=new GameObject("hair-root");var rest=Enumerable.Range(0,9).Select(i=>new Vector3(0,-i*.1f,0)).ToArray();
+                var rootGo=new GameObject("hair-root");var rest=Enumerable.Range(0,9).Select(i=>new Vector3(.04f*Mathf.Sin(i*.6f),-i*.1f,.02f*Mathf.Sin(i*.9f))).ToArray();
                 var points=(Vector3[])rest.Clone();var previous=(Vector3[])rest.Clone();var velocities=new Vector3[9];
-                var lengths=Enumerable.Repeat(.1f,8).ToArray();Vector3 oldRoot=Vector3.zero;Quaternion oldTurn=Quaternion.identity;
+                var lengths=Enumerable.Range(0,8).Select(i=>Vector3.Distance(rest[i],rest[i+1])).ToArray();Vector3 oldRoot=Vector3.zero;Quaternion oldTurn=Quaternion.identity;
                 for(int frame=0;frame<fps*5;frame++)
                 {
                     float t=(float)frame/fps;rootGo.transform.position=new Vector3(t*5,Mathf.Sin(t*11)*.05f,0);
@@ -48,7 +48,7 @@ public static class ValidateLoadingPhysics
                     hair.GetMethod("Integrate").Invoke(null,new object[]{points,previous,velocities,rest,lengths,rootGo.transform,1f/fps,1f/fps,8f,.5f,6f,10f,8f,true,0f,false});
                     for(int i=1;i<points.Length;i++)
                     {
-                        if(Mathf.Abs(Vector3.Distance(points[i],points[i-1])-.1f)>.0001f)throw new Exception("Hair length changed after contact");
+                        if(Mathf.Abs(Vector3.Distance(points[i],points[i-1])-lengths[i-1])>.0001f)throw new Exception("Hair length changed after contact");
 
                         if(float.IsNaN(points[i].x))throw new Exception("Root transport injected kinetic energy");
                     }
@@ -56,6 +56,19 @@ public static class ValidateLoadingPhysics
                 }
                 UnityEngine.Object.DestroyImmediate(rootGo);Debug.Log("MMD_HAIR_STABILITY_PASS fps="+fps+" frames="+fps*5+" stretch=0 finite=1");
             }
+            // A mirrored curl has identical segment/span lengths: the old
+            // unsigned bend solver accepted it as a valid rest pose.
+            var curlRoot=new GameObject("signed-curl");
+            var curl=Enumerable.Range(0,12).Select(i=>new Vector3(.08f*Mathf.Sin(i*.45f),-i*.07f,.04f*(1-Mathf.Cos(i*.45f)))).ToArray();
+            var mirrored=curl.Select(v=>new Vector3(-v.x,v.y,-v.z)).ToArray();
+            var history=(Vector3[])mirrored.Clone();var speed=new Vector3[curl.Length];
+            var segments=Enumerable.Range(0,curl.Length-1).Select(i=>Vector3.Distance(curl[i],curl[i+1])).ToArray();
+            float before=mirrored.Select((v,i)=>(v-curl[i]).sqrMagnitude).Sum();
+            for(int i=0;i<600;i++)hair.GetMethod("Integrate").Invoke(null,new object[]{mirrored,history,speed,curl,segments,curlRoot.transform,1f/60,1f/60,8f,0f,0f,10f,10f,false,0f,false});
+            float after=mirrored.Select((v,i)=>(v-curl[i]).sqrMagnitude).Sum();
+            if(after>=before*.5f)throw new Exception("Mirrored curl remains a second stable solution: "+before+" -> "+after);
+            Debug.Log("SIGNED_CURL_RECOVERY_PASS squaredError="+before+" -> "+after);
+            UnityEngine.Object.DestroyImmediate(curlRoot);
             var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
             var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
             foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))

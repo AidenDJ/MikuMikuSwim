@@ -15014,6 +15014,13 @@ namespace MikuPlayerReplacer
                         up = Vector3.Slerp(carried.normalized, bodyUp.normalized,
                             1f - Mathf.Exp(-rate * dt));
                     }
+                    else if (ch.Hair)
+                    {
+                        // Each ribbon keeps its authored material frame; parallel
+                        // transport from a different strand segment erased curls'
+                        // rest roll and could accumulate a visible corkscrew.
+                        up=rootDelta*ch.RestUpWorld[i];
+                    }
                     else if (i == 0)
                     {
                         // Carried by the root, not left in world space: this is
@@ -15672,7 +15679,7 @@ namespace MikuPlayerReplacer
             // direction; the roll the pinned wrist leaves over is handed to the
             // MMD twist group at the end of the solve, which spreads it along
             // the upper arm instead of folding it into the elbow.
-            bool chain = hasGrip && rest.HasWrist;
+            bool chain = hasGrip && rest.HasWrist && !HoldingSeaglide();
             Quaternion desiredMid = chain
                 ? handWorld * Quaternion.Inverse(rest.WristLocal)
                 : Quaternion.identity;

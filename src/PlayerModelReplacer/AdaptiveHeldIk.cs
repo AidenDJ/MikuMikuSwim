@@ -674,7 +674,16 @@ namespace MikuPlayerReplacer
             // axial roll comes from the weapon, never from the swim animation.
             // This rotation preserves the endpoint; palm orientation is a hard
             // support constraint. Unreachable poses retain explicit reach error.
-            forearm.rotation = Quaternion.FromToRotation(reference * localAxis, direction) * reference;
+            Quaternion aimed=Quaternion.FromToRotation(reference * localAxis, direction) * reference;
+            // The geometric solve already points at the grip. Transfer only a
+            // bounded axial share of the palm's roll to the forearm; importing
+            // the full wrist frame folds soft elbow weights on swimming poses.
+            if(direction.sqrMagnitude>1e-10f)
+            {
+                Vector3 axis=direction.normalized;
+                float roll=SignedTwist(aimed*Quaternion.Inverse(forearm.rotation),axis);
+                forearm.rotation=Quaternion.AngleAxis(Mathf.Clamp(roll,-55f,55f),axis)*forearm.rotation;
+            }
             hand.rotation = palmWrist;
         }
 
