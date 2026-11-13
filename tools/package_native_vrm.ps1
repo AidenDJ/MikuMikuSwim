@@ -26,6 +26,8 @@ if(Test-Path -LiteralPath $quality){Copy-Item -LiteralPath $quality -Destination
 $pda=Join-Path $root 'docs\pda-preview-original4k-20261113.md'
 if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-Path $stage 'PDA-PREVIEW-ORIGINAL4K.md')}
 $overrides=Join-Path $root 'model-overrides'
+$soft=Join-Path $root 'docs\soft-bone-motion-20261113.md'
+if(Test-Path -LiteralPath $soft){Copy-Item -LiteralPath $soft -Destination (Join-Path $stage 'SOFT-BONE-MOTION.md')}
 if(Test-Path -LiteralPath $overrides){
     $models=Join-Path $target 'Models'
     New-Item -ItemType Directory -Path $models -Force | Out-Null

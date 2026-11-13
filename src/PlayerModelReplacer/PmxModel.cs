@@ -1066,6 +1066,37 @@ namespace MikuPlayerReplacer
             kinds[index]=kind; state[index]=2; return kind;
         }
 
+        public static SoftBoneSettings[] BuildSoftMotion(PmxData source)
+        {
+            var result=new SoftBoneSettings[source.Bones.Count];
+            foreach(var body in source.RigidBodies)
+            {
+                int i=body.Bone;
+                if(body.Mode==0 || i<0 || i>=result.Length)continue;
+                var bone=source.Bones[i];
+                if(bone.Ik || MapBone(bone.Name)!=null || MapBone(bone.EnglishName)!=null || FoldTarget(bone.Name)!=null)continue;
+                int kind=SoftBoneSettings.Identify(bone.Name+" "+bone.EnglishName+" "+body.Name+" "+body.EnglishName);
+                if(kind==0)continue;
+                // A dynamic body without a joint is not an attached soft part.
+                PmxJoint attached=null;
+                foreach(var joint in source.Joints)
+                {
+                    if(joint.Type!=0 || joint.RigidA<0 || joint.RigidB<0 || joint.RigidA>=source.RigidBodies.Count || joint.RigidB>=source.RigidBodies.Count)continue;
+                    if((source.RigidBodies[joint.RigidA]==body || source.RigidBodies[joint.RigidB]==body)
+                        && joint.RigidA!=joint.RigidB){attached=joint;break;}
+                }
+                if(attached==null)continue;
+                var settings=SoftBoneSettings.Create(kind,body.RotationDamping);
+                // Conservative swing envelope inside the authored joint's widest
+                // angular range. This is secondary bone motion, not a Bullet port.
+                float range=Mathf.Max(attached.RotationMin.magnitude,attached.RotationMax.magnitude)*Mathf.Rad2Deg;
+                settings.Limit=Mathf.Min(settings.Limit,range);
+                settings.Frequency=Mathf.Clamp(settings.Frequency+Mathf.Sqrt(attached.SpringRotation.magnitude/Mathf.Max(.1f,body.Mass)),settings.Frequency,26f);
+                if(result[i]==null || settings.Limit<result[i].Limit)result[i]=settings;
+            }
+            return result;
+        }
+
         public static int[] ClassifySecondaryMotion(PmxData source)
         {
             int count=source.Bones.Count;
@@ -1772,9 +1803,10 @@ namespace MikuPlayerReplacer
             // them are animated anyway.
             bool[] keep = new bool[boneCount];
             int[] secondaryMotion = ClassifySecondaryMotion(src);
+            SoftBoneSettings[] softMotion = BuildSoftMotion(src);
             for (int i = 0; i < boneCount; i++)
             {
-                if (mapped[i] != null || secondaryMotion[i] != 0
+                if (mapped[i] != null || secondaryMotion[i] != 0 || softMotion[i] != null
                     || IsTwistHelperName(src.Bones[i].Name))
                 {
                     keep[i] = true;
@@ -2019,6 +2051,7 @@ namespace MikuPlayerReplacer
                 }
                 b.Name = boneName;
                 b.SecondaryMotion = secondaryMotion[i];
+                b.SoftMotion = softMotion[i];
                 NativeSpring spring;
                 if(src.Springs.TryGetValue(i,out spring)) b.Spring=spring;
                 b.IkControl = pb.Ik;

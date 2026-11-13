@@ -126,15 +126,29 @@ public static class ValidateNativeBridge
                 if(hidden==0)throw new Exception("No native head renderer is culled in first person");
                 Debug.Log("NATIVE_PLAYER_POSE_HEAD_PASS "+Path.GetFileName(path)+" paths="+restored.Length+" hidden="+hidden);
                 bindingType.GetMethod("SetFirstPerson").Invoke(binding,new object[]{false});
+                var softBones=(IList)bindingType.GetField("_softBones",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(binding);
+                var softRest=new Dictionary<Transform,Quaternion>();
+                foreach(var motion in softBones)
+                {var bone=(Transform)motion.GetType().GetField("Bone").GetValue(motion);softRest[bone]=bone.localRotation;}
+                if((Path.GetFileNameWithoutExtension(path)=="Jaiboi" || Path.GetFileNameWithoutExtension(path)=="Om") && softBones.Count==0)
+                    throw new Exception("Authored breast/ear spring was missed");
                 for(int i=0;i<60;i++)
                 {
                     clone.transform.position=new Vector3((float)Math.Sin(i*.1f)*.1f,0,0);
                     clone.transform.rotation=Quaternion.Euler(0,i,0);
                     bindingType.GetField("_physicsFrame",BindingFlags.Instance|BindingFlags.NonPublic).SetValue(binding,-1);
                     bindingType.GetMethod("Simulate").Invoke(binding,new object[]{1f/60f});
+                    foreach(var motion in softBones)
+                    {
+                        var bone=(Transform)motion.GetType().GetField("Bone").GetValue(motion);
+                        var profile=motion.GetType().GetField("Settings").GetValue(motion);
+                        float limit=(float)profile.GetType().GetField("Limit").GetValue(profile);
+                        if(Quaternion.Angle(softRest[bone],bone.localRotation)>limit+.05f)throw new Exception("Native mixed spring bypassed soft angle limit: "+bone.name);
+                    }
                     foreach(var bone in clone.GetComponentsInChildren<Transform>(true))
                         if(float.IsNaN(bone.position.x)||float.IsInfinity(bone.position.x))throw new Exception("Nonfinite native physics");
                 }
+                Debug.Log("NATIVE_SOFT_MIXED_GROUP_PASS "+Path.GetFileName(path)+" softBones="+softBones.Count);
                 foreach(var mesh in originalMeshes)if(mesh==null)throw new Exception("Original mesh destroyed");
                 int normals=materials.Count(m=>m.HasProperty("_BumpMap")&&m.GetTexture("_BumpMap")!=null);
                 int expected=instance.Materials.Count(m=>m.HasProperty("_BumpMap")&&m.GetTexture("_BumpMap")!=null);

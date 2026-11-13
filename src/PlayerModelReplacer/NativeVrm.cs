@@ -417,6 +417,7 @@ namespace MikuPlayerReplacer
         private sealed class Visibility{public Renderer Renderer;public bool First,Third;}
         private readonly List<Visibility> _visibility=new List<Visibility>();
         private readonly List<Action<float>> _physics=new List<Action<float>>();
+        private readonly List<SoftBoneMotion> _softBones=new List<SoftBoneMotion>();
         private readonly List<Mesh> _ownedMeshes=new List<Mesh>();
         private readonly List<Mesh> _registeredMeshes=new List<Mesh>();
         private FastSpringBoneBuffer _spring10;
@@ -522,7 +523,44 @@ namespace MikuPlayerReplacer
                 spring.enabled=false;
                 binding._physics.Add((Action<float>)Delegate.CreateDelegate(typeof(Action<float>),spring,update));
             }
+            binding.BuildSoftMotion(root,asset,source10);
             binding.SetFirstPerson(false);return binding;
+        }
+        private void BuildSoftMotion(GameObject root,NativeVrmAsset asset,Vrm10Instance source10)
+        {
+            var authored=new Dictionary<Transform,float>();
+            foreach(var spring in asset.Instance.GetComponentsInChildren<VRMSpringBone>(true))
+                foreach(var bone in spring.RootBones)
+                    if(bone!=null)foreach(var node in bone.GetComponentsInChildren<Transform>(true))authored[node]=spring.m_dragForce;
+            if(source10!=null)foreach(var spring in source10.SpringBone.Springs)
+                foreach(var joint in spring.Joints)authored[joint.transform]=joint.m_dragForce;
+            var protectedBones=new HashSet<Transform>();
+            var animator=asset.Instance.GetComponent<Animator>();
+            if(animator!=null && animator.isHuman)
+                for(int i=0;i<(int)HumanBodyBones.LastBone;i++)
+                {var node=animator.GetBoneTransform((HumanBodyBones)i);if(node!=null)protectedBones.Add(node);}
+            var settings=new Dictionary<Transform,SoftBoneSettings>();
+            foreach(var entry in authored)
+            {
+                if(protectedBones.Contains(entry.Key))continue;
+                int kind=0;
+                for(var node=entry.Key;node!=null && authored.ContainsKey(node) && !protectedBones.Contains(node);node=node.parent)
+                {
+                    string name=node.name.ToLowerInvariant();
+                    if(name.Contains("earring") || name.Contains("耳飾") || name.Contains("耳环"))break;
+                    kind=SoftBoneSettings.Identify(name);if(kind!=0)break;
+                }
+                if(kind!=0)settings[entry.Key]=SoftBoneSettings.Create(kind,entry.Value);
+            }
+            foreach(var entry in settings.OrderBy(e=>asset.BonePaths[asset.NodeIndices[e.Key]].Length))
+            {
+                int depth=0;
+                for(var p=entry.Key.parent;p!=null && settings.ContainsKey(p);p=p.parent)depth++;
+                var bone=asset.Map(root.transform,entry.Key);
+                Vector3 axis=bone.childCount>0?bone.GetChild(0).localPosition:Vector3.forward;
+                _softBones.Add(new SoftBoneMotion(bone,entry.Value,axis,depth));
+            }
+            if(NativeVrmLoader.Log!=null)NativeVrmLoader.Log("Native bounded soft motion: "+_softBones.Count+" breast/ear bones");
         }
         private static Component MapComponent(NativeVrmAsset asset,Transform root,Component source)
         {
@@ -576,6 +614,10 @@ namespace MikuPlayerReplacer
             foreach(var update in _physics)update(Mathf.Clamp(deltaTime,0f,.05f));
             if(_constraints10!=null)foreach(var constraint in _constraints10)constraint.Process();
             if(_scheduler10!=null)_scheduler10.Schedule(Mathf.Clamp(deltaTime,0f,.05f)).Complete();
+            // Apply last, after authored springs/constraints. Mixed VRM spring
+            // groups can contain breasts, ears AND hair; never change the whole
+            // group's drag or stiffness just to tame its short soft bones.
+            foreach(var soft in _softBones)soft.Step(deltaTime,true);
         }
         private void OnDestroy()
         {

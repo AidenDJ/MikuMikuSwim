@@ -20,6 +20,7 @@ namespace MikuPlayerReplacer
     internal sealed class BoneData
     {
         public NativeSpring Spring;
+        public SoftBoneSettings SoftMotion;
         public Vector3 LocalScale=Vector3.one;
         public string Name;
         public int SecondaryMotion = -1;
@@ -815,6 +816,8 @@ namespace MikuPlayerReplacer
 
         // Simulated cloth chain (twintails, skirt panels): a pinned root plus a few
         // bones that follow the root with some lag.
+        private readonly List<SoftBoneMotion> _softBones = new List<SoftBoneMotion>();
+
         private sealed class ClothChain
         {
             public NativeSpring Spring;
@@ -4724,6 +4727,7 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
+            _softBones.Clear();
             _colliders.Clear();
             _bodySlices.Clear();
             _collidersLogged = false;
@@ -6120,6 +6124,7 @@ namespace MikuPlayerReplacer
             _pmxPbrLighting = null;
             _hairRenderer = null;
             _clothChains.Clear();
+            _softBones.Clear();
             _colliders.Clear();
             _bodySlices.Clear();
             _meshParts.Clear();
@@ -10163,6 +10168,7 @@ namespace MikuPlayerReplacer
             _playerView = pv;
             _maleGeo = male;
             _clothChains.Clear();
+            _softBones.Clear();
             _hairRenderer = null;
             _clothVertexMask = null;
             _hairVisibleMask = null;
@@ -10314,6 +10320,15 @@ namespace MikuPlayerReplacer
                     _standardHairPlan = null;
                     _standardHairBones = null;
                 }
+                for(int i=0;i<bones.Length;i++)
+                {
+                    var settings=_data.Bones[i].SoftMotion;
+                    if(settings==null)continue;
+                    int depth=0;
+                    for(int p=_data.Bones[i].Parent;p>=0 && _data.Bones[p].SoftMotion!=null;p=_data.Bones[p].Parent)depth++;
+                    _softBones.Add(new SoftBoneMotion(bones[i],settings,_data.Bones[i].Tail,depth));
+                }
+                Logger.LogInfo("Authored PMX soft motion: "+_softBones.Count+" breast/ear bones");
                 BuildImportedHairRig(bones);
             }
             else { _standardHairPlan=null; _standardHairBones=null; }
@@ -12512,7 +12527,7 @@ namespace MikuPlayerReplacer
                 // fs2_11...), so the name classifier leaves it unsimulated. Its
                 // joint graph does say what it is, so it is taken anyway.
                 bool graphTail = _data.Bones[i].PhysicsDriven && _data.Bones[i].HasGraphTail;
-                if (_data.Bones[i].IkControl
+                if (_data.Bones[i].IkControl || _data.Bones[i].SoftMotion!=null
                     || (PmxConverter.MotionKind(_data.Bones[i]) == 0 && !graphTail)
                     || _standardHairBones!=null && _standardHairBones[i])
                 {
@@ -14420,6 +14435,7 @@ namespace MikuPlayerReplacer
                 if(_nativeBinding!=null)_nativeBinding.Simulate(dt);
                 return;
             }
+            foreach(var soft in _softBones)soft.Step(dt,_accessoryPhysics==null || _accessoryPhysics.Value);
             if (_clothChains.Count == 0 || dt <= 0f)
             {
                 return;
