@@ -56,6 +56,16 @@ public static class ValidateNativeBridge
                 if(System.Threading.Thread.CurrentThread.ManagedThreadId!=unityThread)throw new Exception("Import did not return to Unity thread");
                 var asset=data.GetType().GetField("NativeVrm").GetValue(data);
                 var instance=(RuntimeGltfInstance)asset.GetType().GetField("Instance").GetValue(asset);
+                var eyeAnimator=instance.GetComponent<Animator>();
+                var eyeL=eyeAnimator.GetBoneTransform(HumanBodyBones.LeftEye);var eyeR=eyeAnimator.GetBoneTransform(HumanBodyBones.RightEye);
+                if(eyeL!=null && eyeR!=null)
+                {
+                    if(!(bool)data.GetType().GetField("HasEyeAnchor").GetValue(data))throw new Exception("Native eyes missing from metadata");
+                    Vector3 center=(eyeL.position+eyeR.position)*.5f;
+                    if(instance.transform.parent!=null)center=instance.transform.parent.InverseTransformPoint(center);
+                    if(Vector3.Distance(center,(Vector3)data.GetType().GetField("EyePosition").GetValue(data))>.00001f)throw new Exception("Native eye coordinates incorrect");
+                    Debug.Log("NATIVE_EYE_ANCHOR_PASS "+Path.GetFileName(path));
+                }
                 var textures=instance.Textures.OfType<Texture2D>().ToArray();
                 ValidateNativeLighting(assembly,instance.Materials);
                 ValidateNativeLightingRender.Validate(assembly,instance.Materials);

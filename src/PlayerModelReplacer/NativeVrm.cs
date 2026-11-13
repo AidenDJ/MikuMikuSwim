@@ -346,6 +346,8 @@ namespace MikuPlayerReplacer
             }
             if(!roles.Values.Contains("head_rig")||!roles.Values.Contains("hips"))throw new InvalidDataException("Native humanoid bone mapping is incomplete");
             var used=new HashSet<string>();asset.BonePaths=new int[nodes.Length][];
+            var leftEye=animator.GetBoneTransform(HumanBodyBones.LeftEye);var rightEye=animator.GetBoneTransform(HumanBodyBones.RightEye);
+            if(leftEye!=null && rightEye!=null){data.HasEyeAnchor=true;var center=(leftEye.position+rightEye.position)*.5f;data.EyePosition=instance.transform.parent!=null?instance.transform.parent.InverseTransformPoint(center):center;}
             asset.HeadIndex=indices[animator.GetBoneTransform(HumanBodyBones.Head)];
             var neck=animator.GetBoneTransform(HumanBodyBones.Neck);if(neck!=null)asset.NeckIndex=indices[neck];
             for(int i=0;i<nodes.Length;i++)

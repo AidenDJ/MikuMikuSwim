@@ -89,6 +89,8 @@ namespace MikuPlayerReplacer
 
     internal sealed class ModelData
     {
+        public bool HasEyeAnchor;
+        public Vector3 EyePosition;
         public NativeVrmAsset NativeVrm;
         public bool HasAuthoredSpringDefinition;
         public bool PreserveYybHairLayout;
@@ -520,6 +522,8 @@ namespace MikuPlayerReplacer
             public double MaxStepMs;
         }
         private PreviewJob _pendingPreview;
+        private bool _hasModelEyeAnchor;
+        private Vector3 _modelEyeHeadLocal;
         private NativeVrmAsset _previewNativeAsset;
 
         // ---- runtime objects ----
@@ -835,7 +839,6 @@ namespace MikuPlayerReplacer
             public NativeSpring Spring;
             public Transform[] SpringColliderBones;
             public float SpringStep;
-            public float HairStep;
             public float SpringSwingLimit;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
@@ -4621,6 +4624,7 @@ namespace MikuPlayerReplacer
         {
             ModelData dst = new ModelData();
             dst.NativeVrm=src.NativeVrm;
+            dst.HasEyeAnchor=src.HasEyeAnchor;dst.EyePosition=src.EyePosition;
             dst.PreserveYybHairLayout = src.PreserveYybHairLayout;
             dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
             dst.VrmSource = src.VrmSource;
@@ -10251,6 +10255,10 @@ namespace MikuPlayerReplacer
             int neckIndex;
             _neckBone = boneIndexByName.TryGetValue("neck", out neckIndex) ? bones[neckIndex] : null;
 
+            _hasModelEyeAnchor=_headBone!=null && _data.HasEyeAnchor;
+            if(_hasModelEyeAnchor)
+                _modelEyeHeadLocal=_headBone.InverseTransformPoint(_armature.TransformPoint(_data.EyePosition));
+
             // Extra bones for the simulated cloth (twintails, skirt). They have to exist
             // before the bind poses are built, because the cloth vertices are re-weighted
             // onto them.
@@ -12867,7 +12875,6 @@ namespace MikuPlayerReplacer
                     // the dry portion, so swimming is unchanged.
                     ch.AirGravityScale = 1.8f;
                     ch.AirDampScale = 2.6f;
-                    ch.MaxLag=Mathf.Clamp(total*.45f,.04f,.24f)*Mathf.Max(.5f,_container.lossyScale.x);
                 }
             }
             if (single && ch.MaxLag <= 0f)
@@ -14463,17 +14470,20 @@ namespace MikuPlayerReplacer
                 // centimetres per frame, but has to keep simulating, not reset.
                 Vector3 rootNow = ch.Root.position;
                 bool snapped = !ch.HasLastRoot || (rootNow - ch.LastRoot).sqrMagnitude > 1f;
-                if (!snapped && ch.Hair)
+                if (!snapped && cinematic && ch.Hair)
                 {
                     // Scripted head roll is attachment motion, not a water
                     // impulse. Carry both Verlet states through the same rigid
                     // transform so the hair follows without injected velocity.
                     Quaternion turn = ch.Root.rotation * Quaternion.Inverse(ch.LastRootRotation);
-                    float carry=cinematic?1f:ch.Light?.88f:.65f;
-                    HairMotion.Transport(ch.Points,ch.Prev,ch.Vel,ch.LastRoot,rootNow,turn,carry);
-                    Quaternion carried=Quaternion.Slerp(Quaternion.identity,turn,carry);
-                    ch.SheetFrame = carried * ch.SheetFrame;
-                    ch.Swing = carried * ch.Swing * Quaternion.Inverse(carried);
+                    for (int i = 0; i < joints; i++)
+                    {
+                        ch.Points[i] = rootNow + turn * (ch.Points[i] - ch.LastRoot);
+                        ch.Prev[i] = rootNow + turn * (ch.Prev[i] - ch.LastRoot);
+                        ch.Vel[i] = turn * ch.Vel[i];
+                    }
+                    ch.SheetFrame = turn * ch.SheetFrame;
+                    ch.Swing = turn * ch.Swing * Quaternion.Inverse(turn);
                 }
                 ch.LastRoot = rootNow;
                 ch.LastRootRotation = ch.Root.rotation;
@@ -14542,11 +14552,7 @@ namespace MikuPlayerReplacer
                 float gravityBase = ch.GravityScale * sway * dt * dt;
                 float dampScale = ch.DampingScale * dt;
                 float phase = ch.FlowPhase;
-                if(ch.Hair)
-                    HairMotion.IntegrateWithFlow(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root,dt,ch.HairStep,
-                        bendK,waterGravity,chainAirGravity,waterDamp,chainAirDamp,surfaceOn,waterY,dryAll,
-                        _hairFlow.Value*ch.FlowScale*sway,ch.FlowPhase,t,ch.GravityScale*sway);
-                else for (int i = 1; i < joints; i++)
+                for (int i = 1; i < joints; i++)
                 {
                     float w = (float)i / (joints - 1);
                     Vector3 p = ch.Points[i];
@@ -14599,10 +14605,9 @@ namespace MikuPlayerReplacer
                     }
 
                     Vector3 prev = ch.Prev[i];
-                    float ratio=ch.Hair && ch.HairStep>0f?Mathf.Clamp(dt/ch.HairStep,.25f,4f):1f;
-                    float vx = (px - prev.x)*ratio;
-                    float vy = (py - prev.y)*ratio;
-                    float vz = (pz - prev.z)*ratio;
+                    float vx = px - prev.x;
+                    float vy = py - prev.y;
+                    float vz = pz - prev.z;
                     float along = vx * dx + vy * dy + vz * dz;
                     // Along-strand motion keeps more of the frame than the sideways
                     // part, which is what makes hair slip through the water.
@@ -14631,10 +14636,9 @@ namespace MikuPlayerReplacer
                     // and an uncapped whip can fling a joint across the screen. 12 cm
                     // per frame is over 7 m/s at 60 fps, far beyond any swim motion.
                     float stepLen2 = stepX * stepX + stepY * stepY + stepZ * stepZ;
-                    float maxStep=ch.Hair?2f*dt:.12f;
-                    if (stepLen2 > maxStep*maxStep)
+                    if (stepLen2 > 0.0144f)
                     {
-                        float k = maxStep / (float)Math.Sqrt(stepLen2);
+                        float k = 0.12f / (float)Math.Sqrt(stepLen2);
                         stepX *= k;
                         stepY *= k;
                         stepZ *= k;
@@ -14651,7 +14655,7 @@ namespace MikuPlayerReplacer
                 // but the curvature is spread along its length, so drag accumulates
                 // towards the tip instead of rotating one stiff silhouette. The roots
                 // keep the model's curve, the ends straighten out in the current.
-                if (!ch.Hair && bendK > 0f && ch.RestBend != null)
+                if (bendK > 0f && ch.RestBend != null)
                 {
                     Quaternion rootRot = sheetFrame;
                     Quaternion invRootRot = Quaternion.Inverse(rootRot);
@@ -14804,10 +14808,9 @@ namespace MikuPlayerReplacer
                         float dy = p.y - ry;
                         float dz = p.z - rz;
                         float mag2 = dx * dx + dy * dy + dz * dz;
-                        float jointLag=ch.Hair?maxLag*((float)i/(joints-1)):maxLag;
-                        if (mag2 > jointLag * jointLag)
+                        if (mag2 > maxLag * maxLag)
                         {
-                            float k = jointLag / (float)Math.Sqrt(mag2);
+                            float k = maxLag / (float)Math.Sqrt(mag2);
                             ch.Points[i] = new Vector3(rx + dx * k, ry + dy * k, rz + dz * k);
                         }
                     }
@@ -14875,8 +14878,6 @@ namespace MikuPlayerReplacer
 #endif
                     }
                 }
-
-                ch.HairStep=dt;
 
                 // The bending and length passes move the joints directly. Feeding
                 // that correction back as velocity re-excites the light tip, which
@@ -14980,7 +14981,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0 && !ch.Hair)
+                    if (i == 0)
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or
@@ -15015,13 +15016,6 @@ namespace MikuPlayerReplacer
                             * Mathf.Lerp(3.2f, 1.0f, w);
                         up = Vector3.Slerp(carried.normalized, bodyUp.normalized,
                             1f - Mathf.Exp(-rate * dt));
-                    }
-                    else if (ch.Hair)
-                    {
-                        // Each ribbon keeps its authored material frame; parallel
-                        // transport from a different strand segment erased curls'
-                        // rest roll and could accumulate a visible corkscrew.
-                        up=rootDelta*ch.RestUpWorld[i];
                     }
                     else if (i == 0)
                     {
@@ -18011,7 +18005,10 @@ namespace MikuPlayerReplacer
                         Vector3 anchor = pv.position + Quaternion.Euler(0f, _modelYaw, 0f) * localHead;
                         headSrc = Vector3.Lerp(headSrc, anchor, _faceDetach);
                     }
-                    _container.position += headSrc - _headBone.position;
+                    var eyeCamera=Camera.main;
+                    if(_hasModelEyeAnchor && _viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
+                        _container.position+=eyeCamera.transform.position-eyeCamera.transform.forward*.02f-_headBone.TransformPoint(_modelEyeHeadLocal);
+                    else _container.position += headSrc - _headBone.position;
                 }
 
                 // Turn skid: while the heading is detached and changing, the body

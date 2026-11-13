@@ -2018,6 +2018,16 @@ namespace MikuPlayerReplacer
             }
 
             ModelData model = new ModelData();
+            Vector3 eyeSum=Vector3.zero;int eyeCount=0;
+            foreach(var eye in src.Bones)
+            {
+                string n=((eye.Name??"")+" "+(eye.EnglishName??"")).ToLowerInvariant();
+                string compact=n.Replace("_","").Replace(".","").Replace("-","");
+                bool named=n.Contains("左目")||n.Contains("右目")||n.Contains("左眼")||n.Contains("右眼")
+                    ||Array.Exists(compact.Split(' '),v=>v=="lefteye"||v=="righteye"||v=="eyel"||v=="eyer");
+                if(named){eyeSum+=src.AlreadyUnitySpace?eye.Position:ToGame(eye.Position);eyeCount++;}
+            }
+            if(eyeCount>=2){model.HasEyeAnchor=true;model.EyePosition=eyeSum/eyeCount;}
             model.VrmSource = src.AlreadyUnitySpace;
             model.HasAuthoredSpringDefinition = src.VrmSpringDefined;
             model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
