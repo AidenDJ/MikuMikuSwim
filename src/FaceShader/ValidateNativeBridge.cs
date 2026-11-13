@@ -88,7 +88,7 @@ public static class ValidateNativeBridge
                 int neckIndex=(int)asset.GetType().GetField("NeckIndex").GetValue(asset);
                 var neck=neckIndex>=0?restored[neckIndex]:null;
                 var binding=bindingType.GetMethod("AttachPlayer").Invoke(null,new object[]{clone,asset,materials,8,head,neck});
-                var maskRoot=neck!=null&&head.IsChildOf(neck)?neck:head;
+                var maskRoot=head;
                 foreach(var spring in clone.GetComponentsInChildren<VRM.VRMSpringBone>(true))
                     if(spring.RootBones.Any(b=>b==null||!b.IsChildOf(clone.transform)))throw new Exception("Native spring was not rebound to clone bones");
                 var originals=instance.SkinnedMeshRenderers.ToArray();

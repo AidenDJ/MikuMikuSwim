@@ -462,7 +462,7 @@ namespace MikuPlayerReplacer
             }
             if(head==null)head=asset.Resolve(root.transform,asset.HeadIndex);
             if(neck==null&&asset.NeckIndex>=0)neck=asset.Resolve(root.transform,asset.NeckIndex);
-            binding.BuildNativeViews(root,neck!=null&&head.IsChildOf(neck)?neck:head,layer);
+            binding.BuildNativeViews(root,head,layer);
             var vrm10=root.GetComponent<Vrm10Instance>();
             if(vrm10!=null){vrm10.UpdateType=Vrm10Instance.UpdateTypes.None;vrm10.enabled=false;}
             var source10=asset.Instance.GetComponent<Vrm10Instance>();

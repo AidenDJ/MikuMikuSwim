@@ -252,9 +252,7 @@ namespace MikuPlayerReplacer
             bool first = cinematic || _viewApplied == 0 || _viewBlend <= 0.1f;
             if(_nativeBinding!=null)
             {
-                bool cameraInsideHead=cam!=null&&_headBone!=null
-                    &&(cam.transform.position-_headBone.position).sqrMagnitude<Mathf.Pow(Mathf.Max(.18f,_headHideDistance.Value)+cam.nearClipPlane*2f,2f);
-                _nativeBinding.SetFirstPerson((first||cameraInsideHead)&&(_hideHead.Value||cinematic));
+                _nativeBinding.SetFirstPerson(first&&(_hideHead.Value||cinematic));
                 _cinematicBodyHidden=false;
                 return;
             }

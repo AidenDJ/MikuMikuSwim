@@ -1091,7 +1091,7 @@ namespace MikuPlayerReplacer
                 // angular range. This is secondary bone motion, not a Bullet port.
                 float range=Mathf.Max(attached.RotationMin.magnitude,attached.RotationMax.magnitude)*Mathf.Rad2Deg;
                 settings.Limit=Mathf.Min(settings.Limit,range);
-                settings.Frequency=Mathf.Clamp(settings.Frequency+Mathf.Sqrt(attached.SpringRotation.magnitude/Mathf.Max(.1f,body.Mass)),settings.Frequency,26f);
+                if(attached.SpringRotation.sqrMagnitude>1e-6f)settings.Frequency=Mathf.Clamp(Mathf.Sqrt(attached.SpringRotation.magnitude/Mathf.Max(.1f,body.Mass)),6f,18f);
                 if(result[i]==null || settings.Limit<result[i].Limit)result[i]=settings;
             }
             return result;
@@ -2225,6 +2225,16 @@ namespace MikuPlayerReplacer
                     }
                 }
             }
+
+            // MMD's zero-alpha expression surfaces overlap the neutral face.
+            // Preserve their authored invisibility, while retaining the existing
+            // treatment of optional zero-alpha clothing. No model-name rules.
+            int[] headByMaterial=new int[src.Materials.Count],allByMaterial=new int[src.Materials.Count];
+            for(int t=0;t<triangleCount;t++)
+            {int m=triangleMaterial[t];if(m>=0 && m<allByMaterial.Length){allByMaterial[m]++;if(headTriangle[t])headByMaterial[m]++;}}
+            for(int m=0;m<allByMaterial.Length;m++)
+                model.Materials[m].AuthoredHiddenHead=src.Materials[m].Alpha<=0f && allByMaterial[m]>0
+                    && headByMaterial[m]>=allByMaterial[m]*.9f;
 
             string safeName = string.IsNullOrEmpty(modelName) ? "Model" : modelName.Trim();
             if (safeName == "Miku")

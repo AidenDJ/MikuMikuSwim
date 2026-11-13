@@ -4,6 +4,43 @@ namespace MikuPlayerReplacer
 {
     internal static class HairMotion
     {
+        // Implicit damped prediction followed by structural and compliant bend
+        // constraints. Bend acts on curvature, rather than aiming every joint
+        // independently at a cone, so a sheet keeps its authored silhouette.
+        public static void Integrate(Vector3[] p,Vector3[] previous,Vector3[] velocity,Vector3[] rest,float[] lengths,
+            Transform root,float dt,float lastStep,float stiffness,float wetGravity,float dryGravity,
+            float wetDrag,float dryDrag,bool surface,float waterY,bool dry)
+        {
+            float ratio=lastStep>0?Mathf.Clamp(dt/lastStep,.25f,4f):1;
+            for(int i=1;i<p.Length;i++)
+            {
+                var current=p[i];float air=dry?1:surface?Mathf.Clamp01((current.y-waterY+.05f)/.1f):0;
+                var v=(current-previous[i])*ratio*Mathf.Exp(-Mathf.Lerp(wetDrag,dryDrag,air)*dt);
+                v=Vector3.ClampMagnitude(v,2*dt);
+                previous[i]=current;velocity[i]=v;
+                p[i]=current+v+Vector3.down*(Mathf.Lerp(wetGravity,dryGravity,air)*dt*dt);
+            }
+            p[0]=root.TransformPoint(rest[0]);
+            float scale=root.lossyScale.x;
+            float compliance=1f/(Mathf.Max(.01f,stiffness)*20000f*dt*dt);
+            for(int pass=0;pass<6;pass++)
+            {
+                for(int i=1;i+1<p.Length;i++)
+                {
+                    Vector3 delta=p[i+1]-p[i-1];float distance=delta.magnitude;
+                    if(distance<1e-7f)continue;
+                    float target=(rest[i+1]-rest[i-1]).magnitude*Mathf.Abs(scale);
+                    float left=i==1?0:1;
+                    var correction=delta*((distance-target)/(distance*(left+1+compliance)));
+                    p[i-1]+=correction*left;p[i+1]-=correction;
+                }
+                for(int i=1;i<p.Length;i++)
+                {
+                    var delta=p[i]-p[i-1];float length=delta.magnitude;
+                    if(length>1e-7f)p[i]=p[i-1]+delta*(lengths[i-1]/length);
+                }
+            }
+        }
         public static void Transport(Vector3[] points,Vector3[] previous,Vector3[] velocities,
             Vector3 oldRoot,Vector3 root,Quaternion turn,float carry)
         {

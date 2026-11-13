@@ -46,7 +46,7 @@ public static class ValidateSoftBones
                 root.transform.rotation=Quaternion.Euler(swim?90:0,t<3?Mathf.Sin(t*4)*50:0,t<3?Mathf.Sin(t*7)*5:0);
                 step.Invoke(motion,new object[]{dt,true});
                 float angle=Quaternion.Angle(rest,bone.localRotation);max=Mathf.Max(max,angle);
-                if(angle>(kind==1?8.02f:22.02f) || float.IsNaN(angle))throw new Exception("Unbounded soft motion");
+                if(angle>(kind==1?12.02f:22.02f) || float.IsNaN(angle))throw new Exception("Unbounded soft motion");
                 if(bone.localPosition!=pos || bone.localScale!=scale)throw new Exception("Soft bone stretched");
                 if(t>5 && t<5.9f)constant=Mathf.Max(constant,angle);
             }
@@ -88,7 +88,7 @@ public static class ValidateSoftBones
                 solver.GetMethod("Step").Invoke(motion,new object[]{1f/60,true});
                 max=Mathf.Max(max,Quaternion.Angle(Quaternion.identity,bone.localRotation));
             }
-            float limit=kind==1?8:22;
+            float limit=kind==1?12:22;
             if(max>limit+.03f || max<limit*.9f)throw new Exception("Soft angle limit was not exercised: "+max);
             root.transform.position+=Vector3.one*20;solver.GetMethod("Step").Invoke(motion,new object[]{1f/60,true});
             if(Quaternion.Angle(Quaternion.identity,bone.localRotation)>.03f)throw new Exception("Saturated spring survived teleport");

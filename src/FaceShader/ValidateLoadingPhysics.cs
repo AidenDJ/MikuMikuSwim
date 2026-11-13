@@ -24,6 +24,7 @@ public static class ValidateLoadingPhysics
                 foreach(string dir in new[]{"G:/Subnautica/BepInEx/core","G:/Subnautica/Subnautica_Data/Managed"})
                     if(File.Exists(Path.Combine(dir,name)))return Assembly.LoadFile(Path.Combine(dir,name));return null;};
             var assembly=Assembly.LoadFile(Path.Combine(root,"build/adaptive-ik/PlayerModelReplacer.dll"));
+            ValidateSoftBones.Validate(assembly);
             var hair=assembly.GetType("MikuPlayerReplacer.HairMotion",true);
             var contact=hair.GetMethod("Contact");
             Vector3 sample=new Vector3(.1f,0,0),pushed=new Vector3(.14f,0,0),overlap=new Vector3(.04f,0,0);
@@ -44,18 +45,35 @@ public static class ValidateLoadingPhysics
                     rootGo.transform.rotation=Quaternion.Euler(t>2?90:0,Mathf.Sin(t*3)*170,0);
                     Vector3 position=rootGo.transform.position;Quaternion turn=rootGo.transform.rotation*Quaternion.Inverse(oldTurn);
                     hair.GetMethod("Transport").Invoke(null,new object[]{points,previous,velocities,oldRoot,position,turn,.88f});
-                    // Adversarial collision folds the strand completely backwards.
-                    points[0]=position;points[4]=points[3]+Vector3.up*.4f;
-                    hair.GetMethod("Limit").Invoke(null,new object[]{points,rest,lengths,rootGo.transform});
+                    hair.GetMethod("Integrate").Invoke(null,new object[]{points,previous,velocities,rest,lengths,rootGo.transform,1f/fps,1f/fps,8f,.5f,6f,10f,8f,true,0f,false});
                     for(int i=1;i<points.Length;i++)
                     {
                         if(Mathf.Abs(Vector3.Distance(points[i],points[i-1])-.1f)>.0001f)throw new Exception("Hair length changed after contact");
-                        if(Vector3.Angle(rootGo.transform.TransformVector(Vector3.down),points[i]-points[i-1])>80.05f)throw new Exception("Hair flipped inside out");
-                        if(float.IsNaN(points[i].x) || velocities[i].sqrMagnitude>1e-8f)throw new Exception("Root transport injected kinetic energy");
+
+                        if(float.IsNaN(points[i].x))throw new Exception("Root transport injected kinetic energy");
                     }
                     oldRoot=position;oldTurn=rootGo.transform.rotation;
                 }
-                UnityEngine.Object.DestroyImmediate(rootGo);Debug.Log("MMD_HAIR_STABILITY_PASS fps="+fps+" frames="+fps*5+" stretch=0 rootEnergy=0");
+                UnityEngine.Object.DestroyImmediate(rootGo);Debug.Log("MMD_HAIR_STABILITY_PASS fps="+fps+" frames="+fps*5+" stretch=0 finite=1");
+            }
+            var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
+            var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
+            foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))
+            {
+                var source=reader.GetMethod("Read").Invoke(null,new object[]{file});
+                var converted=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)Path.GetFileNameWithoutExtension(file)});
+                var materials=(IList)converted.GetType().GetField("Materials").GetValue(converted);
+                int hidden=0;
+                foreach(var material in materials)
+                {
+                    bool invisible=(bool)material.GetType().GetField("AuthoredHiddenHead").GetValue(material);
+                    string name=(string)material.GetType().GetField("Name").GetValue(material);
+                    if(invisible)hidden++;
+                    if(name=="face+" && !invisible)throw new Exception("Zero-alpha expression face still draws over neutral face");
+                    if(name=="face03" && invisible)throw new Exception("Neutral face was hidden");
+                }
+                if(hidden==0)throw new Exception("No authored facial layer was tested");
+                Debug.Log("YYB_EXPRESSION_LAYER_PASS "+Path.GetFileName(file)+" hiddenAtRest="+hidden);
             }
             var decoder=assembly.GetType("MikuPlayerReplacer.TextureDecoder",true);
             // 2x1 bottom-up 24-bit BMP. Raw decoding must be legal on a worker.

@@ -13,8 +13,8 @@ namespace MikuPlayerReplacer
         public float Limit, Damping, Frequency;
         public static SoftBoneSettings Create(int kind, float drag)
         {
-            return new SoftBoneSettings { Kind=kind, Limit=kind==1?8f:22f,
-                Damping=Mathf.Lerp(.9f,1.25f,Mathf.Clamp01(drag)), Frequency=kind==1?18f:14f };
+            return new SoftBoneSettings { Kind=kind, Limit=kind==1?12f:22f,
+                Damping=kind==1?Mathf.Lerp(.65f,1f,Mathf.Clamp01(drag)):Mathf.Lerp(.9f,1.25f,Mathf.Clamp01(drag)), Frequency=kind==1?12f:14f };
         }
         private static readonly Regex Ear=new Regex(@"(^|[^a-z])(ears?)([lr0-9_ .-]|$)|^ear[lr][0-9]*$",RegexOptions.IgnoreCase);
         public static int Identify(string name)
@@ -40,7 +40,7 @@ namespace MikuPlayerReplacer
         public SoftBoneMotion(Transform bone,SoftBoneSettings settings,Vector3 axis,int depth)
         {
             Bone=bone;Settings=new SoftBoneSettings {Kind=settings.Kind,Damping=settings.Damping,
-                Frequency=settings.Frequency,Limit=settings.Limit/((depth+1)*(depth+1))};
+                Frequency=settings.Frequency,Limit=settings.Limit/(settings.Kind==1?(depth+1):((depth+1)*(depth+1)))};
             _rest=bone.localRotation;
             _axis=axis.sqrMagnitude>1e-8f?(_rest*axis.normalized):(_rest*Vector3.forward);
         }

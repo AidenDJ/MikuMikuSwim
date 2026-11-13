@@ -53,6 +53,7 @@ namespace MikuPlayerReplacer
     {
         public PmxPbrData Pbr;
         public bool FlatFace;
+        public bool AuthoredHiddenHead;
         public Material NativeMaterial;
         public string Name;
         public string Texture;
@@ -9063,6 +9064,15 @@ namespace MikuPlayerReplacer
 
         private Material CreateMaterial(MaterialData md, bool blend, float cutoff)
         {
+            if(md.AuthoredHiddenHead)
+            {
+                var invisible=new Material(NativeVrmLoader.GetShader("MMS/NativePBR"));
+                invisible.name="Miku_AuthoredHidden_"+md.Name;invisible.SetColor("_Color",Color.clear);
+                invisible.SetFloat("_Mode",3);invisible.SetInt("_SrcBlend",(int)BlendMode.SrcAlpha);
+                invisible.SetInt("_DstBlend",(int)BlendMode.OneMinusSrcAlpha);invisible.SetInt("_ZWrite",0);
+                invisible.EnableKeyword("_ALPHABLEND_ON");invisible.SetOverrideTag("RenderType","Transparent");invisible.renderQueue=3000;
+                return invisible;
+            }
             if(md.NativeMaterial!=null)
             {
                 var native=new Material(md.NativeMaterial);
@@ -14532,7 +14542,10 @@ namespace MikuPlayerReplacer
                 float gravityBase = ch.GravityScale * sway * dt * dt;
                 float dampScale = ch.DampingScale * dt;
                 float phase = ch.FlowPhase;
-                for (int i = 1; i < joints; i++)
+                if(ch.Hair)
+                    HairMotion.Integrate(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root,dt,ch.HairStep,
+                        bendK,waterGravity,chainAirGravity,waterDamp,chainAirDamp,surfaceOn,waterY,dryAll);
+                else for (int i = 1; i < joints; i++)
                 {
                     float w = (float)i / (joints - 1);
                     Vector3 p = ch.Points[i];
@@ -14637,7 +14650,7 @@ namespace MikuPlayerReplacer
                 // but the curvature is spread along its length, so drag accumulates
                 // towards the tip instead of rotating one stiff silhouette. The roots
                 // keep the model's curve, the ends straighten out in the current.
-                if (bendK > 0f && ch.RestBend != null)
+                if (!ch.Hair && bendK > 0f && ch.RestBend != null)
                 {
                     Quaternion rootRot = sheetFrame;
                     Quaternion invRootRot = Quaternion.Inverse(rootRot);
@@ -14861,7 +14874,6 @@ namespace MikuPlayerReplacer
                     }
                 }
 
-                if(ch.Hair && !ch.Light)HairMotion.Limit(ch.Points,ch.RestLocal,ch.Length,ch.Root);
                 ch.HairStep=dt;
 
                 // The bending and length passes move the joints directly. Feeding
@@ -17990,6 +18002,9 @@ namespace MikuPlayerReplacer
                         Vector3 anchor = pv.position + Quaternion.Euler(0f, _modelYaw, 0f) * localHead;
                         headSrc = Vector3.Lerp(headSrc, anchor, _faceDetach);
                     }
+                    var eyeCamera=Camera.main;
+                    if(_viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
+                        headSrc=eyeCamera.transform.position-eyeCamera.transform.up*.08f-eyeCamera.transform.forward*.06f;
                     _container.position += headSrc - _headBone.position;
                 }
 
