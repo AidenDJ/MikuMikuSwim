@@ -36,7 +36,8 @@ public static class ValidateAuthoredHairCollision
                 if(!(bool)collisionType.GetMethod("Deeper").Invoke(collision,new object[]{bones[1],root.transform.position,origin}))throw new Exception("Fringe can rotate deeper into head");
                 // Mask excludes group zero; the identical candidate must remain untouched.
                 Set(bodies.GetValue(1),"NonCollisionMask",1);
-                Vector3 ignored=(Vector3)resolve.Invoke(collision,new object[]{bones[1],origin,end,.3f,rest});
+                var maskedCollision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});
+                Vector3 ignored=(Vector3)resolve.Invoke(maskedCollision,new object[]{bones[1],origin,end,.3f,rest});
                 if(Vector3.Distance(ignored,end)>1e-6f)throw new Exception("Ignored PMX collision group still pushes hair");
                 Array joints=Array.CreateInstance(jointType,1);var joint=Activator.CreateInstance(jointType);
                 Set(joint,"RigidA",0);Set(joint,"RigidB",1);Set(joint,"RotationMin",Vector3.one*-.1f);Set(joint,"RotationMax",Vector3.one*.1f);joints.SetValue(joint,0);
@@ -45,16 +46,31 @@ public static class ValidateAuthoredHairCollision
                 Quaternion requested=root.transform.rotation*Quaternion.Euler(70,0,0)*Quaternion.Inverse(root.transform.rotation);
                 Quaternion bounded=(Quaternion)collisionType.GetMethod("BoundSwing").Invoke(attached,new object[]{bones[1],requested});
                 if(Quaternion.Angle(Quaternion.identity,bounded)>6f)throw new Exception("Authored fringe joint rotation limit ignored");
+                Vector3 restEnd=root.transform.TransformPoint(new Vector3(-.3f,0,0));
+                bool tunnels=(bool)collisionType.GetMethod("DeeperSegment").Invoke(attached,new object[]{bones[1],origin,end,restEnd});
+                if(!tunnels)throw new Exception("Fringe midpoint tunnels through linked/masked head collider");
+                if((bool)collisionType.GetMethod("DeeperSegment").Invoke(attached,new object[]{bones[1],origin,restEnd,restEnd}))throw new Exception("Authored rest overlap was removed");
+                Set(bodies.GetValue(1),"NonCollisionMask",0);
+                var surfaceCollision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});
+                Vector3 surfaceOrigin=root.transform.TransformPoint(new Vector3(-.15f,-.1f,0));
+                Vector3 surfaceEnd=root.transform.TransformPoint(new Vector3(-.15f,.2f,0));
+                Vector3 shell=root.transform.TransformVector(new Vector3(.1f,0,0));
+                var surface=(Vector3)collisionType.GetMethod("ResolveSurface").Invoke(surfaceCollision,new object[]{bones[1],surfaceOrigin,surfaceEnd,.3f,rest,shell,shell,0f});
+                if(Mathf.Abs(Vector3.Distance(surfaceOrigin,surface)-.3f)>1e-5f)throw new Exception("Surface collision stretches offset hair");
+                if(Vector3.Distance(surface,surfaceEnd)<.0001f)throw new Exception("Hair card offset ignored");
                 UnityEngine.Object.DestroyImmediate(root);
                 Debug.Log("AUTHORED_HAIR_CONTACT_PASS shape="+shape+" pitch="+pitch+" length=fixed mask=honored fringe=protected frames=100");
             }
             var reader=asm.GetType("MikuPlayerReplacer.PmxReader");var converter=asm.GetType("MikuPlayerReplacer.PmxConverter");
             string catalog="G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models";
             var paths=Directory.GetFiles(catalog+"/YYB Hatsune Miku_10th new model","*.pmx").ToList();
-            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装"})paths.Add(Directory.GetFiles(catalog+"/"+folder,"*.pmx",SearchOption.AllDirectories).First());
+            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装","YYB Miku"})paths.Add(Directory.GetFiles(catalog+"/"+folder,"*.pmx",SearchOption.AllDirectories).First());
             foreach(string path in paths)
             {
-                var source=reader.GetMethod("Read").Invoke(null,new object[]{path});var data=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)Path.GetFileName(path)});
+                var source=reader.GetMethod("Read").Invoke(null,new object[]{path});
+                int[] classified=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
+                Debug.Log("HAIR_RIG_CLASSIFICATION "+Path.GetFileName(Path.GetDirectoryName(path))+" hairBones="+classified.Count(kind=>(kind&1)!=0));
+                var data=converter.GetMethod("Convert").Invoke(null,new[]{source,(object)Path.GetFileName(path)});
                 var definition=data.GetType().GetField("MmdHair").GetValue(data);if(definition==null)throw new Exception("Missing authored definition");
                 var meta=(IList)data.GetType().GetField("Bones").GetValue(data);var root=new GameObject("real rig");var bones=new Transform[meta.Count];
                 for(int i=0;i<bones.Length;i++)

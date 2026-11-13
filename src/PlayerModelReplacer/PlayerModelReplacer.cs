@@ -13848,8 +13848,9 @@ namespace MikuPlayerReplacer
                 for(int i=ch.ScalpSegments+1;i<joints;i++)
                 {
                     int bone=Mathf.Min(i-1,ch.Bones.Length-1);
-                    ch.Points[i]=_mmdHair.Resolve(ch.Bones[bone],ch.Points[i-1],ch.Points[i],ch.Length[i-1],
-                        ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized);
+                    ch.Points[i]=_mmdHair.ResolveSurface(ch.Bones[bone],ch.Points[i-1],ch.Points[i],ch.Length[i-1],
+                        ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized,
+                        ShellOffset(ch,bone),ShellOffset(ch,Mathf.Min(i,ch.Bones.Length-1)),JointPad(ch,i,bone));
                 }
                 return;
             }
@@ -14961,7 +14962,7 @@ namespace MikuPlayerReplacer
                 // HairCollision one, so switching one off does not silently disable
                 // collision for the other.
                 bool collide = !ch.Light && (ch.Skirt ? skirtOn : hairCollide);
-                if (collide && (_colliders.Count > 0 || _bodySlices.Count > 0))
+                if (collide && (_mmdHair!=null || _colliders.Count > 0 || _bodySlices.Count > 0))
                 {
 #if ANDROID_PORT
                     // The cloth shell needs every joint's world rotation, which has
@@ -15057,7 +15058,7 @@ namespace MikuPlayerReplacer
                             Vector3 origin=ch.Root.TransformPoint(ch.RestLocal[0]);
                             Vector3 rest=ch.Root.TransformPoint(ch.RestLocal[i+1]);
                             Vector3 candidate=origin+ch.Swing*(rest-origin);
-                            if(_mmdHair.Deeper(ch.Bones[i],candidate,rest)){blocked=true;break;}
+                            if(_mmdHair.DeeperSegment(ch.Bones[i],origin,candidate,rest)){blocked=true;break;}
                         }
                         if(!blocked)break;
                         ch.Swing=Quaternion.Slerp(Quaternion.identity,ch.Swing,.5f);

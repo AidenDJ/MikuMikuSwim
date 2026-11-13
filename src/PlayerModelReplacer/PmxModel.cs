@@ -1110,7 +1110,14 @@ namespace MikuPlayerReplacer
                 children[parent].Add(i);
             }
             for(int i=0;i<count;i++) ResolveMotionKind(source,i,kinds,state,children);
+            int[] named=(int[])kinds.Clone();
+            bool hasNamedHair=Array.Exists(named,kind=>(kind&MotionHair)!=0);
             InferSecondaryMotion(source,kinds,children);
+            // A material shared by several helpers is not evidence that each
+            // helper is another independently simulated hair strand. Prefer the
+            // named/inherited rig; geometry fallback handles unnamed long shells.
+            if(hasNamedHair)
+                for(int i=0;i<count;i++)if((named[i]&MotionHair)==0 && (kinds[i]&MotionHair)!=0)kinds[i]=named[i];
             if(source.VrmSpringDefined)
                 for(int i=0;i<count;i++)
                 {

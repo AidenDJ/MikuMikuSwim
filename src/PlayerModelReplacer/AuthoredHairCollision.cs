@@ -14,10 +14,13 @@ namespace MikuPlayerReplacer
     {
         sealed class Primitive
         {
-            public int Source,Shape;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
+            public int Source,Shape;public bool Head;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
         }
         sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame;public Vector3 Min,Max;}
         readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
+        sealed class Candidate {public Primitive Body;public float Radius;}
+        readonly Dictionary<Transform,Candidate[]> candidateCache=new Dictionary<Transform,Candidate[]>();
+        readonly List<Primitive> headObstacles=new List<Primitive>();
         readonly MmdHairDefinition data;readonly List<Primitive> colliders=new List<Primitive>();
         readonly Dictionary<Transform,int> owners=new Dictionary<Transform,int>();readonly HashSet<long> linked=new HashSet<long>();
         public int Count {get{return colliders.Count;}}
@@ -39,7 +42,10 @@ namespace MikuPlayerReplacer
                 Vector3 p=new Vector3(-body.Position.x,body.Position.y,-body.Position.z)*.08f;
                 Quaternion r=Quaternion.Euler(-body.Rotation.x*Mathf.Rad2Deg,body.Rotation.y*Mathf.Rad2Deg,-body.Rotation.z*Mathf.Rad2Deg);
                 Matrix4x4 world=armature.localToWorldMatrix*Matrix4x4.TRS(p,r,Vector3.one);
-                colliders.Add(new Primitive{Source=i,Shape=body.Shape,Bone=bones[bone],Offset=bones[bone].worldToLocalMatrix*world,Size=body.Size*.08f});
+                string name=bones[bone].name;
+                var primitive=new Primitive{Source=i,Shape=body.Shape,Bone=bones[bone],Offset=bones[bone].worldToLocalMatrix*world,Size=body.Size*.08f,
+                    Head=name=="head_rig"||name=="head"||name=="頭"||name=="头"};
+                colliders.Add(primitive);if(primitive.Head)headObstacles.Add(primitive);
             }
             foreach(var joint in data.Joints)
             {
@@ -78,6 +84,13 @@ namespace MikuPlayerReplacer
             radius=Mathf.Max(.001f,a.Size.x*.08f*target.Scale);
             return own!=target.Source&&!linked.Contains(Pair(own,target.Source))
                 &&(a.NonCollisionMask&(1<<b.Group))==0&&(b.NonCollisionMask&(1<<a.Group))==0;
+        }
+        Candidate[] Candidates(Transform bone)
+        {
+            Candidate[] cached;if(candidateCache.TryGetValue(bone,out cached))return cached;
+            var list=new List<Candidate>();
+            foreach(var p in colliders){float radius;if(Eligible(bone,p,out radius))list.Add(new Candidate{Body=p,Radius=radius});}
+            cached=list.ToArray();candidateCache[bone]=cached;return cached;
         }
         static float Distance(Primitive p,Vector3 local,out Vector3 normal,out Vector3 surface)
         {
@@ -123,21 +136,42 @@ namespace MikuPlayerReplacer
             }
             return false;
         }
+        public bool DeeperSegment(Transform bone,Vector3 origin,Vector3 candidate,Vector3 authored)
+        {
+            // This is a render-surface safeguard. Directly linked MMD bodies
+            // normally skip contact and rely on their angular joint; they still
+            // must not allow the fringe surface to tunnel through the skull.
+            foreach(var p in headObstacles)
+                for(int step=1;step<=4;step++)
+                {
+                    float t=step*.25f;Vector3 n,s;
+                    Vector3 current=Vector3.Lerp(origin,candidate,t),rest=Vector3.Lerp(origin,authored,t);
+                    if((current-p.Center).sqrMagnitude>(p.Bound+.002f)*(p.Bound+.002f))continue;
+                    float depth=Distance(p,p.Inverse.MultiplyPoint3x4(current),out n,out s)*p.Scale;
+                    float baseline=Distance(p,p.Inverse.MultiplyPoint3x4(rest),out n,out s)*p.Scale;
+                    if(depth<Mathf.Min(.002f,baseline)-.001f)return true;
+                }
+            return false;
+        }
         public Vector3 Resolve(Transform bone,Vector3 origin,Vector3 point,float length,Vector3 rest)
+        {return ResolveSurface(bone,origin,point,length,rest,Vector3.zero,Vector3.zero,0f);}
+        public Vector3 ResolveSurface(Transform bone,Vector3 origin,Vector3 point,float length,Vector3 rest,Vector3 shell0,Vector3 shell1,float padding)
         {
             if(length<1e-6f)return point;
-            for(int pass=0;pass<2;pass++)foreach(var p in colliders)
+            Candidate[] candidates=Candidates(bone);
+            for(int pass=0;pass<2;pass++)foreach(var candidate in candidates)
             {
-                float radius;if(!Eligible(bone,p,out radius))continue;
+                Primitive p=candidate.Body;float radius=Mathf.Max(candidate.Radius,padding);
                 Vector3 axis=point-origin;float fraction=Mathf.Clamp01(Vector3.Dot(p.Center-origin,axis)/Mathf.Max(1e-12f,axis.sqrMagnitude));
-                if((p.Center-origin-axis*fraction).sqrMagnitude>Mathf.Pow(p.Bound+radius,2))continue;
+                float bound=p.Bound+radius+Mathf.Max(shell0.magnitude,shell1.magnitude);
+                if((p.Center-origin-axis*fraction).sqrMagnitude>bound*bound)continue;
                 for(int k=1;k<=4;k++)
                 {
-                    float f=k*.25f;Vector3 sample=Vector3.Lerp(origin,point,f),normal,surface;
+                    float f=k*.25f;Vector3 shell=Vector3.Lerp(shell0,shell1,f),sample=Vector3.Lerp(origin,point,f)+shell,normal,surface;
                     float distance=Distance(p,p.Inverse.MultiplyPoint3x4(sample),out normal,out surface)*p.Scale;
                     if(distance>=radius)continue;
                     Vector3 worldNormal=p.World.MultiplyVector(normal).normalized;
-                    float plane=(Vector3.Dot(p.World.MultiplyPoint3x4(surface)-origin,worldNormal)+radius)/f;
+                    float plane=(Vector3.Dot(p.World.MultiplyPoint3x4(surface)-shell-origin,worldNormal)+radius)/f;
                     float cosine=plane/length;if(cosine>1||cosine< -1)continue;
                     Vector3 direction=(point-origin).normalized;if(Vector3.Dot(direction,worldNormal)>=cosine)continue;
                     Vector3 tangent=Vector3.ProjectOnPlane(direction,worldNormal);
