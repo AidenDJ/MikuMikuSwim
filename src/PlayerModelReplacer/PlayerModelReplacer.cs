@@ -840,6 +840,7 @@ namespace MikuPlayerReplacer
             public Transform[] SpringColliderBones;
             public float SpringStep;
             public float SpringSwingLimit;
+            public int ScalpSegments;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
             public Transform[] Bones;
@@ -13626,9 +13627,12 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private readonly List<ClothCollider> _hairBodyCapsules=new List<ClothCollider>();
+
         private void GatherClothColliders()
         {
             _colliders.Clear();
+            _hairBodyCapsules.Clear();
             _limbCollisionActive = _limbCollision == null || _limbCollision.Value;
             UpdateLegMotion();
             // Hair and the skirt have separate switches but share the body capsules:
@@ -13639,6 +13643,23 @@ namespace MikuPlayerReplacer
             if ((!hairOn && !skirtOn) || _container == null)
             {
                 return;
+            }
+            if(hairOn)
+            {
+                foreach(var body in _bodySlices)
+                {
+                    if(!body.Pose.Valid || body.Bone==null || body.Frames==null || body.Frames.Length==0 || body.Arm)continue;
+                    string boneName=body.Bone.name.ToLowerInvariant();
+                    if(boneName.Contains("head") || boneName=="neck")continue;
+                    float radius=0;foreach(var r in body.Radii)radius=Mathf.Max(radius,Mathf.Max(r.x,r.y));
+                    radius=Mathf.Min(radius*Mathf.Abs(body.Pose.Scale),.24f*Mathf.Max(.5f,_container.lossyScale.x));
+                    if(radius>.001f)_hairBodyCapsules.Add(Collider(body.Pose.ToWorld(body.Frames[0]),body.Pose.ToWorld(body.Frames[body.Frames.Length-1]),radius,body.Leg));
+                }
+                if(CinematicActive() && Camera.main!=null)
+                {
+                    var camera=Camera.main;float radius=Mathf.Clamp(camera.nearClipPlane*.7f+.02f,.035f,.08f);
+                    _hairBodyCapsules.Add(Collider(camera.transform.position,camera.transform.position,radius));
+                }
             }
             // A fitted body volume beats anything we can guess at. When the model
             // has one it is the only body collider, so the cloth is blocked by the
@@ -13740,6 +13761,7 @@ namespace MikuPlayerReplacer
                     }
                 }
             }
+            if(hairOn && _bodySlices.Count==0)_hairBodyCapsules.AddRange(_colliders);
             if (!_collidersLogged)
             {
                 _collidersLogged = true;
@@ -13778,15 +13800,18 @@ namespace MikuPlayerReplacer
             SelectSlicesFor(ch);
             if(ch.Hair)
             {
-                for(int i=1;i<joints;i++)
+                for(int i=ch.ScalpSegments+1;i<joints;i++)
                 {
                     Vector3 origin=ch.Points[i-1],point=ch.Points[i];
                     Vector3 rest=ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized;
                     int b0=Mathf.Min(i-1,ch.Bones.Length-1),b1=Mathf.Min(i,ch.Bones.Length-1);
                     Vector3 shell0=ShellOffset(ch,b0),shell1=ShellOffset(ch,b1);
-                    for(int c=0;c<ch.ActiveCapCount;c++)
+                    int count=_hairBodyCapsules.Count>0?_hairBodyCapsules.Count:ch.ActiveCapCount;
+                    for(int c=0;c<count;c++)
                     {
-                        var capsule=_colliders[ch.ActiveCaps[c]];
+                        var capsule=_hairBodyCapsules.Count>0?_hairBodyCapsules[c]:_colliders[ch.ActiveCaps[c]];
+                        Vector3 center=(origin+point)*.5f;
+                        if(!CapsuleReaches(capsule,center.x,center.y,center.z,ch.Length[i-1]*.5f+.06f))continue;
                         float pad=JointPad(ch,i,b1);
                         point=HairCapsuleContact.Resolve(origin,point,shell0,shell1,capsule.A,capsule.B,ch.Length[i-1],capsule.Radius+pad,rest);
                     }
@@ -14744,6 +14769,8 @@ namespace MikuPlayerReplacer
 
                 // Keep the segments rigid. Three passes: with eight joints per tail,
                 // two leave visible kinks when the soft tip is pushed around.
+                if(ch.Hair && !ch.Light)
+                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);
                 ConstrainLengths(ch, 3);
 
                 // Fringe and sideburns only get a short leash: anything that has

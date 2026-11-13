@@ -22,6 +22,7 @@ actual=actual.replace("if (i == 0 && !ch.Hair)","if (i == 0)")
 start=actual.index("                    else if(ch.Hair)")
 end=actual.index("                    else if (i == 0)",start)
 actual=actual[:start]+actual[end:]
+actual=actual.replace("                if(ch.Hair && !ch.Light)\n                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);\n","")
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current

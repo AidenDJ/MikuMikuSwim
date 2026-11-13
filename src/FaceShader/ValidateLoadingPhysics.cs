@@ -43,6 +43,15 @@ public static class ValidateLoadingPhysics
             for(int step=0;step<100;step++)resolved=(Vector3)capsule.Invoke(null,new object[]{origin,resolved,Vector3.zero,Vector3.zero,new Vector3(0,-.1f,0),new Vector3(0,.1f,0),.4f,.08f,Vector3.back});
             if(Mathf.Abs(Vector3.Distance(origin,resolved)-.4f)>1e-5f)throw new Exception("Repeated hair contact drifted length");
             Debug.Log("HAIR_FIXED_LENGTH_CONTACT_PASS midpoint=outside iterations=100 stretch=0");
+            var scalpType=assembly.GetType("MikuPlayerReplacer.HairScalpAttachment");
+            var scalpRoot=new GameObject("scalp-attachment");
+            var scalpRest=Enumerable.Range(0,9).Select(i=>new Vector3(0,-i*.03f,0)).ToArray();
+            var scalpPoints=(Vector3[])scalpRest.Clone();var scalpPrevious=(Vector3[])scalpRest.Clone();var scalpVelocity=Enumerable.Repeat(Vector3.one,9).ToArray();
+            scalpRoot.transform.SetPositionAndRotation(new Vector3(2,1,-3),Quaternion.Euler(90,120,50));
+            int pinned=(int)scalpType.GetMethod("Pin").Invoke(null,new object[]{scalpPoints,scalpPrevious,scalpVelocity,scalpRest,Enumerable.Repeat(.03f,8).ToArray(),scalpRoot.transform});
+            if(pinned<3 || pinned>=8)throw new Exception("Scalp attachment did not preserve a free tip");
+            for(int i=1;i<=pinned;i++)if(Vector3.Distance(scalpPoints[i],scalpRoot.transform.TransformPoint(scalpRest[i]))>1e-6f || scalpVelocity[i]!=Vector3.zero)throw new Exception("Scalp lifts during swim/cinematic roll");
+            UnityEngine.Object.DestroyImmediate(scalpRoot);Debug.Log("SCALP_ATTACHMENT_PASS swimPitch=90 roll=50 pinned="+pinned+" freeTip=1");
             var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
             var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
             foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))
