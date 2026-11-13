@@ -52,6 +52,27 @@ public static class ValidateLoadingPhysics
             if(pinned<3 || pinned>=8)throw new Exception("Scalp attachment did not preserve a free tip");
             for(int i=1;i<=pinned;i++)if(Vector3.Distance(scalpPoints[i],scalpRoot.transform.TransformPoint(scalpRest[i]))>1e-6f || scalpVelocity[i]!=Vector3.zero)throw new Exception("Scalp lifts during swim/cinematic roll");
             UnityEngine.Object.DestroyImmediate(scalpRoot);Debug.Log("SCALP_ATTACHMENT_PASS swimPitch=90 roll=50 pinned="+pinned+" freeTip=1");
+            var sliceType=assembly.GetType("MikuPlayerReplacer.HairSliceContact");
+            var poseType=assembly.GetType("MikuPlayerReplacer.ClothCollisionPose");
+            foreach(float pitch in new[]{0f,90f})
+            {
+                Quaternion rotation=Quaternion.Euler(pitch,30,15);var matrix=Matrix4x4.TRS(new Vector3(1,2,3),rotation,Vector3.one);
+                var pose=Activator.CreateInstance(poseType,BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic,null,new object[]{matrix,matrix.inverse,Quaternion.Inverse(rotation),1f},null);
+                Vector3[] sliceFrames={new Vector3(0,-.25f,0),new Vector3(0,.25f,0)};Vector2[] radii={new Vector2(.2f,.08f),new Vector2(.2f,.08f)};
+                var resolve=sliceType.GetMethod("Resolve");
+                Vector3 outside=matrix.MultiplyPoint3x4(new Vector3(0,0,-.1f));
+                var unchanged=(Vector3)resolve.Invoke(null,new object[]{matrix.MultiplyPoint3x4(new Vector3(0,0,-.2f)),outside,Vector3.zero,Vector3.zero,.1f,rotation*Vector3.down,pose,sliceFrames,radii,-.5f,.5f,.1f,0f});
+                if(Vector3.Distance(outside,unchanged)>.00001f)throw new Exception("Flat back still inflated to maximum body radius");
+                Vector3 rootPoint=matrix.MultiplyPoint3x4(new Vector3(0,0,-.12f));
+                var sliceContact=(Vector3)resolve.Invoke(null,new object[]{rootPoint,matrix.MultiplyPoint3x4(Vector3.zero),Vector3.zero,Vector3.zero,.12f,rotation*Vector3.down,pose,sliceFrames,radii,-.5f,.5f,.1f,0f});
+                if(Mathf.Abs(Vector3.Distance(rootPoint,sliceContact)-.12f)>.00001f || matrix.inverse.MultiplyPoint3x4(sliceContact).z>-.079f)throw new Exception("Elliptical hair contact failed");
+                Debug.Log("HAIR_ELLIPSE_CONTACT_PASS pitch="+pitch+" outsideUnchanged=1 lengthPreserved=1");
+            }
+            var longRoot=new GameObject("long-first-bone");var longPoints=new[]{Vector3.zero,new Vector3(0,-.18f,0),new Vector3(0,-.36f,0)};
+            var longBefore=(Vector3[])longPoints.Clone();var longPrevious=(Vector3[])longPoints.Clone();var longVelocity=Enumerable.Repeat(Vector3.down,3).ToArray();
+            int longPinned=(int)scalpType.GetMethod("Pin").Invoke(null,new object[]{longPoints,longPrevious,longVelocity,longBefore,new[]{.18f,.18f},longRoot.transform});
+            if(longPinned!=0 || !longPoints.SequenceEqual(longBefore) || longVelocity[1]!=Vector3.down)throw new Exception("Long first hair bone cannot hang freely");
+            UnityEngine.Object.DestroyImmediate(longRoot);Debug.Log("LONG_FIRST_HAIR_BONE_PASS pinned=0 velocityPreserved=1");
             var reader=assembly.GetType("MikuPlayerReplacer.PmxReader",true);
             var converter=assembly.GetType("MikuPlayerReplacer.PmxConverter",true);
             foreach(string file in Directory.GetFiles("G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models/YYB Hatsune Miku_10th new model","*.pmx"))

@@ -13646,15 +13646,6 @@ namespace MikuPlayerReplacer
             }
             if(hairOn)
             {
-                foreach(var body in _bodySlices)
-                {
-                    if(!body.Pose.Valid || body.Bone==null || body.Frames==null || body.Frames.Length==0 || body.Arm)continue;
-                    string boneName=body.Bone.name.ToLowerInvariant();
-                    if(boneName.Contains("head") || boneName=="neck")continue;
-                    float radius=0;foreach(var r in body.Radii)radius=Mathf.Max(radius,Mathf.Max(r.x,r.y));
-                    radius=Mathf.Min(radius*Mathf.Abs(body.Pose.Scale),.24f*Mathf.Max(.5f,_container.lossyScale.x));
-                    if(radius>.001f)_hairBodyCapsules.Add(Collider(body.Pose.ToWorld(body.Frames[0]),body.Pose.ToWorld(body.Frames[body.Frames.Length-1]),radius,body.Leg));
-                }
                 if(CinematicActive() && Camera.main!=null)
                 {
                     var camera=Camera.main;float radius=Mathf.Clamp(camera.nearClipPlane*.7f+.02f,.035f,.08f);
@@ -13806,6 +13797,11 @@ namespace MikuPlayerReplacer
                     Vector3 rest=ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized;
                     int b0=Mathf.Min(i-1,ch.Bones.Length-1),b1=Mathf.Min(i,ch.Bones.Length-1);
                     Vector3 shell0=ShellOffset(ch,b0),shell1=ShellOffset(ch,b1);
+                    foreach(var body in _activeSlices)
+                    {
+                        if(body.Arm || body.Bone==_headBone || body.Bone==_neckBone)continue;
+                        point=HairSliceContact.Resolve(origin,point,shell0,shell1,ch.Length[i-1],rest,body.Pose,body.Frames,body.Radii,body.Y0,body.Step,body.Cap,JointPad(ch,i,b1));
+                    }
                     int count=_hairBodyCapsules.Count>0?_hairBodyCapsules.Count:ch.ActiveCapCount;
                     for(int c=0;c<count;c++)
                     {
