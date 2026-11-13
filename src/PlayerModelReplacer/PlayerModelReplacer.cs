@@ -507,8 +507,19 @@ namespace MikuPlayerReplacer
             public Task<ModelData> ParseTask;
             public float Since;
             public bool PrefetchStarted;
+            public List<Material> Materials;
+            public bool SharesWorn;
+            public bool[] Blend;
+            public readonly Dictionary<string,Texture2D> Textures=new Dictionary<string,Texture2D>();
+            public readonly List<Texture2D> Derived=new List<Texture2D>();
+            public Dictionary<string,string> Files;
+            public Dictionary<string,List<string>> Names,Stems;
+            public string TextureRoot;
+            public NativeVrmPreview NativePreview;
+            public double MaxStepMs;
         }
         private PreviewJob _pendingPreview;
+        private NativeVrmAsset _previewNativeAsset;
 
         // ---- runtime objects ----
         private Transform _container;
@@ -823,6 +834,7 @@ namespace MikuPlayerReplacer
             public NativeSpring Spring;
             public Transform[] SpringColliderBones;
             public float SpringStep;
+            public float HairStep;
             public float SpringSwingLimit;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
@@ -950,18 +962,7 @@ namespace MikuPlayerReplacer
         // only falls back to the synchronous decoder for BMP/TGA or failed files.
         // The list/dictionary are static because they must survive the BepInEx
         // manager object being destroyed between scenes.
-        private sealed class PrefetchJob
-        {
-            public string Path;
-            public string ModelId;
-            public UnityWebRequest Request;
-        }
-        private static readonly List<PrefetchJob> _prefetchJobs = new List<PrefetchJob>();
-        private static readonly Dictionary<string, Texture2D> _prefetchedTextures =
-            new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
-        private static readonly List<string> _prefetchOrder = new List<string>();
-        private static readonly HashSet<string> _prefetchRequested =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
 
         public static void Pump()
         {
@@ -4844,6 +4845,7 @@ namespace MikuPlayerReplacer
                 // Already built; just move the highlight. Clicking back to the
                 // model that is on screen also cancels a build that is still in
                 // flight for the one clicked in between.
+                ReleasePreviewJob(_pendingPreview);
                 _pendingPreview = null;
                 _previewModelIndex = index;
                 return;
@@ -4870,6 +4872,7 @@ namespace MikuPlayerReplacer
                 Logger.LogInfo("Preview swap: keeping " + (_previewModelId ?? "?") +
                     " on screen while " + id + " loads");
             }
+            ReleasePreviewJob(_pendingPreview);
             _pendingPreview = null;
 
             PreviewJob job = new PreviewJob();
@@ -4925,10 +4928,7 @@ namespace MikuPlayerReplacer
                 // replacement instead of retaining both sets of textures.
                 ReleasePreviewModel();_pendingPreview=job;_previewModelIndex=job.Index;
                 TrimNativeModelCache(null);
-                foreach(var request in _prefetchJobs){request.Request.Abort();request.Request.Dispose();}
-                _prefetchJobs.Clear();_prefetchRequested.Clear();
-                foreach(var texture in _prefetchedTextures.Values)if(texture!=null)Destroy(texture);
-                _prefetchedTextures.Clear();_prefetchOrder.Clear();
+                TexturePrefetch.Clear();
                 await new VRMShaders.RuntimeOnlyAwaitCaller().NextFrame();
                 if(_pendingPreview!=job)return null;
                 GC.Collect();
@@ -4994,6 +4994,7 @@ namespace MikuPlayerReplacer
             if(_pendingPreview!=null&&_pendingPreview.Data!=null&&_pendingPreview.Data.NativeVrm!=null)keep.Add(_pendingPreview.Data.NativeVrm);
             if(_previewRoot!=null)
             {
+                if(_previewNativeAsset!=null && _previewNativeAsset.IsAlive)keep.Add(_previewNativeAsset);
                 var binding=_previewRoot.GetComponentInChildren<NativeVrmBinding>(true);
                 if(binding!=null)keep.Add(binding.Asset);
             }
@@ -5061,9 +5062,14 @@ namespace MikuPlayerReplacer
 
             // Wait for the asynchronous decodes, but never forever: anything that
             // failed is filled in by the synchronous decoder during the build.
-            if (PendingTextureCount(job.Id) > 0 && Time.unscaledTime - job.Since < 10f)
+            try
             {
-                return;
+                if(!PreparePreviewStep(job))return;
+            }
+            catch(Exception error)
+            {
+                Logger.LogError("Preview preparation failed: "+error);
+                ReleasePreviewJob(job);_pendingPreview=null;_previewGeneration++;return;
             }
             _pendingPreview = null;
             // Hand-over in one frame: the previous preview stayed on screen for
@@ -5086,6 +5092,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+            if(job.Data.NativeVrm!=null || (_built && job.Id==ActiveModelId)){job.PrefetchStarted=true;job.Since=Time.unscaledTime;return;}
             Dictionary<string, string> savedFiles = _textureFiles;
             Dictionary<string, List<string>> savedNames = _textureNames;
             Dictionary<string, List<string>> savedStems = _textureStems;
@@ -5103,6 +5110,7 @@ namespace MikuPlayerReplacer
                 _data = job.Data;
                 _materialModelId = job.Id;
                 BuildTextureIndex(job.Entry.Folder, true);
+                job.Files=_textureFiles;job.Names=_textureNames;job.Stems=_textureStems;job.TextureRoot=_textureRoot;
                 PrefetchModelTextures(job.Data, job.Id);
             }
             catch (Exception e)
@@ -5127,6 +5135,78 @@ namespace MikuPlayerReplacer
             }
             job.PrefetchStarted = true;
             job.Since = Time.unscaledTime;
+        }
+
+        private static void ReleasePreviewJob(PreviewJob job)
+        {
+            if(job==null)return;
+            if(job.NativePreview!=null){job.NativePreview.Dispose();job.NativePreview=null;}
+            if(!job.SharesWorn && job.Materials!=null)foreach(var material in job.Materials)if(material!=null)Destroy(material);
+            foreach(var texture in job.Textures.Values)if(texture!=null)Destroy(texture);
+            foreach(var texture in job.Derived)if(texture!=null)Destroy(texture);
+            job.Materials=null;job.Textures.Clear();job.Derived.Clear();
+        }
+
+        private bool PreparePreviewStep(PreviewJob job)
+        {
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            if(job.Materials==null)
+            {
+                CaptureSuitTemplate(_diagSources);
+                job.SharesWorn=_built && _materials!=null && _data!=null && job.Id==ActiveModelId
+                    && _materials.Count==job.Data.Materials.Count;
+                job.Materials=job.SharesWorn?_materials:new List<Material>();
+                job.Blend=job.SharesWorn?_blendFlags:null;
+            }
+            if(job.Materials.Count<job.Data.Materials.Count)
+            {
+                // Material construction uses the plugin's resolver. Install it
+                // only for this step and restore before yielding to the game.
+                var files=_textureFiles;var names=_textureNames;var stems=_textureStems;var textureRoot=_textureRoot;
+                var data=_data;bool imported=_imported,repeat=_textureRepeat;string model=_materialModelId;
+                var textures=new Dictionary<string,Texture2D>(_textures);int derived=_derivedTextures.Count;
+                try
+                {
+                    _data=job.Data;_imported=_textureRepeat=true;_materialModelId=job.Id;
+                    _textures.Clear();foreach(var pair in job.Textures)_textures[pair.Key]=pair.Value;
+                    if(job.Data.NativeVrm==null)
+                    {
+                        if(job.Files==null){BuildTextureIndex(job.Entry.Folder,true);job.Files=_textureFiles;job.Names=_textureNames;job.Stems=_textureStems;job.TextureRoot=_textureRoot;}
+                        else{_textureFiles=job.Files;_textureNames=job.Names;_textureStems=job.Stems;_textureRoot=job.TextureRoot;}
+                    }
+                    if(job.Blend==null)job.Blend=GetBlendFlags(job.Id,job.Data);
+                    do
+                    {
+                        int i=job.Materials.Count;
+                        // Consume the next material as soon as its own image is
+                        // ready. Waiting for ALL 4K images first overflowed the
+                        // small prefetch cache and forced synchronous redecodes.
+                        if(job.Data.NativeVrm==null && Time.unscaledTime-job.Since<30f)
+                        {
+                            var candidates=TextureCandidates(job.Data.Materials[i].Texture);
+                            if(candidates.Exists(path=>TexturePrefetch.IsPending(path)))break;
+                        }
+                        job.Materials.Add(CreateMaterial(job.Data.Materials[i],job.Blend!=null&&i<job.Blend.Length&&job.Blend[i],CutoffFor(job.Id,i)));
+                    }while(job.Materials.Count<job.Data.Materials.Count && watch.Elapsed.TotalMilliseconds<4);
+                }
+                finally
+                {
+                    job.Textures.Clear();foreach(var pair in _textures)job.Textures[pair.Key]=pair.Value;
+                    if(_derivedTextures.Count>derived){job.Derived.AddRange(_derivedTextures.GetRange(derived,_derivedTextures.Count-derived));_derivedTextures.RemoveRange(derived,_derivedTextures.Count-derived);}
+                    _textures.Clear();foreach(var pair in textures)_textures[pair.Key]=pair.Value;
+                    _textureFiles=files;_textureNames=names;_textureStems=stems;_textureRoot=textureRoot;
+                    _data=data;_imported=imported;_textureRepeat=repeat;_materialModelId=model;
+                    job.MaxStepMs=Math.Max(job.MaxStepMs,watch.Elapsed.TotalMilliseconds);
+                }
+                // Always allow a frame between material work and mesh work.
+                return false;
+            }
+            if(job.Data.NativeVrm!=null)
+            {
+                if(job.NativePreview==null){job.NativePreview=new NativeVrmPreview(job.Data.NativeVrm,job.Materials,PdaModelTab.PreviewLayer);return false;}
+                bool ready=job.NativePreview.Step();job.MaxStepMs=Math.Max(job.MaxStepMs,job.NativePreview.MaxStepMs);return ready;
+            }
+            return true;
         }
 
         private void BuildPreviewNow(PreviewJob job)
@@ -5155,8 +5235,8 @@ namespace MikuPlayerReplacer
             // Previewing the model that is already worn: the materials and decoded
             // textures in memory are exactly this model's, so borrowing them makes
             // opening the page instant instead of decoding everything a second time.
-            bool shareWorn = _built && _materials != null && _data != null &&
-                _materials.Count == data.Materials.Count && id == ActiveModelId;
+            bool shareWorn = job.Materials!=null?job.SharesWorn:(_built && _materials != null && _data != null &&
+                _materials.Count == data.Materials.Count && id == ActiveModelId);
             // CreateMaterial can derive textures (the list is currently empty, but
             // the bookkeeping stays for any future bake). Derived ones belong to
             // this preview, not to the worn model, so they are moved out of the
@@ -5168,7 +5248,14 @@ namespace MikuPlayerReplacer
             Transform root = null;
             try
             {
-                if (shareWorn)
+                if(job.Materials!=null)
+                {
+                    materials=job.Materials;blend=job.Blend;
+                    _previewMaterialNames=shareWorn?null:data.Materials.ConvertAll(m=>m.Name??"");
+                    _textures.Clear();foreach(var pair in job.Textures)_textures[pair.Key]=pair.Value;
+                    _derivedTextures.AddRange(job.Derived);job.Derived.Clear();
+                }
+                else if (shareWorn)
                 {
                     materials = _materials;
                     _previewMaterialNames = null;
@@ -5219,10 +5306,8 @@ namespace MikuPlayerReplacer
                 List<Renderer> built = new List<Renderer>();
                 if(data.NativeVrm!=null)
                 {
-                    var native=Instantiate(data.NativeVrm.Instance.gameObject);
-                    native.name="NativeVRM_Preview";native.transform.SetParent(root,false);
-                    NativeVrmBinding.Attach(native,data.NativeVrm,materials,PdaModelTab.PreviewLayer);
-                    native.SetActive(true);
+                    var native=job.NativePreview.Take();job.NativePreview.Dispose();job.NativePreview=null;
+                    native.transform.SetParent(root,false);native.SetActive(true);
                     foreach(var renderer in native.GetComponentsInChildren<Renderer>(true))
                     {renderer.enabled=false;built.Add(renderer);}
                     RecordNativeParts(native,data,materials,true);
@@ -5319,6 +5404,7 @@ namespace MikuPlayerReplacer
                 _previewMaterials = shareWorn ? null : materials;
                 _previewSharedAssets = shareWorn;
                 _previewRoot = root;
+                _previewNativeAsset=data.NativeVrm;
                 _previewModelRenderers = built.ToArray();
                 _previewModelId = id;
                 _previewModelIndex = index;
@@ -5335,12 +5421,16 @@ namespace MikuPlayerReplacer
                     "Preview built: {0} mesh(es), {1} material(s){2} in {3} ms",
                     built.Count, materials.Count, shareWorn ? " (worn assets reused)" : "",
                     watch.ElapsedMilliseconds));
+                Logger.LogInfo("Preview preparation peak step: "+job.MaxStepMs.ToString("F1")+" ms; materials/VRM meshes spread across frames");
             }
             catch (Exception e)
             {
                 Logger.LogError("Could not build the preview: " + e);
+                if(job.NativePreview!=null){job.NativePreview.Dispose();job.NativePreview=null;}
                 if (root != null)
                 {
+                    foreach(var filter in root.GetComponentsInChildren<MeshFilter>(true))
+                        if(filter.sharedMesh!=null && !NativeVrmLoader.Owns(filter.sharedMesh))Destroy(filter.sharedMesh);
                     Destroy(root.gameObject);
                 }
                 if (!shareWorn && materials != null)
@@ -5502,6 +5592,8 @@ namespace MikuPlayerReplacer
 
         internal void ReleasePreviewModel()
         {
+            ReleasePreviewJob(_pendingPreview);
+            _previewNativeAsset=null;
             if (_previewRoot != null)
             {
                 MeshFilter[] filters = _previewRoot.GetComponentsInChildren<MeshFilter>(true);
@@ -6157,7 +6249,7 @@ namespace MikuPlayerReplacer
             for(int i=0;i<_modelCatalog.Count;i++)if(ModelId(_modelCatalog[i])==selected){_previewModelIndex=i;break;}
             if(_pendingPreview!=null)
             {
-                if(_previewModelIndex<0)_pendingPreview=null;
+                if(_previewModelIndex<0){ReleasePreviewJob(_pendingPreview);_pendingPreview=null;}
                 else _pendingPreview.Index=_previewModelIndex;
             }
             // A model folder may have been replaced: do not keep alpha results
@@ -7310,7 +7402,7 @@ namespace MikuPlayerReplacer
             // Finish any background texture loads. This happens before the model
             // build so LoadTexture can take the decoded textures instead of
             // decoding them synchronously.
-            PumpTexturePrefetches();
+            TexturePrefetch.PumpTexturePrefetches();
 
             // The preview objects live in the scene; a scene load destroys them but
             // leaves the materials and textures cached here. Free them. A preview
@@ -9870,160 +9962,13 @@ namespace MikuPlayerReplacer
                     }
                     // TextureCandidates is ordered: the first existing file is the
                     // one the synchronous path would decode, so only prefetch that.
-                    if (IsAsyncDecodable(path))
+                    if (TexturePrefetch.IsAsyncDecodable(path))
                     {
-                        StartTexturePrefetch(path, modelId);
+                        TexturePrefetch.StartTexturePrefetch(path, modelId);
                     }
                     break;
                 }
             }
-        }
-
-        private static bool IsAsyncDecodable(string path)
-        {
-            string ext = Path.GetExtension(path);
-            return string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static void StartTexturePrefetch(string path, string modelId)
-        {
-            if (string.IsNullOrEmpty(path) ||
-                _prefetchRequested.Contains(path) ||
-                _prefetchedTextures.ContainsKey(path))
-            {
-                return;
-            }
-            UnityWebRequest request = null;
-            try
-            {
-                // A file URI also handles spaces and non-ASCII folder names.
-                Uri uri = new Uri(path);
-                request = UnityWebRequestTexture.GetTexture(uri.AbsoluteUri, false);
-                request.SendWebRequest();
-            }
-            catch (Exception)
-            {
-                if (request != null)
-                {
-                    request.Dispose();
-                }
-                return;
-            }
-            _prefetchRequested.Add(path);
-            PrefetchJob job = new PrefetchJob();
-            job.Path = path;
-            job.ModelId = modelId ?? "";
-            job.Request = request;
-            _prefetchJobs.Add(job);
-        }
-
-        private static void PumpTexturePrefetches()
-        {
-            if (_prefetchJobs.Count == 0)
-            {
-                return;
-            }
-            for (int i = _prefetchJobs.Count - 1; i >= 0; i--)
-            {
-                PrefetchJob job = _prefetchJobs[i];
-                UnityWebRequest request = job.Request;
-                if (request == null)
-                {
-                    _prefetchJobs.RemoveAt(i);
-                    _prefetchRequested.Remove(job.Path);
-                    continue;
-                }
-                if (!request.isDone)
-                {
-                    continue;
-                }
-                _prefetchJobs.RemoveAt(i);
-                _prefetchRequested.Remove(job.Path);
-                Texture2D tex = null;
-                try
-                {
-                    if (!request.isNetworkError && !request.isHttpError &&
-                        string.IsNullOrEmpty(request.error))
-                    {
-                        tex = DownloadHandlerTexture.GetContent(request);
-                    }
-                }
-                catch (Exception)
-                {
-                    tex = null;
-                }
-                request.Dispose();
-                if (tex == null)
-                {
-                    continue;
-                }
-                Texture2D old;
-                if (_prefetchedTextures.TryGetValue(job.Path, out old) && old != null)
-                {
-                    Destroy(old);
-                }
-                _prefetchedTextures[job.Path] = tex;
-                _prefetchOrder.Add(job.Path);
-                TrimPrefetchCache();
-            }
-        }
-
-        // The cache only exists to bridge the gap between "requested" and "model
-        // built"; a switched-away model can leave a few unused textures behind.
-        // Bound the VRAM instead of holding every previewed model forever.
-        private static void TrimPrefetchCache()
-        {
-            long bytes=0;
-            foreach(var texture in _prefetchedTextures.Values)
-                if(texture!=null)bytes+=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(texture);
-            while (_prefetchOrder.Count > 0 && (_prefetchOrder.Count > 48 || bytes>128L*1024*1024))
-            {
-                string path = _prefetchOrder[0];
-                _prefetchOrder.RemoveAt(0);
-                Texture2D tex;
-                if (_prefetchedTextures.TryGetValue(path, out tex))
-                {
-                    _prefetchedTextures.Remove(path);
-                    if (tex != null)
-                    {
-                        bytes-=UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(tex);
-                        Destroy(tex);
-                    }
-                }
-            }
-        }
-
-        private static Texture2D TakePrefetchedTexture(string path)
-        {
-            Texture2D tex;
-            if (string.IsNullOrEmpty(path) || !_prefetchedTextures.TryGetValue(path, out tex))
-            {
-                return null;
-            }
-            _prefetchedTextures.Remove(path);
-            _prefetchOrder.Remove(path);
-            if (tex == null)
-            {
-                return null;
-            }
-            return tex;
-        }
-
-        private static int PendingTextureCount(string modelId)
-        {
-            int count = 0;
-            string id = modelId ?? "";
-            for (int i = 0; i < _prefetchJobs.Count; i++)
-            {
-                if (string.Equals(_prefetchJobs[i].ModelId ?? "", id,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    count++;
-                }
-            }
-            return count;
         }
 
         private Texture2D LoadPbrMap(string path,bool linear,bool normal=false,bool flip=false)
@@ -10066,7 +10011,7 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < paths.Count && tex == null; i++)
             {
                 // Prefer a texture the background request already decoded.
-                tex = TakePrefetchedTexture(paths[i]);
+                tex = TexturePrefetch.TakePrefetchedTexture(paths[i]);
                 if (tex == null)
                 {
                     tex = DecodeTexture(paths[i]);
@@ -12912,6 +12857,7 @@ namespace MikuPlayerReplacer
                     // the dry portion, so swimming is unchanged.
                     ch.AirGravityScale = 1.8f;
                     ch.AirDampScale = 2.6f;
+                    ch.MaxLag=Mathf.Clamp(total*.45f,.04f,.24f)*Mathf.Max(.5f,_container.lossyScale.x);
                 }
             }
             if (single && ch.MaxLag <= 0f)
@@ -13816,6 +13762,14 @@ namespace MikuPlayerReplacer
                 float pad = JointPad(ch, i, boneIndex);
                 Vector3 sample = PushSampleOutOfBody(ch, i, boneIndex, pad,
                     ch.Points[i] + shell);
+                if(ch.Hair)
+                {
+                    Vector3 rest=ch.Root.TransformPoint(ch.RestLocal[i]);
+                    if(ch.Shell!=null && boneIndex<ch.Shell.Length)
+                        rest+=(ch.Root.rotation*ch.RestRootInverse*ch.RestRotWorld[boneIndex])*ch.Shell[boneIndex];
+                    Vector3 allowance=PushSampleOutOfBody(ch,i,boneIndex,pad,rest)-rest;
+                    sample=HairMotion.Contact(ch.Points[i]+shell,sample,allowance);
+                }
                 ch.Points[i] = sample - shell;
             }
 
@@ -14499,20 +14453,17 @@ namespace MikuPlayerReplacer
                 // centimetres per frame, but has to keep simulating, not reset.
                 Vector3 rootNow = ch.Root.position;
                 bool snapped = !ch.HasLastRoot || (rootNow - ch.LastRoot).sqrMagnitude > 1f;
-                if (!snapped && cinematic && ch.Hair)
+                if (!snapped && ch.Hair)
                 {
                     // Scripted head roll is attachment motion, not a water
                     // impulse. Carry both Verlet states through the same rigid
                     // transform so the hair follows without injected velocity.
                     Quaternion turn = ch.Root.rotation * Quaternion.Inverse(ch.LastRootRotation);
-                    for (int i = 0; i < joints; i++)
-                    {
-                        ch.Points[i] = rootNow + turn * (ch.Points[i] - ch.LastRoot);
-                        ch.Prev[i] = rootNow + turn * (ch.Prev[i] - ch.LastRoot);
-                        ch.Vel[i] = turn * ch.Vel[i];
-                    }
-                    ch.SheetFrame = turn * ch.SheetFrame;
-                    ch.Swing = turn * ch.Swing * Quaternion.Inverse(turn);
+                    float carry=cinematic?1f:.88f;
+                    HairMotion.Transport(ch.Points,ch.Prev,ch.Vel,ch.LastRoot,rootNow,turn,carry);
+                    Quaternion carried=Quaternion.Slerp(Quaternion.identity,turn,carry);
+                    ch.SheetFrame = carried * ch.SheetFrame;
+                    ch.Swing = carried * ch.Swing * Quaternion.Inverse(carried);
                 }
                 ch.LastRoot = rootNow;
                 ch.LastRootRotation = ch.Root.rotation;
@@ -14634,9 +14585,10 @@ namespace MikuPlayerReplacer
                     }
 
                     Vector3 prev = ch.Prev[i];
-                    float vx = px - prev.x;
-                    float vy = py - prev.y;
-                    float vz = pz - prev.z;
+                    float ratio=ch.Hair && ch.HairStep>0f?Mathf.Clamp(dt/ch.HairStep,.25f,4f):1f;
+                    float vx = (px - prev.x)*ratio;
+                    float vy = (py - prev.y)*ratio;
+                    float vz = (pz - prev.z)*ratio;
                     float along = vx * dx + vy * dy + vz * dz;
                     // Along-strand motion keeps more of the frame than the sideways
                     // part, which is what makes hair slip through the water.
@@ -14665,9 +14617,10 @@ namespace MikuPlayerReplacer
                     // and an uncapped whip can fling a joint across the screen. 12 cm
                     // per frame is over 7 m/s at 60 fps, far beyond any swim motion.
                     float stepLen2 = stepX * stepX + stepY * stepY + stepZ * stepZ;
-                    if (stepLen2 > 0.0144f)
+                    float maxStep=ch.Hair?2f*dt:.12f;
+                    if (stepLen2 > maxStep*maxStep)
                     {
-                        float k = 0.12f / (float)Math.Sqrt(stepLen2);
+                        float k = maxStep / (float)Math.Sqrt(stepLen2);
                         stepX *= k;
                         stepY *= k;
                         stepZ *= k;
@@ -14908,6 +14861,9 @@ namespace MikuPlayerReplacer
                     }
                 }
 
+                if(ch.Hair && !ch.Light)HairMotion.Limit(ch.Points,ch.RestLocal,ch.Length,ch.Root);
+                ch.HairStep=dt;
+
                 // The bending and length passes move the joints directly. Feeding
                 // that correction back as velocity re-excites the light tip, which
                 // then rings at close to the frame rate instead of drifting like hair.
@@ -14923,7 +14879,7 @@ namespace MikuPlayerReplacer
                     float cx = p.x - (prev.x + v.x);
                     float cy = p.y - (prev.y + v.y);
                     float cz = p.z - (prev.z + v.z);
-                    if (_data.VrmSource)
+                    if (_data.VrmSource || ch.Hair)
                     {
                         // Collision/length projection is positional correction,
                         // not spring energy. Do not feed it back into VRM chains.
@@ -15010,7 +14966,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0)
+                    if (i == 0 && !ch.Hair)
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or

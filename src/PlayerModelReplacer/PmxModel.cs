@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -2452,7 +2452,19 @@ namespace MikuPlayerReplacer
 
     internal static class TextureDecoder
     {
+        internal sealed class Pixels
+        {
+            public Color32[] Colors;public int Width,Height;
+            public Texture2D Upload()
+            {
+                var texture=new Texture2D(Width,Height,TextureFormat.RGBA32,true,false);
+                try{texture.SetPixels32(Colors);texture.Apply(true,false);return texture;}
+                catch{UnityEngine.Object.Destroy(texture);throw;}
+            }
+        }
         public static Texture2D Decode(byte[] data)
+        {var pixels=DecodePixels(data);return pixels==null?null:pixels.Upload();}
+        public static Pixels DecodePixels(byte[] data)
         {
             if (data == null || data.Length < 26)
             {
@@ -2471,7 +2483,7 @@ namespace MikuPlayerReplacer
             return DecodeTga(data);
         }
 
-        private static Texture2D Finish(Color32[] pixels, int width, int height)
+        private static Pixels Finish(Color32[] pixels, int width, int height)
         {
             // MMD reads BMP/TGA through D3DX, which treats a file with no alpha
             // data as opaque. A 32-bit file whose alpha bytes are all zero carries
@@ -2493,16 +2505,10 @@ namespace MikuPlayerReplacer
                     pixels[i].a = 255;
                 }
             }
-            Texture2D tex = new Texture2D(width, height, TextureFormat.RGBA32, true, false);
-            tex.SetPixels32(pixels);
-            // Keep the CPU copy readable: the translucency pass samples the alpha
-            // at each material's UVs, and an unreadable texture made every material
-            // fall back to "assume translucent", blending the whole model.
-            tex.Apply(true, false);
-            return tex;
+            return new Pixels{Colors=pixels,Width=width,Height=height};
         }
 
-        private static Texture2D DecodeBmp(byte[] d)
+        private static Pixels DecodeBmp(byte[] d)
         {
             try
             {
@@ -2569,7 +2575,7 @@ namespace MikuPlayerReplacer
         /// whole face ended up textured with an unreadable smear. Only the base
         /// level is decoded; the game and the alpha scan use it alone.
         /// </summary>
-        private static Texture2D DecodeDds(byte[] d)
+        private static Pixels DecodeDds(byte[] d)
         {
             try
             {
@@ -2759,7 +2765,7 @@ namespace MikuPlayerReplacer
             }
         }
 
-        private static Texture2D DecodeTga(byte[] d)
+        private static Pixels DecodeTga(byte[] d)
         {
             try
             {

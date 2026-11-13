@@ -599,8 +599,11 @@ namespace MikuPlayerReplacer
             foreach(var item in _visibility)if(item.Renderer!=null)
             {
                 bool visible=first?item.First:item.Third;
-                item.Renderer.enabled=visible;
-                item.Renderer.shadowCastingMode=visible?ShadowCastingMode.On:ShadowCastingMode.ShadowsOnly;
+                // Full third-person geometry supplies the shadow even while its
+                // head/neck is hidden from the first-person colour pass.
+                item.Renderer.enabled=visible||item.Third;
+                item.Renderer.shadowCastingMode=!visible&&item.Third?ShadowCastingMode.ShadowsOnly
+                    :item.Third?ShadowCastingMode.On:ShadowCastingMode.Off;
             }
             if(changed&&NativeVrmLoader.Log!=null)
                 NativeVrmLoader.Log("Native view: firstPerson="+first+" visible="+_visibility.Count(v=>first?v.First:v.Third)+" hidden="+_visibility.Count(v=>first?!v.First:!v.Third));

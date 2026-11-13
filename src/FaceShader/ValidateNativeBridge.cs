@@ -108,9 +108,11 @@ public static class ValidateNativeBridge
                 {
                     var type=item.GetType();var renderer=(Renderer)type.GetField("Renderer").GetValue(item);
                     bool visible=(bool)type.GetField("First").GetValue(item);
-                    if(renderer.enabled!=visible)throw new Exception("First-person hidden renderer remained enabled");
+                    bool third=(bool)type.GetField("Third").GetValue(item);
+                    if(renderer.enabled!=(visible||third))throw new Exception("First-person shadow caster was disabled");
                     if(!visible)hidden++;
-                    if(renderer.shadowCastingMode!=(visible?ShadowCastingMode.On:ShadowCastingMode.ShadowsOnly))throw new Exception("First-person visibility mismatch");
+                    var mode=!visible&&third?ShadowCastingMode.ShadowsOnly:third?ShadowCastingMode.On:ShadowCastingMode.Off;
+                    if(renderer.shadowCastingMode!=mode)throw new Exception("First-person shadow/colour visibility mismatch");
                     var skin=renderer as SkinnedMeshRenderer;
                     if(visible&&skin!=null)
                     {
@@ -165,6 +167,7 @@ public static class ValidateNativeBridge
                     if(!source.shaderKeywords.SequenceEqual(target.shaderKeywords)||source.renderQueue!=target.renderQueue)throw new Exception("Changed native transparency/keywords");
                 }
                 Debug.Log("NATIVE_BRIDGE_PASS "+Path.GetFileName(path)+" normals="+normals+" renderers="+clone.GetComponentsInChildren<Renderer>(true).Length+" frames=60 originalBindPoses=retained");
+                await ValidateStaticPreview(assembly,asset,materials,instance,path);
                 UnityEngine.Object.DestroyImmediate(clone);
                 foreach(var material in materials)UnityEngine.Object.DestroyImmediate(material);
                 asset.GetType().GetMethod("Dispose").Invoke(asset,null);
@@ -193,6 +196,40 @@ public static class ValidateNativeBridge
             Debug.Log("NATIVE_BRIDGE_ALL_PASS");EditorApplication.Exit(0);
         }
         catch(Exception error){Debug.LogException(error);EditorApplication.Exit(1);}
+    }
+    private static async Task ValidateStaticPreview(Assembly assembly,object asset,List<Material> materials,RuntimeGltfInstance source,string path)
+    {
+        var type=assembly.GetType("MikuPlayerReplacer.NativeVrmPreview",true);
+        var preview=Activator.CreateInstance(type,new object[]{asset,materials,8});
+        int frames=0;var timer=System.Diagnostics.Stopwatch.StartNew();
+        while(!(bool)type.GetMethod("Step").Invoke(preview,null)){frames++;if(Application.isPlaying)await Task.Yield();}
+        var root=(GameObject)type.GetField("Root").GetValue(preview);
+        if(root.GetComponentsInChildren<MonoBehaviour>(true).Length!=0 || root.GetComponentsInChildren<Animator>(true).Length!=0
+            || root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Length!=0)throw new Exception("Static preview constructed physics/avatar/skinning behaviours");
+        foreach(var renderer in root.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            var mesh=renderer.GetComponent<MeshFilter>().sharedMesh;
+            if(mesh==null || mesh.vertexCount==0 || mesh.normals.Length!=mesh.vertexCount || mesh.uv.Length!=mesh.vertexCount
+                || mesh.tangents.Length!=mesh.vertexCount)throw new Exception("Static preview lost mesh attributes");
+            var skin=source.SkinnedMeshRenderers.FirstOrDefault(r=>r.name==renderer.name);
+            if(skin!=null)
+            {
+                var expected=new Mesh();skin.BakeMesh(expected);
+                if(!mesh.vertices.SequenceEqual(expected.vertices))throw new Exception("Static preview changed the rest pose");
+                var p=renderer.transform.TransformPoint(mesh.vertices[0]);var q=skin.transform.TransformPoint(expected.vertices[0]);
+                if(Vector3.Distance(p,q)>.0001f)throw new Exception("Preview transform does not match source");
+                UnityEngine.Object.DestroyImmediate(expected);
+            }
+            if(renderer.enabled)throw new Exception("Incomplete PDA preview was visible in the world");
+        }
+        Debug.Log("NATIVE_STATIC_PREVIEW_PASS "+Path.GetFileName(path)+" frames="+(frames+1)+" renderers="+root.GetComponentsInChildren<Renderer>(true).Length
+            +" peakStepMs="+type.GetField("MaxStepMs").GetValue(preview)+" totalMs="+timer.ElapsedMilliseconds+" sdkBehaviours=0");
+        ((IDisposable)preview).Dispose();if(Application.isPlaying)await Task.Yield();
+        if(source.SkinnedMeshRenderers.Any(r=>r.sharedMesh==null))throw new Exception("Preview disposal destroyed source assets");
+        var canceled=Activator.CreateInstance(type,new object[]{asset,materials,8});
+        type.GetMethod("Step").Invoke(canceled,null);((IDisposable)canceled).Dispose();
+        if(Application.isPlaying)await Task.Yield();
+        if(source.SkinnedMeshRenderers.Any(r=>r.sharedMesh==null))throw new Exception("Canceled preview destroyed source meshes");
     }
     private static void ValidateGrid(Assembly assembly)
     {

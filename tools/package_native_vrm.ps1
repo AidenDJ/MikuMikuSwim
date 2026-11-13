@@ -28,6 +28,8 @@ if(Test-Path -LiteralPath $pda){Copy-Item -LiteralPath $pda -Destination (Join-P
 $overrides=Join-Path $root 'model-overrides'
 $soft=Join-Path $root 'docs\soft-bone-motion-20261113.md'
 if(Test-Path -LiteralPath $soft){Copy-Item -LiteralPath $soft -Destination (Join-Path $stage 'SOFT-BONE-MOTION.md')}
+$loading=Join-Path $root 'docs\shadow-hair-pda-loading-20261113.md'
+if(Test-Path -LiteralPath $loading){Copy-Item -LiteralPath $loading -Destination (Join-Path $stage 'SHADOW-HAIR-PDA-LOADING.md')}
 if(Test-Path -LiteralPath $overrides){
     $models=Join-Path $target 'Models'
     New-Item -ItemType Directory -Path $models -Force | Out-Null
