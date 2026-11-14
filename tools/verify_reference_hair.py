@@ -31,6 +31,11 @@ actual=actual.replace("                if(ch.Hair && _mmdHair!=null && _mmdHair.
 actual=actual.replace("            if(_mmdHair!=null)_mmdHair.Update(dt,hairOn,hairCollide,cinematic,dryAll?7.84f:2.35f);\n", "")
 actual=actual.replace("                if(_mmdHair!=null)_mmdHair.Update(dt,false,false,cinematic,0f);\n", "")
 actual=actual.replace("            if(_mmdHair!=null)_mmdHair.Refresh();\n", "")
+start=actual.index("                if(ch.Hair && !ch.Light)")
+end=actual.index("                // Fringe and sideburns are on a leash",start)
+actual=actual[:start]+actual[end:]
+actual=actual.replace("                    if(ch.Dynamics!=null)ch.Dynamics.Reset();\n","")
+actual=actual.replace("if (i == 0 && ch.Dynamics==null && (!ch.Hair || !ch.HasAuthoredHairPhysics))","if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))")
 a=actual.index("                if(ch.Hair && ch.Light && _mmdHair!=null)")
 b=actual.index("                // Point the bones",a)
 actual=actual[:a]+actual[b:]

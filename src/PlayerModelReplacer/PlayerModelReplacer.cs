@@ -850,6 +850,8 @@ namespace MikuPlayerReplacer
             public float SpringSwingLimit;
             public int ScalpSegments;
             public bool HasAuthoredHairPhysics;
+            public HairDynamics Dynamics;
+            public Action DynamicsContact;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
             public Transform[] Bones;
@@ -14517,6 +14519,27 @@ namespace MikuPlayerReplacer
             ch.LastRoot=root;ch.LastRootRotation=ch.Root.rotation;ch.HasLastRoot=true;
         }
 
+        private void ResolveHairDynamicsContact(ClothChain chain)
+        {
+            if(_hairCollision!=null&&!_hairCollision.Value)return;
+            PrepareShellOffsets(chain);ResolveClothCollision(chain);
+            if(_mmdHair==null)return;
+            for(int i=1;i<chain.Points.Length;i++)
+            {
+                Transform bone=chain.Bones[Mathf.Min(i-1,chain.Bones.Length-1)];
+                Vector3 origin=chain.Points[i-1];
+                Vector3 rest=chain.Root.TransformVector(chain.RestLocal[i]-chain.RestLocal[i-1]).normalized;
+                Vector3 direction=(chain.Points[i]-origin).normalized;
+                for(int attempt=0;attempt<8;attempt++)
+                {
+                    Vector3 point=origin+direction*chain.Length[i-1];
+                    if(!_mmdHair.DeeperSegment(bone,origin,point,origin+rest*chain.Length[i-1]))break;
+                    direction=Vector3.Slerp(direction,rest,.5f).normalized;
+                }
+                chain.Points[i]=origin+direction*chain.Length[i-1];
+            }
+        }
+
         private void SimulateCloth(float dt)
         {
             if(_data!=null && _data.NativeVrm!=null)
@@ -14574,9 +14597,29 @@ namespace MikuPlayerReplacer
                     // The switches are live: park the strand at its authored pose and
                     // skip the solver instead of waiting for a model reload.
                     RestPoseChain(ch);
+                    if(ch.Dynamics!=null)ch.Dynamics.Reset();
                     continue;
                 }
                 if(ch.Spring!=null) { SimulateNativeSpring(ch,dt); continue; }
+                if(ch.Hair && !ch.Light)
+                {
+                    if(ch.Dynamics==null)
+                    {
+                        ch.Dynamics=new HairDynamics(ch.Points,ch.Length,ch.RestLocal);
+                        Logger.LogInfo("Hair dynamics v2: "+ch.Name+" segments="+ch.Length.Length+" attachment=single point");
+                        ch.DynamicsContact=()=>ResolveHairDynamicsContact(ch);
+                    }
+                    ch.ScalpSegments=0;
+                    bool dry=dryAll||(surfaceOn&&ch.Root.position.y>waterY);
+                    ch.Dynamics.Flow=dry?Vector3.zero:new Vector3(Mathf.Sin(t*.7f+ch.FlowPhase),0,Mathf.Cos(t*.53f+ch.FlowPhase))*Mathf.Max(0,_hairFlow.Value)*.1f;
+                    ch.Dynamics.Step(ch.Points,dt,ch.Root.localToWorldMatrix,ch.RestLocal[0],dry?airGravity:waterGravity,dry?airDamp:waterDamp,Mathf.Max(0,_hairStiffness.Value)*.35f,ch.DynamicsContact);
+                    for(int i=0;i<ch.Points.Length;i++)
+                    {
+                        if(i>0&&hairCollide&&_mmdHair!=null){Vector3 movement=ch.Dynamics.Velocity(i)*dt;ch.Dynamics.SetVelocity(i,_mmdHair.FilterContactRelativeVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],movement,movement,true)/dt);}
+                        ch.Prev[i]=ch.Points[i];
+                    }
+                    _hairPoseQueue.Add(ch);_activeHairChains.Add(ch);continue;
+                }
                 // Fringe and sideburns are on a leash, and the in-game slider scales
                 // the whole tier: leash, idle current and gravity together. Zero
                 // welds them to the head, 1 is the authored drift.
@@ -15160,7 +15203,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))
+                    if (i == 0 && ch.Dynamics==null && (!ch.Hair || !ch.HasAuthoredHairPhysics))
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or
@@ -15245,7 +15288,7 @@ namespace MikuPlayerReplacer
 
         private Quaternion ConstrainHairPose(ClothChain ch,int i,Quaternion proposed)
         {
-            if(!ch.Hair || _mmdHair==null || !ch.HasAuthoredHairPhysics)return proposed;
+            if(!ch.Hair || ch.Dynamics!=null || _mmdHair==null || !ch.HasAuthoredHairPhysics)return proposed;
             Transform bone=ch.Bones[i];
             Vector3 direction=Quaternion.Inverse(ch.RestRotWorld[i])*ch.RestDirWorld[i];
             Quaternion accepted=_mmdHair.ConstrainPose(bone,proposed,direction,ch.Length[i]);
