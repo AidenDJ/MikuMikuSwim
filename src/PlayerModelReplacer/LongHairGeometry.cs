@@ -13,36 +13,6 @@ namespace MikuPlayerReplacer
     }
     internal static class LongHairGeometry
     {
-        public static bool HasAuthoredLongRig(ModelData data)
-        {
-            if (data == null || data.Bones == null)
-            {
-                return false;
-            }
-            // A set of short fringe bodies is not an authored long-hair rig.
-            // Only count a usable dynamic branch whose actual rest reach leaves
-            // the scalp. Static helpers and unsupported spring networks cannot
-            // disable the common long-shell fallback.
-            for(int i=0;i<data.Bones.Count;i++)
-            {
-                BoneData bone=data.Bones[i];
-                if(bone==null||bone.IkControl||bone.InferredHair||bone.AuthoredBodyMode<=0||bone.AuthoredKinematic||!PmxConverter.IsSecondaryHair(bone))continue;
-                float length=bone.HasGraphTail?bone.GraphTail.magnitude:bone.Tail.magnitude;
-                int current=i;
-                for(int guard=0;guard<data.Bones.Count;guard++)
-                {
-                    var child=data.Bones[current];int parent=child.Parent;
-                    if(parent<0||parent>=data.Bones.Count)break;
-                    var next=data.Bones[parent];
-                    if(!PmxConverter.IsSecondaryHair(next)||next.InferredHair||next.AuthoredBodyMode<=0||next.AuthoredKinematic)break;
-                    length+=child.LocalPos.magnitude;current=parent;
-                }
-                if(length>=.30f)return true;
-            }
-            return false;
-        }
-        public static bool ShouldBuildFallback(ModelData data,LongHairPlan prepared,int importedHair,int importedLong)
-        {return data.NativeVrm==null&&(prepared!=null||importedHair==0||importedLong==0);}
         public static bool IsHairMaterialName(string name)
         {
             string lower=(name ?? "").ToLowerInvariant();
@@ -53,9 +23,6 @@ namespace MikuPlayerReplacer
         public static bool[] HairMask(ModelData data,MeshData mesh,Func<int,bool> unusedMaterialSelector)
         {
             bool[] hair=new bool[mesh.Vertices.Length];
-            for(int s=0;s<mesh.Indices.Length;s++)
-                if(IsHairMaterialName(data.Materials[mesh.SubMeshMaterials[s]].Name))
-                    foreach(int v in mesh.Indices[s])if(v>=0&&v<hair.Length)hair[v]=true;
             for(int v=0;v<hair.Length;v++)
             {
                 BoneWeight w=mesh.Weights[v]; float amount=0f;

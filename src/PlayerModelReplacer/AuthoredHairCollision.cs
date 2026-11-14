@@ -14,11 +14,11 @@ namespace MikuPlayerReplacer
     {
         sealed class Primitive
         {
-            public int Source,Shape;public bool Head,Hair;public Transform Bone;public Matrix4x4 Offset,World,Inverse,PreviousWorld;public bool HasPrevious;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
+            public int Source,Shape;public bool Head,Hair;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
         }
         sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame,RestRelative;public Vector3 Min,Max;}
         readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
-        sealed class Candidate {public Primitive Body;public float Radius;public Vector3 Normal,ContactLocal;public int Epoch=-100;public float Friction;}
+        sealed class Candidate {public Primitive Body;public float Radius;public Vector3 Normal;public int Epoch=-100;public float Friction;}
         int epoch;
         readonly Dictionary<Transform,Candidate[]> candidateCache=new Dictionary<Transform,Candidate[]>();
         readonly List<Primitive> headObstacles=new List<Primitive>();
@@ -87,9 +87,7 @@ namespace MikuPlayerReplacer
             epoch++;
             foreach(var p in colliders)
             {
-                Matrix4x4 next=p.Bone.localToWorldMatrix*p.Offset;
-                p.PreviousWorld=p.HasPrevious?p.World:next;p.HasPrevious=true;p.World=next;
-                p.Inverse=p.World.inverse;p.Scale=p.World.MultiplyVector(Vector3.right).magnitude;
+                p.World=p.Bone.localToWorldMatrix*p.Offset;p.Inverse=p.World.inverse;p.Scale=p.World.MultiplyVector(Vector3.right).magnitude;
                 float scale=Mathf.Max(p.Scale,Mathf.Max(p.World.MultiplyVector(Vector3.up).magnitude,p.World.MultiplyVector(Vector3.forward).magnitude));
                 p.Center=p.World.GetColumn(3);p.Bound=(p.Shape==0?p.Size.x:p.Shape==2?p.Size.x+p.Size.y*.5f:p.Size.magnitude)*scale;
             }
@@ -197,27 +195,16 @@ namespace MikuPlayerReplacer
         public Vector3 FilterVelocity(Transform bone,Vector3 velocity)
         {return FilterContactVelocity(bone,velocity,velocity);}
         public Vector3 FilterContactVelocity(Transform bone,Vector3 velocity,Vector3 incoming)
-        {return FilterContactRelativeVelocity(bone,velocity,incoming,true);}
-        public Vector3 FilterContactRelativeVelocity(Transform bone,Vector3 velocity,Vector3 incoming,bool carrySurface)
         {
             foreach(var contact in Candidates(bone))
             {
                 if(contact.Epoch!=epoch)continue;
                 Vector3 normal=contact.Body.World.MultiplyVector(contact.Normal).normalized;
-                // The integrator stores per-frame displacement. Carry the
-                // normal component of a moving/rotating surface into that same
-                // history rather than repeatedly correcting position alone.
-                Vector3 bodyStep=carrySurface?contact.Body.World.MultiplyPoint3x4(contact.ContactLocal)
-                    -contact.Body.PreviousWorld.MultiplyPoint3x4(contact.ContactLocal):Vector3.zero;
-                if(bodyStep.sqrMagnitude>.0625f)bodyStep=Vector3.zero; // pose reset/teleport
-                Vector3 relative=velocity-bodyStep;
-                float inward=Vector3.Dot(relative,normal);
-                float impulse=Mathf.Max(0f,Mathf.Max(-inward,-Vector3.Dot(incoming-bodyStep,normal)));
-                if(inward<0f)relative-=normal*inward;
-                Vector3 outward=normal*Mathf.Max(0f,Vector3.Dot(relative,normal));
-                Vector3 tangent=relative-outward;float speed=tangent.magnitude;
-                if(speed>1e-7f)tangent*=Mathf.Max(0f,1f-contact.Friction*impulse/speed);
-                velocity=bodyStep+outward+tangent;
+                float inward=Vector3.Dot(velocity,normal);
+                float impulse=Mathf.Max(0f,Mathf.Max(-inward,-Vector3.Dot(incoming,normal)));
+                if(inward<0f)velocity-=normal*inward;
+                float speed=velocity.magnitude;
+                if(speed>1e-7f)velocity*=Mathf.Max(0f,1f-contact.Friction*impulse/speed);
             }
             return velocity;
         }
@@ -252,7 +239,7 @@ namespace MikuPlayerReplacer
                     // it on every corrected frame alternated gravity and impact.
                     if(distance>=radius-.0005f)
                     {
-                        if(distance<=radius+.0005f){candidate.Normal=normal;candidate.ContactLocal=p.Inverse.MultiplyPoint3x4(sample);candidate.Epoch=epoch;}
+                        if(distance<=radius+.0005f){candidate.Normal=normal;candidate.Epoch=epoch;}
                         continue;
                     }
                     // Deep contacts retain their previous exit side. Tiny body
@@ -268,7 +255,7 @@ namespace MikuPlayerReplacer
                     if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.ProjectOnPlane(rest,worldNormal);
                     if(tangent.sqrMagnitude<1e-10f)tangent=Vector3.Cross(worldNormal,Mathf.Abs(worldNormal.y)<.8f?Vector3.up:Vector3.right);
                     point=origin+length*(worldNormal*cosine+tangent.normalized*Mathf.Sqrt(Mathf.Max(0,1-cosine*cosine)));
-                    candidate.Normal=normal;candidate.ContactLocal=surface+normal*(radius/Mathf.Max(p.Scale,1e-6f));candidate.Epoch=epoch;
+                    candidate.Normal=normal;candidate.Epoch=epoch;
                 }
             }
             return point;

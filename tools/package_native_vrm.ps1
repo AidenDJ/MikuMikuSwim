@@ -73,6 +73,8 @@ $nameRestore=Join-Path $root 'docs\name-restore-20261115.md'
 if(Test-Path -LiteralPath $nameRestore){Copy-Item -LiteralPath $nameRestore -Destination (Join-Path $stage 'NAME-RESTORE.md')}
 $hairV2=Join-Path $root 'docs\hair-system-v2-20261115.md'
 if(Test-Path -LiteralPath $hairV2){Copy-Item -LiteralPath $hairV2 -Destination (Join-Path $stage 'HAIR-SYSTEM-V2.md')}
+$rollback=Join-Path $root 'docs\hair-structure-rollback-20261115.md'
+if(Test-Path -LiteralPath $rollback){Copy-Item -LiteralPath $rollback -Destination (Join-Path $stage 'HAIR-ROLLBACK-CURRENT.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

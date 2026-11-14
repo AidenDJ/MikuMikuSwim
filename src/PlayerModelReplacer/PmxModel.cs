@@ -1099,6 +1099,7 @@ namespace MikuPlayerReplacer
 
         public static int[] ClassifySecondaryMotion(PmxData source)
         {
+            if(!source.AlreadyUnitySpace)return ClassifyPmxStructure(source);
             int count=source.Bones.Count;
             int[] kinds=new int[count]; byte[] state=new byte[count];
             List<int>[] children=new List<int>[count];
@@ -1214,12 +1215,11 @@ namespace MikuPlayerReplacer
         }
         static int StructuralRoot(int[] parent,int v){while(parent[v]!=v){parent[v]=parent[parent[v]];v=parent[v];}return v;}
         static void StructuralUnion(int[] parent,int a,int b){if(a<0||b<0||a>=parent.Length||b>=parent.Length)return;a=StructuralRoot(parent,a);b=StructuralRoot(parent,b);if(a!=b)parent[b]=a;}
-        public static bool[] AuthoredHairBones(PmxData source,int[] ignoredKinds)
+        public static bool[] AuthoredHairBones(PmxData source,int[] kinds)
         {
-            int count=source.Bones.Count;int[] kinds=new int[count];byte[] state=new byte[count];var children=new List<int>[count];
-            for(int i=0;i<count;i++){int parent=source.Bones[i].Parent;if(parent<0||parent>=count)continue;if(children[parent]==null)children[parent]=new List<int>();children[parent].Add(i);}
-            for(int i=0;i<count;i++)ResolveMotionKind(source,i,kinds,state,children);
-            return Array.ConvertAll(kinds,kind=>(kind&MotionHair)!=0);
+            var result=new bool[source.Bones.Count];
+            foreach(var body in source.RigidBodies)if(body.Bone>=0&&body.Bone<result.Length&&(kinds[body.Bone]&MotionHair)!=0)result[body.Bone]=true;
+            return result;
         }
 
         /// <summary>

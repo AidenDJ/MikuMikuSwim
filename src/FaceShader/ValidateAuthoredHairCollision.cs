@@ -162,22 +162,6 @@ public static class ValidateAuthoredHairCollision
                     bones[i]=new GameObject((string)type.GetField("Name").GetValue(info)).transform;bones[i].SetParent(parent>=0?bones[parent]:root.transform,false);
                     bones[i].localPosition=(Vector3)type.GetField("LocalPos").GetValue(info);bones[i].localRotation=(Quaternion)type.GetField("LocalRot").GetValue(info);
                 }
-                if((bool)data.GetType().GetField("HasEyeAnchor").GetValue(data))
-                {
-                    Transform head=bones.First(bone=>bone.name=="head_rig");
-                    Vector3 localEye=head.InverseTransformPoint(root.transform.TransformPoint((Vector3)data.GetType().GetField("EyePosition").GetValue(data)));
-                    Vector3 initialEye=head.TransformPoint(localEye);Vector3 initialBody=root.transform.position;
-                    var rotateEye=asm.GetType("MikuPlayerReplacer.EyeAnchor").GetMethod("RotateHead");
-                    foreach(float pitch in new[]{-89f,89f,0f,65f,-65f})
-                    {
-                        rotateEye.Invoke(null,new object[]{head,localEye,Quaternion.Euler(pitch,110,10),1f});
-                        if(Vector3.Distance(initialEye,head.TransformPoint(localEye))>.00001f || root.transform.position!=initialBody)
-                            throw new Exception("Head look drags the eye or body: "+path);
-                    }
-                    // Restore the actual source bind before physics validation.
-                    for(int k=0;k<bones.Length;k++){var info=meta[k];bones[k].localPosition=(Vector3)info.GetType().GetField("LocalPos").GetValue(info);bones[k].localRotation=(Quaternion)info.GetType().GetField("LocalRot").GetValue(info);}
-                    Debug.Log("EYE_PIVOT_BODY_STABLE_PASS "+Path.GetFileName(path));
-                }
                 int explicitLong=0,inferred=0;
                 for(int i=0;i<meta.Count;i++)
                 {
@@ -185,10 +169,7 @@ public static class ValidateAuthoredHairCollision
                     if((kind&1)==0)continue;
                     bool inferredHair=(bool)type.GetField("InferredHair").GetValue(info);if(inferredHair)inferred++;else if((kind&2)==0)explicitLong++;
                 }
-                bool authoredLong=(bool)asm.GetType("MikuPlayerReplacer.LongHairGeometry").GetMethod("HasAuthoredLongRig").Invoke(null,new[]{data});
-                if(Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku"&&authoredLong)
-                    throw new Exception("Spring-rest hair incorrectly disables the long-hair fallback");
-                if(!authoredLong)
+                if(inferred>0 && explicitLong<4)
                 {
                     var meshes=(IList)data.GetType().GetField("Meshes").GetValue(data);var materials=(IList)data.GetType().GetField("Materials").GetValue(data);
                     var geometry=asm.GetType("MikuPlayerReplacer.LongHairGeometry");bool checkedLong=false;
@@ -200,10 +181,6 @@ public static class ValidateAuthoredHairCollision
                         Transform head=bones.FirstOrDefault(bone=>bone.name=="head_rig");if(head==null)throw new Exception("No model head");
                         var plan=geometry.GetMethod("Build").Invoke(null,new object[]{mesh,mask,head.position});
                         int vertices=(int)plan.GetType().GetField("VertexCount").GetValue(plan);var roots=(Vector3[])plan.GetType().GetField("Roots").GetValue(plan);
-                        // Real regression: a prepared plan must still build when
-                        // short native fringe chains have both counts nonzero.
-                        if(!(bool)geometry.GetMethod("ShouldBuildFallback").Invoke(null,new object[]{data,plan,9,9}))
-                            throw new Exception("Prepared fallback skipped because fringe chains exist");
                         if(vertices>0 && roots.Length>0 && roots.Length<=16)checkedLong=true;
                         if((Path.GetFileName(path).Contains("拟花")||Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku") && roots.Length!=2)
                             throw new Exception("Reported twintail islands still have separate root chains: "+roots.Length);
@@ -253,8 +230,21 @@ public static class ValidateAuthoredHairCollision
                         if(((string)rapiBones[k].GetType().GetField("Name").GetValue(rapiBones[k])).Contains("劉海")&&(sourceKinds[k]&1)==0)throw new Exception("Traditional fringe still not hair");
                     Debug.Log("RAPI_AUTHORED_LIMIT_PASS fringe="+fringeCount+" sideHair="+sideCount+" pitches=-85,0,85");
                 }
-                // Naming is restored at the user's request; anonymous invariance no longer applies.
-                Debug.Log("AUTHORED_LONG_RIG_ROUTE "+Path.GetFileName(path)+" usable="+authoredLong+" inferred="+inferred);
+                // The secondary classifier must not change when all user-facing
+                // names are removed. Keep only primary humanoid retarget aliases.
+                var renameBones=(IList)source.GetType().GetField("Bones").GetValue(source);
+                var mapBone=converter.GetMethod("MapBone",BindingFlags.NonPublic|BindingFlags.Static,null,new[]{typeof(string)},null);
+                for(int k=0;k<renameBones.Count;k++)
+                {
+                    var bone=renameBones[k];string name=(string)bone.GetType().GetField("Name").GetValue(bone),english=(string)bone.GetType().GetField("EnglishName").GetValue(bone);
+                    if(mapBone.Invoke(null,new object[]{name})!=null||mapBone.Invoke(null,new object[]{english})!=null)continue;
+                    Set(bone,"Name","secondary_"+k);Set(bone,"EnglishName","secondary_"+k);
+                }
+                foreach(string field in new[]{"Materials","RigidBodies"})
+                    foreach(var entry in (IList)source.GetType().GetField(field).GetValue(source)){Set(entry,"Name","anonymous");Set(entry,"EnglishName","anonymous");}
+                int[] anonymous=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
+                if(!anonymous.SequenceEqual(classified))throw new Exception("PMX classification still depends on secondary names: "+path);
+                Debug.Log("PMX_ANONYMOUS_STRUCTURE_PASS "+Path.GetFileName(path));
                 Debug.Log("MODEL_EYE_ANCHOR "+Path.GetFileName(path)+" found="+data.GetType().GetField("HasEyeAnchor").GetValue(data)+" position="+data.GetType().GetField("EyePosition").GetValue(data));
                 Debug.Log("AUTHORED_REAL_MODEL_PASS "+Path.GetFileName(path)+" obstacles="+count+" boneAttachment=preserved");UnityEngine.Object.DestroyImmediate(root);
             }
