@@ -1,0 +1,9 @@
+# Moving contact history and tangential friction
+
+Actual game logs now show both YYB Miku geometric chains created (4281 vertices each), so this report concerns contact response rather than the previous missing-build path.
+
+The old solver resolved penetration in position but filtered velocity against a stationary world-space normal. A reproduced test moving a torso proxy 2 mm into resting hair produced zero corresponding contact displacement. This causes repeated impacts when body animation continues. Source contact frames now retain the previous body matrix and local contact point; the normal response is calculated relative to movement of that surface, including rotation. The accepted contact motion is written into the existing Verlet history. Retreating surfaces cannot pull released hair. Large pose-reset steps do not become impulses.
+
+Friction now reduces tangential relative motion only. An outward normal component is retained. Contact pairs still use the existing source coefficients, masks, original collision shapes and contact-selection rules. No extra per-frame arrays or repeated transform hierarchy traversal are introduced. Cinematic hair already receives the root rigid transform in both Verlet states, so surface carry is disabled in that path to avoid applying movement twice.
+
+Validation uses a test that fails on the preceding DLL (2 mm moving-body contact incorrectly returns zero). It covers normal carry, release, tangential friction and cinematic transport; an eight-segment 1200-frame animated-contact test; fixed segment lengths; a 20,000-call allocation/CPU probe; and the existing authored collision, seven-model structural route, angular limit and eye-pivot checks. The integration core remains unchanged. The CPU probe measures only this collision routine, not complete game frame performance. In-game visual confirmation remains required.

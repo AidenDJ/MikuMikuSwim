@@ -65,6 +65,8 @@ $springRoute=Join-Path $root 'docs\yyb-spring-rest-route-20261114.md'
 if(Test-Path -LiteralPath $springRoute){Copy-Item -LiteralPath $springRoute -Destination (Join-Path $stage 'YYB-SPRING-REST-ROUTE.md')}
 $eyePivot=Join-Path $root 'docs\hair-build-eye-pivot-20261114.md'
 if(Test-Path -LiteralPath $eyePivot){Copy-Item -LiteralPath $eyePivot -Destination (Join-Path $stage 'HAIR-BUILD-EYE-PIVOT.md')}
+$movingContact=Join-Path $root 'docs\hair-moving-contact-20261114.md'
+if(Test-Path -LiteralPath $movingContact){Copy-Item -LiteralPath $movingContact -Destination (Join-Path $stage 'HAIR-MOVING-CONTACT.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

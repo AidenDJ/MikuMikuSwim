@@ -43,7 +43,7 @@ actual=actual[:start]+actual[end:]
 actual=actual.replace("                if(ch.Hair && !ch.Light && !ch.HasAuthoredHairPhysics)\n                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);\n","")
 actual=actual.replace("if (collide && (_mmdHair!=null || _colliders.Count > 0 || _bodySlices.Count > 0))", "if (collide && (_colliders.Count > 0 || _bodySlices.Count > 0))")
 actual=actual.replace("                    // Reconstructed strands must use the accepted joint positions,\n                    // not a second accumulated transform hierarchy.\n                    if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];\n", "")
-actual=actual.replace("                    if(ch.Hair && _mmdHair!=null && hairCollide)\n                        v=_mmdHair.FilterContactVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v,ch.Vel[i]);\n", "")
+actual=actual.replace("                    if(ch.Hair && _mmdHair!=null && hairCollide)\n                        v=_mmdHair.FilterContactRelativeVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v,ch.Vel[i],!cinematic);\n", "")
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current
