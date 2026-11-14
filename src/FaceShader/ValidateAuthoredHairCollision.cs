@@ -162,6 +162,22 @@ public static class ValidateAuthoredHairCollision
                     bones[i]=new GameObject((string)type.GetField("Name").GetValue(info)).transform;bones[i].SetParent(parent>=0?bones[parent]:root.transform,false);
                     bones[i].localPosition=(Vector3)type.GetField("LocalPos").GetValue(info);bones[i].localRotation=(Quaternion)type.GetField("LocalRot").GetValue(info);
                 }
+                if((bool)data.GetType().GetField("HasEyeAnchor").GetValue(data))
+                {
+                    Transform head=bones.First(bone=>bone.name=="head_rig");
+                    Vector3 localEye=head.InverseTransformPoint(root.transform.TransformPoint((Vector3)data.GetType().GetField("EyePosition").GetValue(data)));
+                    Vector3 initialEye=head.TransformPoint(localEye);Vector3 initialBody=root.transform.position;
+                    var rotateEye=asm.GetType("MikuPlayerReplacer.EyeAnchor").GetMethod("RotateHead");
+                    foreach(float pitch in new[]{-89f,89f,0f,65f,-65f})
+                    {
+                        rotateEye.Invoke(null,new object[]{head,localEye,Quaternion.Euler(pitch,110,10),1f});
+                        if(Vector3.Distance(initialEye,head.TransformPoint(localEye))>.00001f || root.transform.position!=initialBody)
+                            throw new Exception("Head look drags the eye or body: "+path);
+                    }
+                    // Restore the actual source bind before physics validation.
+                    for(int k=0;k<bones.Length;k++){var info=meta[k];bones[k].localPosition=(Vector3)info.GetType().GetField("LocalPos").GetValue(info);bones[k].localRotation=(Quaternion)info.GetType().GetField("LocalRot").GetValue(info);}
+                    Debug.Log("EYE_PIVOT_BODY_STABLE_PASS "+Path.GetFileName(path));
+                }
                 int explicitLong=0,inferred=0;
                 for(int i=0;i<meta.Count;i++)
                 {
@@ -184,6 +200,10 @@ public static class ValidateAuthoredHairCollision
                         Transform head=bones.FirstOrDefault(bone=>bone.name=="head_rig");if(head==null)throw new Exception("No model head");
                         var plan=geometry.GetMethod("Build").Invoke(null,new object[]{mesh,mask,head.position});
                         int vertices=(int)plan.GetType().GetField("VertexCount").GetValue(plan);var roots=(Vector3[])plan.GetType().GetField("Roots").GetValue(plan);
+                        // Real regression: a prepared plan must still build when
+                        // short native fringe chains have both counts nonzero.
+                        if(!(bool)geometry.GetMethod("ShouldBuildFallback").Invoke(null,new object[]{data,plan,9,9}))
+                            throw new Exception("Prepared fallback skipped because fringe chains exist");
                         if(vertices>0 && roots.Length>0 && roots.Length<=16)checkedLong=true;
                         if((Path.GetFileName(path).Contains("拟花")||Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku") && roots.Length!=2)
                             throw new Exception("Reported twintail islands still have separate root chains: "+roots.Length);

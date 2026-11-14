@@ -530,6 +530,7 @@ namespace MikuPlayerReplacer
         private PreviewJob _pendingPreview;
         private bool _hasModelEyeAnchor;
         private Vector3 _modelEyeHeadLocal;
+        private Vector3 _modelHeadRestLocal;
         private NativeVrmAsset _previewNativeAsset;
 
         // ---- runtime objects ----
@@ -10276,9 +10277,11 @@ namespace MikuPlayerReplacer
             int neckIndex;
             _neckBone = boneIndexByName.TryGetValue("neck", out neckIndex) ? bones[neckIndex] : null;
 
+            if(_headBone!=null)_modelHeadRestLocal=_headBone.localPosition;
             _hasModelEyeAnchor=_headBone!=null && _data.HasEyeAnchor;
             if(_hasModelEyeAnchor)
                 _modelEyeHeadLocal=_headBone.InverseTransformPoint(_armature.TransformPoint(_data.EyePosition));
+            Logger.LogInfo("Eye anchor: valid="+_hasModelEyeAnchor+" local="+_modelEyeHeadLocal.ToString("F4"));
 
             // Extra bones for the simulated cloth (twintails, skirt). They have to exist
             // before the bind poses are built, because the cloth vertices are re-weighted
@@ -10319,10 +10322,13 @@ namespace MikuPlayerReplacer
             // Hair that is rigidly skinned to the head (no bones of its own, as
             // in the shipped Miku's twintails) still gets a chain built from the
             // mesh geometry.
-            if (_data.NativeVrm==null && (_importedHairStrands == 0 || _importedLongHairStrands == 0))
+            if (LongHairGeometry.ShouldBuildFallback(_data,_standardHairPlan,_importedHairStrands,_importedLongHairStrands))
             {
                 BuildHairRig(clothBones, _headBone, headIndex);
             }
+            int runtimeHairChains=0;
+            foreach(var strand in _clothChains)if(strand.Hair)runtimeHairChains++;
+            Logger.LogInfo("Hair runtime: chains="+runtimeHairChains+" preparedBundles="+(_standardHairPlan!=null?_standardHairPlan.Roots.Length:0));
             if (_skirtPhysics.Value && !_imported)
             {
                 BuildSkirtRig(clothBones, bones, boneIndexByName);
@@ -18202,6 +18208,9 @@ namespace MikuPlayerReplacer
                 if (_latePass) PerformanceProbe.Split(PerformanceProbe.Write);
 #endif
 
+                // Remove the previous eye-pivot translation before either pose
+                // pass anchors the body. It must never accumulate across frames.
+                if(_headBone!=null)_headBone.localPosition=_modelHeadRestLocal;
                 if (_headSourceBone != null && _headBone != null)
                 {
                     Vector3 headSrc = _headSourceBone.position;

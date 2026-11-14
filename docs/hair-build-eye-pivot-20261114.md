@@ -1,0 +1,9 @@
+# Hair construction gate and first-person eye pivot
+
+The previous fix prepared a valid two-bundle plan, but BuildModel had another outer gate: any imported non-light hair chain, including a short fringe, prevented BuildHairRig from being called. Actual game logs showed `Geometry hair plan` and `standardPlan=True` with no subsequent `Hair chain` or `Hair physics` construction entries. The source-data tests had missed this call path.
+
+BuildModel now uses a shared tested decision: a prepared plan always calls BuildHairRig even when both imported hair counters are nonzero. Its own usable-native-rig early exit remains disabled when a prepared plan exists. After construction, one log entry reports actual runtime hair chain count and prepared bundle count. The common solver and its integration are unchanged.
+
+For normal first-person view, the head now rotates about the model eye point. The prior sequence rotated around the head/neck bone pivot and then translated the entire model to put its eyes back at the camera, raising the chest into the view at downward pitch. Eye-pivot rotation retains the eye location without moving the torso. The original head local position is restored before each pose pass so the pivot translation cannot accumulate. Third-person and cinematics use their existing rotation paths. Eye landmark validity and local coordinates are logged once at build.
+
+Validation: seven real PMX models; eye location and body position invariant at -89/+89/0/+65/-65 degree pitch; a prepared geometric plan must request construction even with 9 imported hair and 9 imported-long counters; authored Rapi limits, anonymous-name classification, source collision contacts and legacy integration regression checks pass. YYB Miku plan remains two bundles / 8562 vertices. Build and managed runtime dependency checks pass. Full in-game visual confirmation remains outstanding.

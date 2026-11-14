@@ -63,6 +63,8 @@ $structure=Join-Path $root 'docs\pmx-structure-limits-eye-20261114.md'
 if(Test-Path -LiteralPath $structure){Copy-Item -LiteralPath $structure -Destination (Join-Path $stage 'PMX-STRUCTURE-LIMITS-EYE.md')}
 $springRoute=Join-Path $root 'docs\yyb-spring-rest-route-20261114.md'
 if(Test-Path -LiteralPath $springRoute){Copy-Item -LiteralPath $springRoute -Destination (Join-Path $stage 'YYB-SPRING-REST-ROUTE.md')}
+$eyePivot=Join-Path $root 'docs\hair-build-eye-pivot-20261114.md'
+if(Test-Path -LiteralPath $eyePivot){Copy-Item -LiteralPath $eyePivot -Destination (Join-Path $stage 'HAIR-BUILD-EYE-PIVOT.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

@@ -40,7 +40,9 @@ namespace MikuPlayerReplacer
                 if(length>=.30f)return true;
             }
             return false;
-                }
+        }
+        public static bool ShouldBuildFallback(ModelData data,LongHairPlan prepared,int importedHair,int importedLong)
+        {return data.NativeVrm==null&&(prepared!=null||importedHair==0||importedLong==0);}
         public static bool IsHairMaterialName(string name)
         {
             string lower=(name ?? "").ToLowerInvariant();

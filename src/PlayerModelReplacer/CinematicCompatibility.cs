@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 using UnityEngine.Rendering;
 
 namespace MikuPlayerReplacer
@@ -205,7 +205,9 @@ namespace MikuPlayerReplacer
             // the camera delta to the animated head would double the tilt.
             Quaternion target = _container.rotation * Quaternion.Inverse(parent.rotation)
                 * cam.transform.rotation * _cinematicHeadRest;
-            _headBone.rotation = Quaternion.Slerp(_headBone.rotation, target, weight);
+            if(!cinematic && _viewApplied==0 && _hasModelEyeAnchor)
+                EyeAnchor.RotateHead(_headBone,_modelEyeHeadLocal,target,weight);
+            else _headBone.rotation = Quaternion.Slerp(_headBone.rotation, target, weight);
         }
 
         // Camera animations can finish after LateUpdate. Check visibility again
