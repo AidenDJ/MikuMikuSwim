@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -289,8 +289,7 @@ namespace MikuPlayerReplacer
             }
             _adaptiveItem = item;
             PlayerTool tool = _adaptiveTool;
-            bool left = tool != null && (tool.leftHandIKTarget != null
-                || tool.useLeftAimTargetOnPlayer || tool.ikAimLeftArm);
+            bool left = tool != null && (tool.ikAimLeftArm || (tool.leftHandIKTarget != null && tool.leftHandIKTarget.gameObject.activeInHierarchy));
             if (exclusive)
             {
                 _adaptiveEquipBodyBlend = false;

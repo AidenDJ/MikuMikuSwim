@@ -36,6 +36,7 @@ b=actual.index("                // Point the bones",a)
 actual=actual[:a]+actual[b:]
 actual=actual.replace("b.rotation = ConstrainHairPose(ch,i,lightDelta * ch.RestRotWorld[i]);", "b.rotation = lightDelta * ch.RestRotWorld[i];")
 actual=actual.replace("b.rotation = ConstrainHairPose(ch,i,target * ch.RestAimToBone[i]);", "b.rotation = target * ch.RestAimToBone[i];")
+actual=actual.replace("aim = Vector3.Slerp(restAim.normalized, aim, ch.Hair ? .85f : .5f);", "aim = Vector3.Slerp(restAim.normalized, aim, 0.5f);")
 actual=actual.replace("if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))","if (i == 0)")
 start=actual.index("                    else if(ch.Hair && ch.HasAuthoredHairPhysics)")
 end=actual.index("                    else if (i == 0)",start)

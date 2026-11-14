@@ -1,0 +1,2 @@
+using System;using Mono.Cecil;using System.Linq;
+class InspectGameplay{static void Main(string[] a){var asm=AssemblyDefinition.ReadAssembly(a[0]);foreach(var t in asm.MainModule.Types.Where(t=>a.Skip(1).Contains(t.Name))){Console.WriteLine("TYPE "+t.Name);foreach(var f in t.Fields)Console.WriteLine("FIELD "+f.FieldType+" "+f.Name);foreach(var m in t.Methods.Where(m=>m.HasBody&&(m.Name=="GetTarget"||m.Name=="GetTargetInternal"||m.Name=="Update"||m.Name=="GetAimingTransform"))){Console.WriteLine("METHOD "+m);foreach(var i in m.Body.Instructions)Console.WriteLine(i);}}}}

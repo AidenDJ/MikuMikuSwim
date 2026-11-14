@@ -514,6 +514,7 @@ namespace MikuPlayerReplacer
             public ModelEntry Entry;
             public ModelData Data;
             public Task<ModelData> ParseTask;
+            public int TextureCursor;
             public float Since;
             public bool PrefetchStarted;
             public List<Material> Materials;
@@ -4052,6 +4053,7 @@ namespace MikuPlayerReplacer
 #endif
             bool movePatch = TryPatch(harmony, typeof(GroundMotorSecondPersonPatch), "GroundMotor.UpdateMove")
                 & TryPatch(harmony, typeof(UnderwaterMotorSecondPersonPatch), "UnderwaterMotor.UpdateMove");
+            TryPatch(harmony, typeof(ThirdPersonInteractionPatch), "Targeting.GetTarget");
             TryPatch(harmony, typeof(ArmsControllerSecondPersonPatch), "ArmsController.Update");
             TryPatch(harmony, typeof(PlayerDamageSoundsPatch), "PlayerDamageSounds.OnTakeDamage");
 #if ANDROID_PORT
@@ -4759,12 +4761,25 @@ namespace MikuPlayerReplacer
             _previewShadows = null;
         }
 
+        private int _selectionGeneration;
+        private System.Collections.IEnumerator SelectParsedModel(ModelEntry entry,int generation)
+        {
+            var task=Task.Run(()=>ParseModel(entry));
+            while(!task.IsCompleted)yield return null;
+            if(task.IsFaulted){Logger.LogError("Model background parse failed: "+task.Exception);yield break;}
+            if(generation!=_selectionGeneration)yield break;
+            _modelCache[entry.PmxPath]=task.Result;
+            SelectModel(entry);
+        }
         private void SelectModel(ModelEntry entry)
         {
             if (entry == null)
             {
                 return;
             }
+            int selection=++_selectionGeneration;
+            if(!VrmReader.LooksLikeVrm(entry.PmxPath)&&!_modelCache.ContainsKey(entry.PmxPath))
+            {StartCoroutine(SelectParsedModel(entry,selection));return;}
             string id = entry.Id;
             string current = _activeModel != null ? _activeModel.Value : "";
             if (id == current && _data != null)
@@ -5193,6 +5208,17 @@ namespace MikuPlayerReplacer
                         if(job.Files==null){BuildTextureIndex(job.Entry.Folder,true);job.Files=_textureFiles;job.Names=_textureNames;job.Stems=_textureStems;job.TextureRoot=_textureRoot;}
                         else{_textureFiles=job.Files;_textureNames=job.Names;_textureStems=job.Stems;_textureRoot=job.TextureRoot;}
                     }
+                    if(job.Data.NativeVrm==null && job.Blend==null)
+                    {
+                        while(job.TextureCursor<job.Data.Materials.Count)
+                        {
+                            var material=job.Data.Materials[job.TextureCursor];
+                            var paths=TextureCandidates(material.Texture);
+                            if(paths.Exists(path=>TexturePrefetch.IsPending(path)))return false;
+                            LoadTexture(material.Texture);job.TextureCursor++;
+                            if(watch.Elapsed.TotalMilliseconds>=4)return false;
+                        }
+                    }
                     if(job.Blend==null)job.Blend=GetBlendFlags(job.Id,job.Data);
                     do
                     {
@@ -5363,7 +5389,7 @@ namespace MikuPlayerReplacer
                         MeshPart part = new MeshPart();
                         part.Mesh = mesh;
                         part.SubMesh = s;
-                        part.Triangles = md.Indices[s];
+                        part.Triangles = matIndex>=0 && matIndex<data.Materials.Count && data.Materials[matIndex].AuthoredHiddenHead?NoTriangles:md.Indices[s];
                         if (matIndex >= 0 && matIndex < data.Materials.Count)
                         {
                             part.Material = data.Materials[matIndex].Name ?? "";
@@ -5374,7 +5400,7 @@ namespace MikuPlayerReplacer
                             part.Material = "";
                         }
                         _previewParts.Add(part);
-                        mesh.SetTriangles(md.Indices[s], s);
+                        mesh.SetTriangles(part.Triangles, s);
                     }
                     if(data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
                     mesh.RecalculateBounds();
@@ -10298,15 +10324,7 @@ namespace MikuPlayerReplacer
                 // modern PMX files too) must not lose them to the mesh-derived
                 // "standard long hair" plan: that plan claims the bones and leaves
                 // the rest rigid, which is why a VRM only simulated one strand.
-                if (!HasExplicitHairBones())
-                {
-                    PrepareStandardLongHair(headIndex);
-                }
-                else
-                {
-                    _standardHairPlan = null;
-                    _standardHairBones = null;
-                }
+                PrepareStandardLongHair(headIndex);
                 for(int i=0;i<bones.Length;i++)
                 {
                     var settings=_data.Bones[i].SoftMotion;
@@ -11184,6 +11202,8 @@ namespace MikuPlayerReplacer
         private LongHairPlan _standardHairPlan;
         private bool[] _standardHairBones;
 
+        private float SupportedHairWeight(int index,float weight)
+        {if(index<0||index>=_data.Bones.Count)return 0;var bone=_data.Bones[index];return PmxConverter.IsSecondaryHair(bone)&&!bone.InferredHair&&bone.AuthoredBodyMode>0?weight:0;}
         private void PrepareStandardLongHair(int headIndex)
         {
             _standardHairPlan=null; _standardHairBones=null;
@@ -11199,6 +11219,13 @@ namespace MikuPlayerReplacer
             foreach(MeshData mesh in _data.Meshes) if(mesh.Role==MeshData.RoleHead) { md=mesh; break; }
             if(md==null) return;
             bool[] hair=LongHairGeometry.HairMask(_data,md,null);
+            for(int v=0;v<hair.Length;v++)
+            {
+                BoneWeight w=md.Weights[v];float authored=0;
+                authored=SupportedHairWeight(w.boneIndex0,w.weight0)+SupportedHairWeight(w.boneIndex1,w.weight1)+SupportedHairWeight(w.boneIndex2,w.weight2)+SupportedHairWeight(w.boneIndex3,w.weight3);
+                if(authored>=.65f)hair[v]=false;
+            }
+
             LongHairPlan plan=LongHairGeometry.Build(md,hair,_armature.InverseTransformPoint(_headBone.position));
             if(plan.VertexCount==0 || plan.Roots.Length>16) return;
             _standardHairBones=new bool[_data.Bones.Count];
@@ -15143,7 +15170,7 @@ namespace MikuPlayerReplacer
                         Vector3 restAim = rootDelta * ch.RestDirWorld[0];
                         if (restAim.sqrMagnitude > 1e-8f)
                         {
-                            aim = Vector3.Slerp(restAim.normalized, aim, 0.5f);
+                            aim = Vector3.Slerp(restAim.normalized, aim, ch.Hair ? .85f : .5f);
                             aim.Normalize();
                         }
                     }
@@ -17125,7 +17152,7 @@ namespace MikuPlayerReplacer
                 _heldDecisionLeftHand = ComputeHeldUsesLeftHand(held);
                 _heldDecisionSeaglide = IsSeaglide(held);
             }
-            return _heldDecisionLeftHand;
+            return ComputeHeldUsesLeftHand(held);
         }
 
         /// <summary>
