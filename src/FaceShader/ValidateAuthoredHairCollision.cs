@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.IO;
 using System.Linq;
@@ -77,21 +77,21 @@ public static class ValidateAuthoredHairCollision
                 Vector3 fixedRoot=root.transform.TransformPoint(new Vector3(-.04f,.2f,0));
                 Vector3 movingPoint=fixedRoot+root.transform.TransformDirection(Vector3.down)*.3f,velocityState=Vector3.zero;
                 float peakSettledStep=0f;
-                for(int frame=0;frame<600;frame++)
+                for(int frame=0;frame<900;frame++)
                 {
                     bones[0].localPosition=new Vector3(Mathf.Sin(frame*.07f)*.0002f,0,0);
                     collisionType.GetMethod("Refresh").Invoke(movingCollision,null);
-                    velocityState=velocityState*Mathf.Exp(-6f/60f)+root.transform.TransformDirection(Vector3.down)*(2.35f/60f);
+                    velocityState=velocityState*Mathf.Exp(-6f/60f)+root.transform.TransformDirection(Vector3.down)*(9.81f/60f);
                     Vector3 predicted=fixedRoot+(movingPoint+velocityState/60f-fixedRoot).normalized*.3f;
                     Vector3 accepted=(Vector3)resolve.Invoke(movingCollision,new object[]{bones[1],fixedRoot,predicted,.3f,rest});
                     velocityState=(Vector3)collisionType.GetMethod("FilterVelocity").Invoke(movingCollision,new object[]{bones[1],velocityState});
                     velocityState=Vector3.ProjectOnPlane(velocityState,(accepted-fixedRoot).normalized);
-                    if(frame>=480)peakSettledStep=Mathf.Max(peakSettledStep,Vector3.Distance(movingPoint,accepted));
+                    if(frame>=780)peakSettledStep=Mathf.Max(peakSettledStep,Vector3.Distance(movingPoint,accepted));
                     if(float.IsNaN(accepted.x)||Mathf.Abs(Vector3.Distance(fixedRoot,accepted)-.3f)>1e-5f)throw new Exception("Moving collision broke the strand");
                     movingPoint=accepted;
                 }
                 if(peakSettledStep>.005f)throw new Exception("Repeated contact chatters: "+peakSettledStep);
-                Debug.Log("HAIR_MOVING_CONTACT_PASS shape="+shape+" pitch="+pitch+" frames=600 settledStep="+peakSettledStep);
+                Debug.Log("HAIR_MOVING_CONTACT_PASS shape="+shape+" pitch="+pitch+" frames=900 gravity=9.81 settledStep="+peakSettledStep);
                 UnityEngine.Object.DestroyImmediate(root);
                 Debug.Log("AUTHORED_HAIR_CONTACT_PASS shape="+shape+" pitch="+pitch+" length=fixed mask=honored fringe=protected frames=100");
             }
@@ -202,6 +202,50 @@ public static class ValidateAuthoredHairCollision
                 var collision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});int count=(int)collisionType.GetProperty("Count").GetValue(collision,null);
                 if(count==0)throw new Exception("No authored obstacles imported: "+path);
                 foreach(float pitch in new[]{90f,-90f,0f}){root.transform.rotation=Quaternion.Euler(pitch,120,30);collisionType.GetMethod("Refresh").Invoke(collision,null);}
+                if(Path.GetDirectoryName(path).Contains("Rapi"))
+                {
+                    var attach=collisionType.GetField("attachments",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(collision) as IDictionary;
+                    int fringeCount=0,sideCount=0;
+                    foreach(DictionaryEntry pair in attach)
+                    {
+                        Transform bone=(Transform)pair.Key;
+                        if(!bone.name.Contains("劉海")&&!bone.name.Contains("側長髮"))continue;
+                        if(bone.name.Contains("劉海"))fringeCount++;else sideCount++;
+                        var entry=pair.Value;var t=entry.GetType();var anchor=(Transform)t.GetField("Anchor").GetValue(entry);
+                        Quaternion local=(Quaternion)t.GetField("RestRelative").GetValue(entry);
+                        foreach(float pitch in new[]{-85f,0f,85f})
+                        {
+                            root.transform.rotation=Quaternion.Euler(pitch,115,20);collisionType.GetMethod("Refresh").Invoke(collision,null);
+                            Quaternion reference=anchor.rotation*local;
+                            Quaternion candidate=Quaternion.Euler(110,70,-90)*reference;
+                            Quaternion accepted=(Quaternion)collisionType.GetMethod("ConstrainPose").Invoke(collision,new object[]{bone,candidate,Vector3.down,.04f});
+                            Quaternion bounded=(Quaternion)collisionType.GetMethod("BoundSwing").Invoke(collision,new object[]{bone,accepted*Quaternion.Inverse(reference)});
+                            if(Quaternion.Angle(accepted,bounded*reference)>.1f)throw new Exception("Rapi child joint violates authored limits: "+bone.name);
+                        }
+                    }
+                    if(fringeCount<4||sideCount<10)throw new Exception("Rapi fringe or dynamic side-hair limits missing: "+fringeCount+"/"+sideCount);
+                    var sourceKinds=classified;
+                    var rapiBones=(IList)source.GetType().GetField("Bones").GetValue(source);
+                    for(int k=0;k<rapiBones.Count;k++)
+                        if(((string)rapiBones[k].GetType().GetField("Name").GetValue(rapiBones[k])).Contains("劉海")&&(sourceKinds[k]&1)==0)throw new Exception("Traditional fringe still not hair");
+                    Debug.Log("RAPI_AUTHORED_LIMIT_PASS fringe="+fringeCount+" sideHair="+sideCount+" pitches=-85,0,85");
+                }
+                // The secondary classifier must not change when all user-facing
+                // names are removed. Keep only primary humanoid retarget aliases.
+                var renameBones=(IList)source.GetType().GetField("Bones").GetValue(source);
+                var mapBone=converter.GetMethod("MapBone",BindingFlags.NonPublic|BindingFlags.Static,null,new[]{typeof(string)},null);
+                for(int k=0;k<renameBones.Count;k++)
+                {
+                    var bone=renameBones[k];string name=(string)bone.GetType().GetField("Name").GetValue(bone),english=(string)bone.GetType().GetField("EnglishName").GetValue(bone);
+                    if(mapBone.Invoke(null,new object[]{name})!=null||mapBone.Invoke(null,new object[]{english})!=null)continue;
+                    Set(bone,"Name","secondary_"+k);Set(bone,"EnglishName","secondary_"+k);
+                }
+                foreach(string field in new[]{"Materials","RigidBodies"})
+                    foreach(var entry in (IList)source.GetType().GetField(field).GetValue(source)){Set(entry,"Name","anonymous");Set(entry,"EnglishName","anonymous");}
+                int[] anonymous=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
+                if(!anonymous.SequenceEqual(classified))throw new Exception("PMX classification still depends on secondary names: "+path);
+                Debug.Log("PMX_ANONYMOUS_STRUCTURE_PASS "+Path.GetFileName(path));
+                Debug.Log("MODEL_EYE_ANCHOR "+Path.GetFileName(path)+" found="+data.GetType().GetField("HasEyeAnchor").GetValue(data)+" position="+data.GetType().GetField("EyePosition").GetValue(data));
                 Debug.Log("AUTHORED_REAL_MODEL_PASS "+Path.GetFileName(path)+" obstacles="+count+" boneAttachment=preserved");UnityEngine.Object.DestroyImmediate(root);
             }
             Debug.Log("AUTHORED_COLLISION_ALL_PASS");EditorApplication.Exit(0);

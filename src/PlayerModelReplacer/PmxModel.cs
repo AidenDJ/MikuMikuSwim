@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -1099,6 +1099,7 @@ namespace MikuPlayerReplacer
 
         public static int[] ClassifySecondaryMotion(PmxData source)
         {
+            if(!source.AlreadyUnitySpace)return ClassifyPmxStructure(source);
             int count=source.Bones.Count;
             int[] kinds=new int[count]; byte[] state=new byte[count];
             List<int>[] children=new List<int>[count];
@@ -1128,12 +1129,97 @@ namespace MikuPlayerReplacer
             return kinds;
         }
 
-        public static bool[] NamedHairBones(PmxData source)
+        // PMX has no hair/clothes enum. Infer roles from authored attachment
+        // topology and skinned geometry, never secondary-bone/material names.
+        public static int[] ClassifyPmxStructure(PmxData source)
         {
-            int count=source.Bones.Count;int[] kinds=new int[count];byte[] state=new byte[count];var children=new List<int>[count];
-            for(int i=0;i<count;i++){int parent=source.Bones[i].Parent;if(parent<0||parent>=count)continue;if(children[parent]==null)children[parent]=new List<int>();children[parent].Add(i);}
-            for(int i=0;i<count;i++)ResolveMotionKind(source,i,kinds,state,children);
-            return Array.ConvertAll(kinds,kind=>(kind&MotionHair)!=0);
+            int n=source.Bones.Count,m=source.RigidBodies.Count;
+            var kinds=new int[n];var mapped=new string[n];var attachment=new string[n];
+            var dynamic=new bool[n];var physical=new bool[n];
+            var bodyRole=new string[m];var graph=new List<int>[m];
+            float headY=0f;Vector3 head=Vector3.zero;bool hasHead=false;
+            float lo=float.MaxValue,hi=float.MinValue;
+            foreach(var pos in source.Positions){lo=Math.Min(lo,pos.y);hi=Math.Max(hi,pos.y);}
+            float height=Math.Max(.001f,hi-lo);
+            for(int i=0;i<n;i++)
+            {
+                mapped[i]=MapBone(source.Bones[i].Name)??MapBone(source.Bones[i].EnglishName);
+                if(mapped[i]=="head_rig"){head=source.Bones[i].Position;headY=head.y;hasHead=true;}
+                attachment[i]=Attachment(source,source.Bones[i].Parent);
+            }
+            foreach(var joint in source.Joints)
+            {
+                int a=joint.RigidA,b=joint.RigidB;if(a<0||b<0||a>=m||b>=m||a==b)continue;
+                if(graph[a]==null)graph[a]=new List<int>();if(graph[b]==null)graph[b]=new List<int>();
+                graph[a].Add(b);graph[b].Add(a);
+            }
+            var queue=new Queue<int>();
+            for(int i=0;i<m;i++)
+            {
+                var body=source.RigidBodies[i];int b=body.Bone;if(b<0||b>=n)continue;
+                physical[b]=true;if(body.Mode!=0)dynamic[b]=true;
+                // Seed all animated body proxies together. A breadth-first walk
+                // assigns the nearest authored anchor without crossing another.
+                if(body.Mode==0){bodyRole[i]=mapped[b]??attachment[b];if(bodyRole[i]!=null)queue.Enqueue(i);}
+            }
+            while(queue.Count>0)
+            {
+                int a=queue.Dequeue();if(graph[a]==null)continue;
+                foreach(int b in graph[a])if(bodyRole[b]==null && source.RigidBodies[b].Mode!=0)
+                {bodyRole[b]=bodyRole[a];queue.Enqueue(b);}
+            }
+            for(int i=0;i<m;i++)
+            {
+                var body=source.RigidBodies[i];int b=body.Bone;if(b<0||b>=n||mapped[b]!=null||source.Bones[b].Ik)continue;
+                string anchor=bodyRole[i]??attachment[b];if(anchor==null)continue;
+                if(anchor=="head_rig")kinds[b]=MotionHair;
+                else if(body.Mode!=0)
+                    kinds[b]=anchor=="hips"||anchor=="lower_body"?MotionSkirt:
+                        anchor=="chest"||anchor.StartsWith("spine",StringComparison.Ordinal)||anchor.StartsWith("arm_",StringComparison.Ordinal)||anchor.StartsWith("forearm_",StringComparison.Ordinal)?MotionClothes:MotionAccessory;
+            }
+            // Disconnected indexed mesh pieces are evidence for anonymous or
+            // unrigged long hair. Use crown attachment, downward extent and
+            // weighted ownership; body skin and shoulder garments are excluded.
+            if(hasHead && source.Indices!=null && source.VertexBones!=null)
+            {
+                int vCount=source.Positions.Length;var parent=new int[vCount];for(int v=0;v<vCount;v++)parent[v]=v;
+                for(int t=0;t+2<source.Indices.Length;t+=3){StructuralUnion(parent,source.Indices[t],source.Indices[t+1]);StructuralUnion(parent,source.Indices[t],source.Indices[t+2]);}
+                var pieces=new Dictionary<int,List<int>>();
+                for(int v=0;v<vCount;v++){int root=StructuralRoot(parent,v);List<int> list;if(!pieces.TryGetValue(root,out list)){list=new List<int>();pieces[root]=list;}list.Add(v);}
+                var evidence=new float[n];var total=new float[n];
+                foreach(var piece in pieces.Values)
+                {
+                    float top=float.MinValue,bottom=float.MaxValue;Vector3 crown=Vector3.zero;int crownCount=0;float bodyWeight=0f;
+                    foreach(int v in piece){top=Math.Max(top,source.Positions[v].y);bottom=Math.Min(bottom,source.Positions[v].y);}
+                    if(top<headY-height*.035f || top-bottom<height*.13f)continue;
+                    foreach(int v in piece)
+                    {
+                        if(source.Positions[v].y>top-height*.05f){crown+=source.Positions[v];crownCount++;}
+                        for(int k=0;k<4;k++){int b=source.VertexBones[v][k];if(b>=0&&b<n&&mapped[b]!=null&&mapped[b]!="head_rig")bodyWeight+=source.VertexWeights[v][k];}
+                    }
+                    if(crownCount==0 || bodyWeight>piece.Count*.2f || (crown/crownCount-head).sqrMagnitude>height*height*.04f)continue;
+                    foreach(int v in piece)for(int k=0;k<4;k++){int b=source.VertexBones[v][k];if(b>=0&&b<n)evidence[b]+=source.VertexWeights[v][k];}
+                }
+                for(int v=0;v<vCount;v++)for(int k=0;k<4;k++){int b=source.VertexBones[v][k];if(b>=0&&b<n)total[b]+=source.VertexWeights[v][k];}
+                for(int i=0;i<n;i++)if(mapped[i]==null&&!source.Bones[i].Ik&&evidence[i]>.05f&&evidence[i]>=total[i]*.65f)kinds[i]=MotionHair;
+            }
+            // Propagate only down a secondary branch, stopping at primary body
+            // controls. Bone ordering is not assumed to be parent-first.
+            for(int pass=0;pass<n;pass++)
+            {
+                bool changed=false;for(int i=0;i<n;i++)
+                {int p=source.Bones[i].Parent;if(kinds[i]==0&&mapped[i]==null&&!source.Bones[i].Ik&&p>=0&&p<n&&kinds[p]!=0){kinds[i]=kinds[p];changed=true;}}
+                if(!changed)break;
+            }
+            return kinds;
+        }
+        static int StructuralRoot(int[] parent,int v){while(parent[v]!=v){parent[v]=parent[parent[v]];v=parent[v];}return v;}
+        static void StructuralUnion(int[] parent,int a,int b){if(a<0||b<0||a>=parent.Length||b>=parent.Length)return;a=StructuralRoot(parent,a);b=StructuralRoot(parent,b);if(a!=b)parent[b]=a;}
+        public static bool[] AuthoredHairBones(PmxData source,int[] kinds)
+        {
+            var result=new bool[source.Bones.Count];
+            foreach(var body in source.RigidBodies)if(body.Bone>=0&&body.Bone<result.Length&&(kinds[body.Bone]&MotionHair)!=0)result[body.Bone]=true;
+            return result;
         }
 
         /// <summary>
@@ -1361,6 +1447,8 @@ namespace MikuPlayerReplacer
         }
 
         public static bool HasNativeHairPhysics(PmxData source)
+        {return source!=null && HasNativeHairPhysicsFromKinds(source,ClassifySecondaryMotion(source));}
+        static bool HasNativeHairPhysicsFromKinds(PmxData source,int[] kinds)
         {
             if(source==null || source.RigidBodies.Count==0) return false;
             int n=source.Bones.Count;
@@ -1371,11 +1459,10 @@ namespace MikuPlayerReplacer
                 if(joint.RigidA>=0 && joint.RigidA<source.RigidBodies.Count) joined.Add(source.RigidBodies[joint.RigidA].Bone);
                 if(joint.RigidB>=0 && joint.RigidB<source.RigidBodies.Count) joined.Add(source.RigidBodies[joint.RigidB].Bone);
             }
-            bool[] hair=new bool[n];
+            bool[] hair=Array.ConvertAll(kinds,kind=>(kind&MotionHair)!=0);
             List<int>[] children=new List<int>[n];
             for(int i=0;i<n;i++)
             {
-                hair[i]=IsHairName(source.Bones[i].Name) || IsHairName(source.Bones[i].EnglishName);
                 int p=source.Bones[i].Parent;
                 if(!hair[i] || p<0 || p>=n) continue;
                 if(children[p]==null) children[p]=new List<int>();
@@ -1808,7 +1895,7 @@ namespace MikuPlayerReplacer
             // them are animated anyway.
             bool[] keep = new bool[boneCount];
             int[] secondaryMotion = ClassifySecondaryMotion(src);
-            bool[] namedHair=NamedHairBones(src);
+            bool[] authoredHair=AuthoredHairBones(src,secondaryMotion);
             var authoredBody=new PmxRigidBody[boneCount];
             foreach(var definition in src.RigidBodies)
                 if(definition.Bone>=0 && definition.Bone<boneCount && (authoredBody[definition.Bone]==null || definition.Mode>authoredBody[definition.Bone].Mode))authoredBody[definition.Bone]=definition;
@@ -2055,19 +2142,22 @@ namespace MikuPlayerReplacer
             }
 
             ModelData model = new ModelData();
-            Vector3 eyeSum=Vector3.zero;int eyeCount=0;
+            Vector3 leftEye=Vector3.zero,rightEye=Vector3.zero;bool hasLeftEye=false,hasRightEye=false;
             foreach(var eye in src.Bones)
             {
-                string n=((eye.Name??"")+" "+(eye.EnglishName??"")).ToLowerInvariant();
-                string compact=n.Replace("_","").Replace(".","").Replace("-","");
-                bool named=n.Contains("左目")||n.Contains("右目")||n.Contains("左眼")||n.Contains("右眼")
-                    ||Array.Exists(compact.Split(' '),v=>v=="lefteye"||v=="righteye"||v=="eyel"||v=="eyer");
-                if(named){eyeSum+=src.AlreadyUnitySpace?eye.Position:ToGame(eye.Position);eyeCount++;}
+                foreach(string raw in new[]{eye.Name,eye.EnglishName})
+                {
+                    string n=(raw??"").ToLowerInvariant().Replace("_","").Replace(".","").Replace("-","").Replace(" ","");
+                    bool left=n=="左目"||n=="左眼"||n=="lefteye"||n=="eyel"||n=="eyeleft"||n=="目l"||n=="眼l";
+                    bool right=n=="右目"||n=="右眼"||n=="righteye"||n=="eyer"||n=="eyeright"||n=="目r"||n=="眼r";
+                    if(left&&!hasLeftEye){leftEye=src.AlreadyUnitySpace?eye.Position:ToGame(eye.Position);hasLeftEye=true;}
+                    if(right&&!hasRightEye){rightEye=src.AlreadyUnitySpace?eye.Position:ToGame(eye.Position);hasRightEye=true;}
+                }
             }
-            if(eyeCount>=2){model.HasEyeAnchor=true;model.EyePosition=eyeSum/eyeCount;}
+            if(hasLeftEye&&hasRightEye){model.HasEyeAnchor=true;model.EyePosition=(leftEye+rightEye)*.5f;}
             model.VrmSource = src.AlreadyUnitySpace;
             model.HasAuthoredSpringDefinition = src.VrmSpringDefined;
-            model.HasNativeHairPhysics=HasNativeHairPhysics(src);
+            model.HasNativeHairPhysics=HasNativeHairPhysicsFromKinds(src,secondaryMotion);
             // Lattice cloth rigs point their bones' joints at the ring below; that
             // is the only usable segment direction such a bone has.
             Vector3[] graphTails=new Vector3[boneCount];
@@ -2100,7 +2190,7 @@ namespace MikuPlayerReplacer
                 if(authoredBody[i]!=null)
                 {b.AuthoredBodyMode=authoredBody[i].Mode;b.AuthoredMass=authoredBody[i].Mass;b.AuthoredDrag=authoredBody[i].MoveDamping;}
                 b.SecondaryMotion = secondaryMotion[i];
-                b.InferredHair=!src.AlreadyUnitySpace && (secondaryMotion[i]&MotionHair)!=0 && !namedHair[i];
+                b.InferredHair=!src.AlreadyUnitySpace && (secondaryMotion[i]&MotionHair)!=0 && !authoredHair[i];
                 b.SoftMotion = softMotion[i];
                 NativeSpring spring;
                 if(src.Springs.TryGetValue(i,out spring)) b.Spring=spring;

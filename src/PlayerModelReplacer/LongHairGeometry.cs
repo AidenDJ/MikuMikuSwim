@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -20,12 +20,9 @@ namespace MikuPlayerReplacer
                 if(lower.IndexOf(key,StringComparison.Ordinal)>=0) return true;
             return false;
         }
-        public static bool[] HairMask(ModelData data,MeshData mesh,Func<int,bool> hairMaterial)
+        public static bool[] HairMask(ModelData data,MeshData mesh,Func<int,bool> unusedMaterialSelector)
         {
             bool[] hair=new bool[mesh.Vertices.Length];
-            for(int s=0;s<mesh.Indices.Length;s++)
-                if(hairMaterial(mesh.SubMeshMaterials[s]))
-                    foreach(int v in mesh.Indices[s]) if(v>=0 && v<hair.Length) hair[v]=true;
             for(int v=0;v<hair.Length;v++)
             {
                 BoneWeight w=mesh.Weights[v]; float amount=0f;
@@ -36,7 +33,7 @@ namespace MikuPlayerReplacer
             return hair;
         }
         private static float HairWeight(ModelData data,int bone,float weight)
-        { return bone>=0 && bone<data.Bones.Count && PmxConverter.IsSecondaryHair(data.Bones[bone])?weight:0f; }
+        { return bone>=0 && bone<data.Bones.Count && (PmxConverter.IsSecondaryHair(data.Bones[bone])||data.Bones[bone].Name=="head_rig")?weight:0f; }
         private static int Root(int[] parent,int i)
         { while(parent[i]!=i) { parent[i]=parent[parent[i]]; i=parent[i]; } return i; }
         private static void Union(int[] parent,int a,int b)

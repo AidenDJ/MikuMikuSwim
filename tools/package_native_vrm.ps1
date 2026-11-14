@@ -1,4 +1,4 @@
-param([string]$Name='MMS-NativeVRM-preview')
+﻿param([string]$Name='MMS-NativeVRM-preview')
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $stage=Join-Path $root "build\native-vrm-support\$Name"
@@ -59,6 +59,8 @@ if(Test-Path -LiteralPath $overrides){
     New-Item -ItemType Directory -Path $models -Force | Out-Null
     Get-ChildItem -LiteralPath $overrides -Directory | Copy-Item -Destination $models -Recurse -Force
 }
+$structure=Join-Path $root 'docs\pmx-structure-limits-eye-20261114.md'
+if(Test-Path -LiteralPath $structure){Copy-Item -LiteralPath $structure -Destination (Join-Path $stage 'PMX-STRUCTURE-LIMITS-EYE.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

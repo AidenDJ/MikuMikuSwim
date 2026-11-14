@@ -21,7 +21,7 @@ actual = solver(current).replace("if (_data.VrmSource || ch.Hair)", "if (_data.V
 # Posing is deferred until the shared graph projection finishes. Reinsert the
 # extracted helper to compare the entire legacy integrator and poser verbatim.
 helper_start=current.index("        private void PoseClothChain(")
-helper_end=current.index("        private sealed class HairLinkPoint",helper_start)
+helper_end=current.index("        private Quaternion ConstrainHairPose",helper_start)
 helper=current[helper_start:helper_end]
 body=helper[helper.index("{\n")+2:helper.rfind("        }")].rstrip("\n")
 actual=actual.replace("                if(ch.Hair) { _hairPoseQueue.Add(ch); _activeHairChains.Add(ch); }\n                else PoseClothChain(ch,dt);",body)
@@ -34,6 +34,8 @@ actual=actual.replace("            if(_mmdHair!=null)_mmdHair.Refresh();\n", "")
 a=actual.index("                if(ch.Hair && ch.Light && _mmdHair!=null)")
 b=actual.index("                // Point the bones",a)
 actual=actual[:a]+actual[b:]
+actual=actual.replace("b.rotation = ConstrainHairPose(ch,i,lightDelta * ch.RestRotWorld[i]);", "b.rotation = lightDelta * ch.RestRotWorld[i];")
+actual=actual.replace("b.rotation = ConstrainHairPose(ch,i,target * ch.RestAimToBone[i]);", "b.rotation = target * ch.RestAimToBone[i];")
 actual=actual.replace("if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))","if (i == 0)")
 start=actual.index("                    else if(ch.Hair && ch.HasAuthoredHairPhysics)")
 end=actual.index("                    else if (i == 0)",start)
@@ -41,7 +43,7 @@ actual=actual[:start]+actual[end:]
 actual=actual.replace("                if(ch.Hair && !ch.Light && !ch.HasAuthoredHairPhysics)\n                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);\n","")
 actual=actual.replace("if (collide && (_mmdHair!=null || _colliders.Count > 0 || _bodySlices.Count > 0))", "if (collide && (_colliders.Count > 0 || _bodySlices.Count > 0))")
 actual=actual.replace("                    // Reconstructed strands must use the accepted joint positions,\n                    // not a second accumulated transform hierarchy.\n                    if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];\n", "")
-actual=actual.replace("                    if(ch.Hair && _mmdHair!=null && hairCollide)\n                        v=_mmdHair.FilterVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v);\n", "")
+actual=actual.replace("                    if(ch.Hair && _mmdHair!=null && hairCollide)\n                        v=_mmdHair.FilterContactVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v,ch.Vel[i]);\n", "")
 assert actual == solver(reference), "The reference solver changed beyond the reviewed contact-history correction"
 assert "HairMotion.Integrate" not in current
 assert "eyeCamera.transform.up*.08f" not in current

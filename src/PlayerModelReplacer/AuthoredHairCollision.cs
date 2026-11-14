@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 namespace MikuPlayerReplacer
@@ -16,9 +16,9 @@ namespace MikuPlayerReplacer
         {
             public int Source,Shape;public bool Head,Hair;public Transform Bone;public Matrix4x4 Offset,World,Inverse;public Vector3 Size;public float Scale,Bound;public Vector3 Center;
         }
-        sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame;public Vector3 Min,Max;}
+        sealed class AngularAttachment {public Transform Anchor;public Quaternion Frame,RestRelative;public Vector3 Min,Max;}
         readonly Dictionary<Transform,AngularAttachment> attachments=new Dictionary<Transform,AngularAttachment>();
-        sealed class Candidate {public Primitive Body;public float Radius;public Vector3 Normal;public int Epoch=-100;}
+        sealed class Candidate {public Primitive Body;public float Radius;public Vector3 Normal;public int Epoch=-100;public float Friction;}
         int epoch;
         readonly Dictionary<Transform,Candidate[]> candidateCache=new Dictionary<Transform,Candidate[]>();
         readonly List<Primitive> headObstacles=new List<Primitive>();
@@ -48,6 +48,16 @@ namespace MikuPlayerReplacer
                     Head=name=="head_rig"||name=="head"||name=="頭"||name=="头",Hair=data.Hair[source]};
                 colliders.Add(primitive);if(primitive.Head)headObstacles.Add(primitive);
             }
+            // Joint distance to animated anchors also supports MMD lattice
+            // rigs whose deform bones are siblings rather than a bone chain.
+            var depth=new int[data.Bodies.Length];var links=new List<int>[depth.Length];var pending=new Queue<int>();
+            for(int i=0;i<depth.Length;i++){depth[i]=int.MaxValue;if(data.Bodies[i].Mode==0){depth[i]=0;pending.Enqueue(i);}}
+            foreach(var joint in data.Joints)
+            {
+                int a=joint.RigidA,b=joint.RigidB;if(joint.Type!=0||a<0||b<0||a>=depth.Length||b>=depth.Length)continue;
+                if(links[a]==null)links[a]=new List<int>();if(links[b]==null)links[b]=new List<int>();links[a].Add(b);links[b].Add(a);
+            }
+            while(pending.Count>0){int a=pending.Dequeue();if(links[a]==null)continue;foreach(int b in links[a])if(depth[b]==int.MaxValue){depth[b]=depth[a]+1;pending.Enqueue(b);}}
             foreach(var joint in data.Joints)
             {
                 int a=joint.RigidA,b=joint.RigidB;if(a<0||b<0||a>=data.Bodies.Length||b>=data.Bodies.Length)continue;
@@ -57,13 +67,17 @@ namespace MikuPlayerReplacer
                     int own=side==0?a:b,other=side==0?b:a;
                     var body=data.Bodies[own];var anchor=data.Bodies[other];
                     if(body.Bone<0||anchor.Bone<0||body.Bone>=data.BoneMap.Length||anchor.Bone>=data.BoneMap.Length)continue;
-                    if(body.Mode==0 || (anchor.Mode!=0&&!data.Fixed[anchor.Bone]))continue;
+                    if(joint.Type!=0 || body.Mode==0)continue;
                     int ownBone=data.BoneMap[body.Bone],anchorBone=data.BoneMap[anchor.Bone];
                     if(ownBone<0||anchorBone<0||ownBone>=bones.Length||anchorBone>=bones.Length)continue;
+                    // Only ancestral constraints drive a bone. Lateral links must not
+                    // make two dynamic strands constrain each other recursively.
+                    if(bones[ownBone]==bones[anchorBone] || (anchor.Mode!=0&&!data.Fixed[anchor.Bone]&&!bones[ownBone].IsChildOf(bones[anchorBone])&&depth[other]>=depth[own]))continue;
                     Quaternion frame=armature.rotation*Quaternion.Euler(-joint.Rotation.x*Mathf.Rad2Deg,joint.Rotation.y*Mathf.Rad2Deg,-joint.Rotation.z*Mathf.Rad2Deg);
-                    attachments[bones[ownBone]]=new AngularAttachment{Anchor=bones[anchorBone],Frame=Quaternion.Inverse(bones[anchorBone].rotation)*frame,
+                    attachments[bones[ownBone]]=new AngularAttachment{Anchor=bones[anchorBone],Frame=Quaternion.Inverse(bones[anchorBone].rotation)*frame,RestRelative=Quaternion.Inverse(bones[anchorBone].rotation)*bones[ownBone].rotation,
                         Min=new Vector3(-joint.RotationMax.x,joint.RotationMin.y,-joint.RotationMax.z)*Mathf.Rad2Deg,
                         Max=new Vector3(-joint.RotationMin.x,joint.RotationMax.y,-joint.RotationMin.z)*Mathf.Rad2Deg};
+                    if(side==0){var entry=attachments[bones[ownBone]];Vector3 lo=entry.Min;entry.Min=-entry.Max;entry.Max=-lo;}
                 }
             }
             Refresh();
@@ -91,7 +105,12 @@ namespace MikuPlayerReplacer
         {
             Candidate[] cached;if(candidateCache.TryGetValue(bone,out cached))return cached;
             var list=new List<Candidate>();
-            foreach(var p in colliders){float radius;if(Eligible(bone,p,out radius))list.Add(new Candidate{Body=p,Radius=radius});}
+            foreach(var p in colliders)
+            {
+                float radius;if(!Eligible(bone,p,out radius))continue;
+                int own;float friction=owners.TryGetValue(bone,out own)?data.Bodies[own].Friction*data.Bodies[p.Source].Friction:0f;
+                list.Add(new Candidate{Body=p,Radius=radius,Friction=Mathf.Clamp(friction,0f,10f)});
+            }
             cached=list.ToArray();candidateCache[bone]=cached;return cached;
         }
         static float Distance(Primitive p,Vector3 local,out Vector3 normal,out Vector3 surface)
@@ -126,6 +145,24 @@ namespace MikuPlayerReplacer
             }
             return frame*Quaternion.Euler(angles)*Quaternion.Inverse(frame);
         }
+        public Quaternion ConstrainPose(Transform bone,Quaternion proposed,Vector3 localDirection,float length)
+        {
+            AngularAttachment attachment;
+            if(!attachments.TryGetValue(bone,out attachment))return proposed;
+            Quaternion reference=attachment.Anchor.rotation*attachment.RestRelative;
+            Quaternion accepted=BoundSwing(bone,proposed*Quaternion.Inverse(reference))*reference;
+            // PMX collision masks intentionally skip connected bodies. Preserve
+            // the author's rest overlap while stopping the rendered fringe from
+            // entering the skull beyond it.
+            Vector3 authored=bone.position+reference*localDirection*length;
+            for(int attempt=0;attempt<8;attempt++)
+            {
+                Vector3 endpoint=bone.position+accepted*localDirection*length;
+                if(!DeeperSegment(bone,bone.position,endpoint,authored))break;
+                accepted=BoundSwing(bone,Quaternion.Slerp(reference,accepted,.5f)*Quaternion.Inverse(reference))*reference;
+            }
+            return accepted;
+        }
         public bool Deeper(Transform bone,Vector3 candidate,Vector3 authored)
         {
             foreach(var p in colliders)
@@ -156,13 +193,18 @@ namespace MikuPlayerReplacer
             return false;
         }
         public Vector3 FilterVelocity(Transform bone,Vector3 velocity)
+        {return FilterContactVelocity(bone,velocity,velocity);}
+        public Vector3 FilterContactVelocity(Transform bone,Vector3 velocity,Vector3 incoming)
         {
             foreach(var contact in Candidates(bone))
             {
                 if(contact.Epoch!=epoch)continue;
                 Vector3 normal=contact.Body.World.MultiplyVector(contact.Normal).normalized;
                 float inward=Vector3.Dot(velocity,normal);
+                float impulse=Mathf.Max(0f,Mathf.Max(-inward,-Vector3.Dot(incoming,normal)));
                 if(inward<0f)velocity-=normal*inward;
+                float speed=velocity.magnitude;
+                if(speed>1e-7f)velocity*=Mathf.Max(0f,1f-contact.Friction*impulse/speed);
             }
             return velocity;
         }
@@ -193,7 +235,13 @@ namespace MikuPlayerReplacer
                 {
                     float f=k*.25f;Vector3 shell=Vector3.Lerp(shell0,shell1,f),sample=Vector3.Lerp(origin,point,f)+shell,normal,surface;
                     float distance=Distance(p,p.Inverse.MultiplyPoint3x4(sample),out normal,out surface)*p.Scale;
-                    if(distance>=radius-.0005f)continue;
+                    // Keep resting contact active inside the separation band. Losing
+                    // it on every corrected frame alternated gravity and impact.
+                    if(distance>=radius-.0005f)
+                    {
+                        if(distance<=radius+.0005f){candidate.Normal=normal;candidate.Epoch=epoch;}
+                        continue;
+                    }
                     // Deep contacts retain their previous exit side. Tiny body
                     // movements must not flip a buried sample to the opposite face.
                     if(candidate.Epoch>=epoch-1 && candidate.Normal.sqrMagnitude>.5f

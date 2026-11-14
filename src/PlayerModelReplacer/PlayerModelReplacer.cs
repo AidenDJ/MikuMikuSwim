@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -11187,12 +11187,12 @@ namespace MikuPlayerReplacer
             // those vertices onto synthetic eight-segment bundles discarded that
             // rig, and any shell the bundle scan missed stayed welded to the
             // head - the "part of the hair does not sway" failure.
-            // The caller already excludes a usable named long-hair rig.
+            // The caller already excludes a usable authored long-hair rig.
             // Physics on the fringe alone must not disable long-hair fallback.
             MeshData md=null;
             foreach(MeshData mesh in _data.Meshes) if(mesh.Role==MeshData.RoleHead) { md=mesh; break; }
             if(md==null) return;
-            bool[] hair=LongHairGeometry.HairMask(_data,md,index=>IsHairMaterialName(MaterialName(index)));
+            bool[] hair=LongHairGeometry.HairMask(_data,md,null);
             LongHairPlan plan=LongHairGeometry.Build(md,hair,_armature.InverseTransformPoint(_headBone.position));
             if(plan.VertexCount==0 || plan.Roots.Length>16) return;
             _standardHairBones=new bool[_data.Bones.Count];
@@ -11242,15 +11242,13 @@ namespace MikuPlayerReplacer
                 return;
             }
 
-            bool[] hair = new bool[md.Vertices.Length];
+            bool[] hair = _imported?LongHairGeometry.HairMask(_data,md,null):new bool[md.Vertices.Length];
             if(_standardHairPlan!=null)
                 for(int v=0;v<hair.Length;v++) hair[v]=_standardHairPlan.VertexGroup[v]>=0;
             for (int s = 0; s < md.Indices.Length; s++)
             {
                 string matName = MaterialName(md.SubMeshMaterials[s]);
-                bool isHairMaterial = _imported
-                    ? IsHairMaterialName(matName)
-                    : string.Equals(matName, "Hair03", StringComparison.OrdinalIgnoreCase);
+                bool isHairMaterial = !_imported && string.Equals(matName, "Hair03", StringComparison.OrdinalIgnoreCase);
                 if (!isHairMaterial)
                 {
                     continue;
@@ -11331,10 +11329,6 @@ namespace MikuPlayerReplacer
                 }
                 for (int s = 0; s < md.Indices.Length; s++)
                 {
-                    if (!IsHairMaterialName(MaterialName(md.SubMeshMaterials[s])) && _standardHairPlan==null)
-                    {
-                        continue;
-                    }
                     int[] ind = md.Indices[s];
                     for (int k = 0; k + 2 < ind.Length; k += 3)
                     {
@@ -11343,7 +11337,7 @@ namespace MikuPlayerReplacer
                         {
                             continue;
                         }
-                        if(_standardHairPlan!=null && (!allHair[ind[k]] || !allHair[ind[k+1]] || !allHair[ind[k+2]])) continue;
+                        if(!allHair[ind[k]] || !allHair[ind[k+1]] || !allHair[ind[k+2]]) continue;
                         UnionRoot(parent, ind[k], ind[k + 1]);
                         UnionRoot(parent, ind[k], ind[k + 2]);
                     }
@@ -15023,7 +15017,7 @@ namespace MikuPlayerReplacer
                         }
                     }
                     if(ch.Hair && _mmdHair!=null && hairCollide)
-                        v=_mmdHair.FilterVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v);
+                        v=_mmdHair.FilterContactVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v,ch.Vel[i]);
                     ch.Prev[i] = new Vector3(p.x - (v.x + cx * keep),
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
@@ -15142,7 +15136,7 @@ namespace MikuPlayerReplacer
                     if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];
                     if (ch.Light)
                     {
-                        b.rotation = lightDelta * ch.RestRotWorld[i];
+                        b.rotation = ConstrainHairPose(ch,i,lightDelta * ch.RestRotWorld[i]);
                         continue;
                     }
                     Vector3 aim = ch.Points[i + 1] - ch.Points[i];
@@ -15226,13 +15220,27 @@ namespace MikuPlayerReplacer
                     }
 
                     Quaternion target = Quaternion.LookRotation(aim, u);
-                    b.rotation = target * ch.RestAimToBone[i];
+                    b.rotation = ConstrainHairPose(ch,i,target * ch.RestAimToBone[i]);
                     prevAim = aim;
                 }
 #if ANDROID_PORT
                 PerformanceProbe.Add(PerformanceProbe.Pose,
                     PerformanceProbe.Since(stampPose));
 #endif
+        }
+
+        private Quaternion ConstrainHairPose(ClothChain ch,int i,Quaternion proposed)
+        {
+            if(!ch.Hair || _mmdHair==null || !ch.HasAuthoredHairPhysics)return proposed;
+            Transform bone=ch.Bones[i];
+            Vector3 direction=Quaternion.Inverse(ch.RestRotWorld[i])*ch.RestDirWorld[i];
+            Quaternion accepted=_mmdHair.ConstrainPose(bone,proposed,direction,ch.Length[i]);
+            // Feed accepted joint positions back into the particle history. A
+            // limited rendered pose must not fight an unconstrained prediction.
+            Vector3 origin=bone.position,endpoint=origin+accepted*direction*ch.Length[i];
+            ch.Prev[i]+=origin-ch.Points[i];ch.Points[i]=origin;
+            ch.Prev[i+1]+=endpoint-ch.Points[i+1];ch.Points[i+1]=endpoint;
+            return accepted;
         }
 
         private AuthoredHairCollision _mmdHair;
@@ -18236,10 +18244,7 @@ namespace MikuPlayerReplacer
                         Vector3 anchor = pv.position + Quaternion.Euler(0f, _modelYaw, 0f) * localHead;
                         headSrc = Vector3.Lerp(headSrc, anchor, _faceDetach);
                     }
-                    var eyeCamera=Camera.main;
-                    if(_hasModelEyeAnchor && _viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
-                        _container.position+=eyeCamera.transform.position-eyeCamera.transform.forward*.02f-_headBone.TransformPoint(_modelEyeHeadLocal);
-                    else _container.position += headSrc - _headBone.position;
+                    _container.position += headSrc - _headBone.position;
                 }
 
                 // Turn skid: while the heading is detached and changing, the body
@@ -18257,6 +18262,12 @@ namespace MikuPlayerReplacer
                 // pose, after the head alignment so the body is not shifted.
                 ApplyHeadLook();
                 ApplyFirstPersonHeadLook();
+                // Align the eyes after the final head rotation, including swim
+                // pitch. Aligning first leaves the camera behind the neck.
+                var eyeCamera=Camera.main;
+                if(_hasModelEyeAnchor && _viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
+                    _container.position+=eyeCamera.transform.position-eyeCamera.transform.forward*.02f-_headBone.TransformPoint(_modelEyeHeadLocal);
+
 #if ANDROID_PORT
                 if (_latePass) PerformanceProbe.Split(PerformanceProbe.Head);
 #endif
