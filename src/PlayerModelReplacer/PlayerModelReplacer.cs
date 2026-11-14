@@ -11510,7 +11510,7 @@ namespace MikuPlayerReplacer
             // for models without MMD physics. Running it here re-weighted hair
             // that the native rig drives and then simulated only the shells its
             // scan happened to find, which is what left parts of the hair stiff.
-            if (_imported && _data.HasNativeHairPhysics && _importedLongHairStrands > 0)
+            if (_imported && _standardHairPlan==null && LongHairGeometry.HasAuthoredLongRig(_data) && _importedLongHairStrands > 0)
             {
                 Logger.LogInfo("Hair physics: native PMX rig in use; skipping synthetic bundles.");
                 return;
@@ -12483,27 +12483,7 @@ namespace MikuPlayerReplacer
         /// chain bones at least). Those chains are what the strand solver should drive;
         /// guessing hair from the mesh is only for models that have none.</summary>
         private bool HasExplicitHairBones()
-        {
-            if (_data == null || _data.Bones == null)
-            {
-                return false;
-            }
-            int hair = 0;
-            for (int i = 0; i < _data.Bones.Count; i++)
-            {
-                BoneData bone = _data.Bones[i];
-                if (bone == null || bone.IkControl)
-                {
-                    continue;
-                }
-                if (PmxConverter.IsSecondaryHair(bone) && !bone.InferredHair
-                    && (PmxConverter.MotionKind(bone)&PmxConverter.MotionLightHair)==0 && ++hair >= 4)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
+        {return LongHairGeometry.HasAuthoredLongRig(_data);}
         private void BuildImportedHairRig(Transform[] bones)
         {
             _importedHairStrands = _importedLongHairStrands = 0;

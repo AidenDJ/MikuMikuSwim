@@ -169,7 +169,10 @@ public static class ValidateAuthoredHairCollision
                     if((kind&1)==0)continue;
                     bool inferredHair=(bool)type.GetField("InferredHair").GetValue(info);if(inferredHair)inferred++;else if((kind&2)==0)explicitLong++;
                 }
-                if(inferred>0 && explicitLong<4)
+                bool authoredLong=(bool)asm.GetType("MikuPlayerReplacer.LongHairGeometry").GetMethod("HasAuthoredLongRig").Invoke(null,new[]{data});
+                if(Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku"&&authoredLong)
+                    throw new Exception("Spring-rest hair incorrectly disables the long-hair fallback");
+                if(!authoredLong)
                 {
                     var meshes=(IList)data.GetType().GetField("Meshes").GetValue(data);var materials=(IList)data.GetType().GetField("Materials").GetValue(data);
                     var geometry=asm.GetType("MikuPlayerReplacer.LongHairGeometry");bool checkedLong=false;
@@ -245,6 +248,7 @@ public static class ValidateAuthoredHairCollision
                 int[] anonymous=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
                 if(!anonymous.SequenceEqual(classified))throw new Exception("PMX classification still depends on secondary names: "+path);
                 Debug.Log("PMX_ANONYMOUS_STRUCTURE_PASS "+Path.GetFileName(path));
+                Debug.Log("AUTHORED_LONG_RIG_ROUTE "+Path.GetFileName(path)+" usable="+authoredLong+" inferred="+inferred);
                 Debug.Log("MODEL_EYE_ANCHOR "+Path.GetFileName(path)+" found="+data.GetType().GetField("HasEyeAnchor").GetValue(data)+" position="+data.GetType().GetField("EyePosition").GetValue(data));
                 Debug.Log("AUTHORED_REAL_MODEL_PASS "+Path.GetFileName(path)+" obstacles="+count+" boneAttachment=preserved");UnityEngine.Object.DestroyImmediate(root);
             }

@@ -1218,7 +1218,22 @@ namespace MikuPlayerReplacer
         public static bool[] AuthoredHairBones(PmxData source,int[] kinds)
         {
             var result=new bool[source.Bones.Count];
-            foreach(var body in source.RigidBodies)if(body.Bone>=0&&body.Bone<result.Length&&(kinds[body.Bone]&MotionHair)!=0)result[body.Bone]=true;
+            var springRest=new bool[result.Length];var articulated=new bool[result.Length];
+            foreach(var body in source.RigidBodies)
+                if(body.Bone>=0&&body.Bone<result.Length&&(kinds[body.Bone]&MotionHair)!=0)result[body.Bone]=true;
+            foreach(var joint in source.Joints)
+            {
+                if(joint.Type!=0||joint.RigidB<0||joint.RigidB>=source.RigidBodies.Count)continue;
+                int bone=source.RigidBodies[joint.RigidB].Bone;if(bone<0||bone>=result.Length)continue;
+                bool angularRange=(joint.RotationMax-joint.RotationMin).sqrMagnitude>1e-10f;
+                if(angularRange)articulated[bone]=true;
+                else if(joint.SpringRotation.sqrMagnitude>1e-10f)springRest[bone]=true;
+            }
+            // The reduced strand solver cannot reproduce a network of stiff
+            // zero-range spring constraints by hard-clamping every bone. Route
+            // its long shells to the common bundle solver, preserving the fixed
+            // anchors and explicitly articulated fringe on the source rig.
+            for(int i=0;i<result.Length;i++)if(springRest[i]&&!articulated[i])result[i]=false;
             return result;
         }
 
