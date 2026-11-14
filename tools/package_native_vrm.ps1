@@ -69,6 +69,8 @@ $movingContact=Join-Path $root 'docs\hair-moving-contact-20261114.md'
 if(Test-Path -LiteralPath $movingContact){Copy-Item -LiteralPath $movingContact -Destination (Join-Path $stage 'HAIR-MOVING-CONTACT.md')}
 $gameplay=Join-Path $root 'docs\gameplay-preview-loading-20261114.md'
 if(Test-Path -LiteralPath $gameplay){Copy-Item -LiteralPath $gameplay -Destination (Join-Path $stage 'GAMEPLAY-PREVIEW-LOADING.md')}
+$nameRestore=Join-Path $root 'docs\name-restore-20261115.md'
+if(Test-Path -LiteralPath $nameRestore){Copy-Item -LiteralPath $nameRestore -Destination (Join-Path $stage 'NAME-RESTORE.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

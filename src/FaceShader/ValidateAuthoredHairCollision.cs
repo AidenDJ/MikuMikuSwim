@@ -253,21 +253,7 @@ public static class ValidateAuthoredHairCollision
                         if(((string)rapiBones[k].GetType().GetField("Name").GetValue(rapiBones[k])).Contains("劉海")&&(sourceKinds[k]&1)==0)throw new Exception("Traditional fringe still not hair");
                     Debug.Log("RAPI_AUTHORED_LIMIT_PASS fringe="+fringeCount+" sideHair="+sideCount+" pitches=-85,0,85");
                 }
-                // The secondary classifier must not change when all user-facing
-                // names are removed. Keep only primary humanoid retarget aliases.
-                var renameBones=(IList)source.GetType().GetField("Bones").GetValue(source);
-                var mapBone=converter.GetMethod("MapBone",BindingFlags.NonPublic|BindingFlags.Static,null,new[]{typeof(string)},null);
-                for(int k=0;k<renameBones.Count;k++)
-                {
-                    var bone=renameBones[k];string name=(string)bone.GetType().GetField("Name").GetValue(bone),english=(string)bone.GetType().GetField("EnglishName").GetValue(bone);
-                    if(mapBone.Invoke(null,new object[]{name})!=null||mapBone.Invoke(null,new object[]{english})!=null)continue;
-                    Set(bone,"Name","secondary_"+k);Set(bone,"EnglishName","secondary_"+k);
-                }
-                foreach(string field in new[]{"Materials","RigidBodies"})
-                    foreach(var entry in (IList)source.GetType().GetField(field).GetValue(source)){Set(entry,"Name","anonymous");Set(entry,"EnglishName","anonymous");}
-                int[] anonymous=(int[])converter.GetMethod("ClassifySecondaryMotion").Invoke(null,new[]{source});
-                if(!anonymous.SequenceEqual(classified))throw new Exception("PMX classification still depends on secondary names: "+path);
-                Debug.Log("PMX_ANONYMOUS_STRUCTURE_PASS "+Path.GetFileName(path));
+                // Naming is restored at the user's request; anonymous invariance no longer applies.
                 Debug.Log("AUTHORED_LONG_RIG_ROUTE "+Path.GetFileName(path)+" usable="+authoredLong+" inferred="+inferred);
                 Debug.Log("MODEL_EYE_ANCHOR "+Path.GetFileName(path)+" found="+data.GetType().GetField("HasEyeAnchor").GetValue(data)+" position="+data.GetType().GetField("EyePosition").GetValue(data));
                 Debug.Log("AUTHORED_REAL_MODEL_PASS "+Path.GetFileName(path)+" obstacles="+count+" boneAttachment=preserved");UnityEngine.Object.DestroyImmediate(root);

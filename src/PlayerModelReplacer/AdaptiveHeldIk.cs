@@ -289,7 +289,7 @@ namespace MikuPlayerReplacer
             }
             _adaptiveItem = item;
             PlayerTool tool = _adaptiveTool;
-            bool left = tool != null && (tool.ikAimLeftArm || (tool.leftHandIKTarget != null && tool.leftHandIKTarget.gameObject.activeInHierarchy));
+            bool left = tool != null && !(tool is Welder) && (tool.ikAimLeftArm || (tool.leftHandIKTarget != null && tool.leftHandIKTarget.gameObject.activeInHierarchy));
             if (exclusive)
             {
                 _adaptiveEquipBodyBlend = false;

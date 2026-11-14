@@ -11153,7 +11153,7 @@ namespace MikuPlayerReplacer
         {
             // Roughly half a head height along the tail. A fixed length is fine:
             // every model is scaled to a human body before this runs.
-            const float Band = 0.12f;
+            const float Band = 0.025f;
             float topLeft = float.MinValue;
             float topRight = float.MinValue;
             for (int v = 0; v < visible.Length; v++)
@@ -11791,6 +11791,7 @@ namespace MikuPlayerReplacer
                     int b0 = Mathf.Clamp(Mathf.FloorToInt(pos), 0, Segments);
                     int b1 = Mathf.Clamp(b0 + 1, 0, Segments);
                     float frac = Mathf.Clamp01(pos - b0);
+                    if(_standardHairPlan!=null && b0==0)frac=Mathf.Clamp01(frac*3f);
 
                     // Strand offsets at this vertex's height, interpolated between
                     // the two nearest slices.
@@ -17203,6 +17204,7 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
+            if(tool is Welder)return false;
             if (tool.ikAimLeftArm)
             {
                 return true;

@@ -976,7 +976,7 @@ namespace MikuPlayerReplacer
         {
             "髪", "髮", "ヘア", "hair", "ツインテ", "twin", "テール", "tail", "三つ編",
             "braid", "リボン", "ribbon", "アホ毛", "もみあげ", "ポニー", "ponytail",
-            "ウィッグ", "wig", "头发", "頭髮", "前发", "后发", "後髮", "侧发",
+            "ウィッグ", "wig", "头发", "頭髮", "前发", "劉海", "刘海", "后发", "後髮", "侧发",
             "发絮", "发毛", "发团", "发束", "发丝", "发梢", "髮束", "髮絲", "髮梢", "马尾", "馬尾", "maegami", "fringe", "bangs"
         };
 
@@ -985,7 +985,7 @@ namespace MikuPlayerReplacer
         // bob have no keyword here on purpose - they stay welded to the head.
         private static readonly string[] LightHairKeywords =
         {
-            "前髪", "前髮", "前发", "刘海", "もみあげ", "横髪", "横髮", "側髪", "側髮",
+            "前髪", "前髮", "前发", "刘海", "劉海", "もみあげ", "横髪", "横髮", "側髪", "側髮",
             "サイド", "鬓角", "鬢角", "アホ毛", "ahoge", "maegami", "fringe", "bangs"
         };
 
@@ -1099,7 +1099,6 @@ namespace MikuPlayerReplacer
 
         public static int[] ClassifySecondaryMotion(PmxData source)
         {
-            if(!source.AlreadyUnitySpace)return ClassifyPmxStructure(source);
             int count=source.Bones.Count;
             int[] kinds=new int[count]; byte[] state=new byte[count];
             List<int>[] children=new List<int>[count];
@@ -1215,26 +1214,12 @@ namespace MikuPlayerReplacer
         }
         static int StructuralRoot(int[] parent,int v){while(parent[v]!=v){parent[v]=parent[parent[v]];v=parent[v];}return v;}
         static void StructuralUnion(int[] parent,int a,int b){if(a<0||b<0||a>=parent.Length||b>=parent.Length)return;a=StructuralRoot(parent,a);b=StructuralRoot(parent,b);if(a!=b)parent[b]=a;}
-        public static bool[] AuthoredHairBones(PmxData source,int[] kinds)
+        public static bool[] AuthoredHairBones(PmxData source,int[] ignoredKinds)
         {
-            var result=new bool[source.Bones.Count];
-            var springRest=new bool[result.Length];var articulated=new bool[result.Length];
-            foreach(var body in source.RigidBodies)
-                if(body.Bone>=0&&body.Bone<result.Length&&(kinds[body.Bone]&MotionHair)!=0)result[body.Bone]=true;
-            foreach(var joint in source.Joints)
-            {
-                if(joint.Type!=0||joint.RigidB<0||joint.RigidB>=source.RigidBodies.Count)continue;
-                int bone=source.RigidBodies[joint.RigidB].Bone;if(bone<0||bone>=result.Length)continue;
-                bool angularRange=(joint.RotationMax-joint.RotationMin).sqrMagnitude>1e-10f;
-                if(angularRange)articulated[bone]=true;
-                else if(joint.SpringRotation.sqrMagnitude>1e-10f)springRest[bone]=true;
-            }
-            // The reduced strand solver cannot reproduce a network of stiff
-            // zero-range spring constraints by hard-clamping every bone. Route
-            // its long shells to the common bundle solver, preserving the fixed
-            // anchors and explicitly articulated fringe on the source rig.
-            for(int i=0;i<result.Length;i++)if(springRest[i]&&!articulated[i])result[i]=false;
-            return result;
+            int count=source.Bones.Count;int[] kinds=new int[count];byte[] state=new byte[count];var children=new List<int>[count];
+            for(int i=0;i<count;i++){int parent=source.Bones[i].Parent;if(parent<0||parent>=count)continue;if(children[parent]==null)children[parent]=new List<int>();children[parent].Add(i);}
+            for(int i=0;i<count;i++)ResolveMotionKind(source,i,kinds,state,children);
+            return Array.ConvertAll(kinds,kind=>(kind&MotionHair)!=0);
         }
 
         /// <summary>
@@ -2400,7 +2385,7 @@ namespace MikuPlayerReplacer
             for(int t=0;t<triangleCount;t++)
             {int m=triangleMaterial[t];if(m>=0 && m<allByMaterial.Length){allByMaterial[m]++;if(headTriangle[t])headByMaterial[m]++;}}
             for(int m=0;m<allByMaterial.Length;m++)
-                model.Materials[m].AuthoredHiddenHead=src.Materials[m].Alpha<=0f && allByMaterial[m]>0
+                model.Materials[m].AuthoredHiddenHead=src.Materials[m].Alpha<=.02f && (model.Materials[m].Name.ToLowerInvariant().Contains("face")||model.Materials[m].Name.Contains("顔")||model.Materials[m].Name.Contains("脸")) && allByMaterial[m]>0
                     && headByMaterial[m]>=allByMaterial[m]*.9f;
 
             string safeName = string.IsNullOrEmpty(modelName) ? "Model" : modelName.Trim();

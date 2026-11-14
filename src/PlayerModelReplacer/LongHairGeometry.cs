@@ -53,6 +53,9 @@ namespace MikuPlayerReplacer
         public static bool[] HairMask(ModelData data,MeshData mesh,Func<int,bool> unusedMaterialSelector)
         {
             bool[] hair=new bool[mesh.Vertices.Length];
+            for(int s=0;s<mesh.Indices.Length;s++)
+                if(IsHairMaterialName(data.Materials[mesh.SubMeshMaterials[s]].Name))
+                    foreach(int v in mesh.Indices[s])if(v>=0&&v<hair.Length)hair[v]=true;
             for(int v=0;v<hair.Length;v++)
             {
                 BoneWeight w=mesh.Weights[v]; float amount=0f;
