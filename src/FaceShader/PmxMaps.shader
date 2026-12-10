@@ -22,7 +22,12 @@ Shader "Hidden/MMS/PmxMaps"
             float4 frag(v2f_img i):SV_Target
             {
                 float metal=_Metallic,rough=_Roughness,ao=1;
-                if(_PackedOn>0){float3 p=tex2D(_Packed,i.uv).rgb;rough=_Layout>0?p.g:p.r;metal=_Layout>0?p.b:p.g;ao=_Layout>0?p.r:p.b;}
+                if(_PackedOn>0)
+                {
+                    float4 p=tex2D(_Packed,i.uv);
+                    if(_Layout>1.5){metal=p.r;ao=p.b;rough=p.a;}
+                    else {rough=_Layout>0?p.g:p.r;metal=_Layout>0?p.b:p.g;ao=_Layout>0?p.r:p.b;}
+                }
                 if(_MetalOn>0)metal=tex2D(_Metal,i.uv).r;
                 if(_RoughOn>0)rough=tex2D(_Rough,i.uv).r;
                 if(_SmoothOn>0)rough=1-tex2D(_Smooth,i.uv).r;

@@ -1,0 +1,13 @@
+﻿using System;using System.IO;using System.Reflection;using UnityEngine;using UnityEngine.Rendering;using UnityEditor;
+public static class ValidatePbrEnvironment{
+public static void Run(){try{
+string workspace=Directory.GetParent(Directory.GetParent(Application.dataPath).FullName).Parent.FullName;var asm=Assembly.LoadFile(Path.Combine(workspace,"build/adaptive-ik/PlayerModelReplacer.dll"));var type=asm.GetType("MikuPlayerReplacer.NativeVrmLighting");var loader=asm.GetType("MikuPlayerReplacer.NativeVrmLoader");var shader=(Shader)loader.GetMethod("GetShader",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{"MMS/NativePBR"});
+foreach(var light in UnityEngine.Object.FindObjectsOfType<Light>())light.enabled=false;RenderSettings.ambientMode=AmbientMode.Flat;RenderSettings.ambientLight=Color.black;RenderSettings.ambientProbe=new SphericalHarmonicsL2();
+var go=GameObject.CreatePrimitive(PrimitiveType.Sphere);go.layer=29;var renderer=go.GetComponent<Renderer>();var material=new Material(shader);material.color=Color.white;material.SetColor("_EmissionColor",Color.black);material.SetFloat("_Metallic",0);renderer.sharedMaterial=material;
+var component=go.AddComponent(type);var sh=new Vector4[9];sh[0]=new Vector4(.4f,.3f,.2f,0);type.GetMethod("Bind").Invoke(component,new object[]{(Func<Vector4[]>)(()=>sh),(Func<float>)(()=>1f)});
+var camera=new GameObject("PBR env test").AddComponent<Camera>();camera.enabled=false;camera.cullingMask=1<<29;camera.transform.position=new Vector3(0,0,-3);camera.clearFlags=CameraClearFlags.SolidColor;camera.backgroundColor=Color.black;var rt=new RenderTexture(32,32,24,RenderTextureFormat.ARGB32);camera.targetTexture=rt;camera.renderingPath=RenderingPath.Forward;
+float dark=0,bright=0;foreach(float scale in new[]{0f,.5f,1f,0f}){
+type.GetField("EnvironmentScale").SetValue(null,scale);type.GetMethod("Apply").Invoke(component,null);camera.Render();var old=RenderTexture.active;RenderTexture.active=rt;var image=new Texture2D(32,32,TextureFormat.RGBA32,false);image.ReadPixels(new Rect(0,0,32,32),0,0);image.Apply();Color color=image.GetPixel(16,16);UnityEngine.Object.DestroyImmediate(image);RenderTexture.active=old;float value=color.maxColorComponent;if(scale==0)dark=value;if(scale==1)bright=value;Debug.Log("PBR_ENV_RENDER scale="+scale+" brightness="+value);if(RenderSettings.ambientLight!=Color.black)throw new Exception("Global scene light changed");}
+if(bright-dark<.02f)throw new Exception("PBR environment control does not change actual rendering");
+type.GetField("EnvironmentScale").SetValue(null,1f);Debug.Log("PBR_ENVIRONMENT_ALL_PASS");ValidateAuthoredEmission.Run();
+}catch(Exception e){Debug.LogException(e);EditorApplication.Exit(1);}}}

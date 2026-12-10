@@ -16,7 +16,7 @@ namespace MikuPlayerReplacer
     internal static class MmsConsole
     {
         private static MmsConsoleHost _host;
-        private static bool _open;
+        private static bool _open;private static bool _debugPage;private static Vector2 _debugScroll;
         private static CaptureMode _capture;
 
         private const float WindowWidth = 470f;
@@ -325,6 +325,9 @@ namespace MikuPlayerReplacer
 
         private static void DrawWindowBody(MikuPlayerReplacerPlugin plugin)
         {
+            GUILayout.BeginHorizontal();if(GUILayout.Button(UiText.T("设置","Settings")))_debugPage=false;if(GUILayout.Button(UiText.T("物理调试","Physics debug")))_debugPage=true;GUILayout.EndHorizontal();
+            if(_debugPage){_debugScroll=GUILayout.BeginScrollView(_debugScroll,GUILayout.Height(Mathf.Min(560f,Screen.height-180f)));plugin.DrawPhysicsDebugControls();GUILayout.EndScrollView();if(GUILayout.Button(UiText.T("关闭","Close")))Close();return;}
+
             Label(UiText.T("MMS 总开关", "MMS master switch"), _titleStyle);
             bool enabled = Toggle(plugin.MasterEnabled,
                 UiText.T("  启用模型替换（关闭后恢复游戏原角色）",
@@ -346,6 +349,38 @@ namespace MikuPlayerReplacer
                         "none (Models folder is empty)")
                     : model), _hintStyle);
 
+#if !ANDROID_PORT
+            Label(UiText.T("PMX 角色渲染实验", "PMX character rendering experiments"), _hintStyle);
+            GUILayout.BeginHorizontal();
+            DrawCharacterRenderExperiment(plugin, 0, "关闭", "Off");
+            DrawCharacterRenderExperiment(plugin, 1, "ZMD", "ZMD");
+            DrawCharacterRenderExperiment(plugin, 2, "PBR Toon", "PBR Toon");
+            GUILayout.EndHorizontal();
+            if (GUILayout.Button(UiText.T("采样游戏帧率与瓶颈", "Capture world frame timing")))
+                plugin.MeasureGameRendering();
+            if (!string.IsNullOrEmpty(plugin.GameRenderMeasurement))
+                Label(plugin.GameRenderMeasurement, _hintStyle);
+#endif
+            plugin.SurfaceWetnessEnabled = Toggle(plugin.SurfaceWetnessEnabled,
+                UiText.T("  启用出水效果", "  Enable exit-water effects"), _toggleStyle);
+            if (plugin.SurfaceWetnessEnabled)
+            {
+                GUILayout.BeginHorizontal();
+                DrawWaterQuality(plugin, WaterEffectQuality.Low, "低", "Low");
+                DrawWaterQuality(plugin, WaterEffectQuality.Medium, "中", "Medium");
+                DrawWaterQuality(plugin, WaterEffectQuality.High, "高", "High");
+                GUILayout.EndHorizontal();
+                string detail = plugin.WaterQuality == WaterEffectQuality.High
+                    ? UiText.T("实时水滴、水流和落点积水", "Realtime droplets, runoff and impact pools")
+                    : plugin.WaterQuality == WaterEffectQuality.Medium
+                        ? UiText.T("全身湿润贴花和脚下积水", "Body decals and pools under the character")
+                        : UiText.T("仅全身湿润贴花", "Body decals only");
+                Label(detail, _hintStyle);
+                plugin.WaterEffectMarkers = Toggle(plugin.WaterEffectMarkers,
+                    UiText.T("  显示水效标记", "  Highlight water effects"), _toggleStyle);
+                if (plugin.WaterEffectMarkers)
+                    Label(UiText.T("黄：水滴　蓝：水流　紫：积水　青：湿面", "Yellow: drops  Blue: flow  Purple: pools  Cyan: wet surface"), _hintStyle);
+            }
             GUILayout.Space(8f);
             Label(UiText.T("界面语言", "Interface language"), _titleStyle);
             GUILayout.BeginHorizontal();
@@ -444,6 +479,21 @@ namespace MikuPlayerReplacer
 #else
             return GUILayout.Button(text, style, options);
 #endif
+        }
+
+#if !ANDROID_PORT
+        private static void DrawCharacterRenderExperiment(MikuPlayerReplacerPlugin plugin, int experiment, string zh, string en)
+        {
+            bool selected = plugin.CharacterRenderExperiment == experiment;
+            if (Toggle(selected, UiText.T(zh, en), GUI.skin.button) && !selected)
+                plugin.CharacterRenderExperiment = experiment;
+        }
+#endif
+        private static void DrawWaterQuality(MikuPlayerReplacerPlugin plugin, WaterEffectQuality quality, string zh, string en)
+        {
+            bool selected = plugin.WaterQuality == quality;
+            if (Toggle(selected, UiText.T(zh, en), GUI.skin.button) && !selected)
+                plugin.WaterQuality = quality;
         }
 
         private static bool Toggle(bool value, string text, GUIStyle style)
@@ -613,6 +663,9 @@ namespace MikuPlayerReplacer
         private void OnGUI()
         {
             MmsConsole.Draw();
+            var plugin=MikuPlayerReplacerPlugin.InstanceBox;if(!ReferenceEquals(plugin,null))plugin.DrawPhysicsDebugHud();
         }
+        private void OnRenderObject(){var plugin=MikuPlayerReplacerPlugin.InstanceBox;if(!ReferenceEquals(plugin,null))plugin.DrawPhysicsDebugWorld(Camera.current);}
+        private void OnDestroy(){var plugin=MikuPlayerReplacerPlugin.InstanceBox;if(!ReferenceEquals(plugin,null))plugin.ReleasePhysicsDebug();}
     }
 }

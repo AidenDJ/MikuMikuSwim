@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -266,6 +266,7 @@ namespace MikuPlayerReplacer
             _adaptiveFrame = Time.frameCount;
             if (!AdaptiveMode())
             {
+                if(Player.main!=null&&Player.main.motorMode==Player.MotorMode.Vehicle)return;
                 _adaptiveEquipBodyBlend = false;
                 foreach (AdaptiveHand h in _adaptiveHands)
                     if (h != null) { h.Weight = 0f; h.HasTwistReference = false; }
@@ -289,10 +290,14 @@ namespace MikuPlayerReplacer
             }
             _adaptiveItem = item;
             PlayerTool tool = _adaptiveTool;
-            bool left = tool != null && !(tool is Welder) && (tool.ikAimLeftArm || (tool.leftHandIKTarget != null && tool.leftHandIKTarget.gameObject.activeInHierarchy));
+            bool left = tool != null && (tool.leftHandIKTarget != null
+                || tool.useLeftAimTargetOnPlayer || tool.ikAimLeftArm);
             if (exclusive)
             {
                 _adaptiveEquipBodyBlend = false;
+                // Vehicle grip IK owns its state while driving. Clearing its
+                // pole/twist history here each frame makes the wrist jump.
+                if(player!=null&&player.motorMode==Player.MotorMode.Vehicle)return;
                 for (int side = 0; side < 2; side++)
                 {
                     AdaptiveHand state = _adaptiveHands[side];
@@ -354,8 +359,9 @@ namespace MikuPlayerReplacer
         }
 
         private void SolveAdaptiveHand(int side, AdaptiveHand state, bool active,
-            ArmsController arms, PlayerTool tool, bool twoHanded, float solveWeight, float shapeWeight)
+            ArmsController arms, PlayerTool tool, bool twoHanded, float solveWeight, float shapeWeight,Transform worldTarget=null,float temporalStep=-1f, bool seamothGrip=false)
         {
+            float historyStep=temporalStep>=0?temporalStep:Time.deltaTime;
             string suffix = side == 0 ? "L" : "R";
             Transform upper = state.Upper;
             Transform mid = state.Mid;
@@ -363,15 +369,15 @@ namespace MikuPlayerReplacer
             Transform clav = state.Clav;
             Transform aimBone = state.Aim;
             Transform source = state.Source;
-            bool rifle = _adaptiveRifle;
+            bool rifle = worldTarget==null&&_adaptiveRifle;
             // Fish and ordinary pickups do not have PlayerTool, but their
             // shoulder aim still carries the suit's bind-frame roll.
-            bool ordinaryGrip = tool == null;
+            bool ordinaryGrip = tool == null&&worldTarget==null;
             bool normalizeRoot = twoHanded || ordinaryGrip;
             bool fixedSupport = side == 0 && tool is StasisRifle;
-            Transform live = arms != null ? (side == 0 ? arms.leftHand : arms.rightHand) : null;
+            Transform live=worldTarget!=null?worldTarget:arms!=null?(side==0?arms.leftHand:arms.rightHand):null;
             // Parent ownership beats the FP preference for hand-parented items.
-            if (source != null && _adaptiveItem != null && _adaptiveItem.IsChildOf(source)) live = source;
+            if (worldTarget==null&&source != null && _adaptiveItem != null && _adaptiveItem.IsChildOf(source)) live = source;
             // The stasis support grip is authored on the weapon. The FP hand
             // still carries swim-layer rotation, even while that grip is active.
             // FinalIK targets use wrist space, so the same calibrated palm offset applies.
@@ -434,7 +440,7 @@ namespace MikuPlayerReplacer
             }
             Vector3 direction = (target - upper.position).normalized;
             Vector3 pole = Vector3.ProjectOnPlane(mid.position - upper.position, direction);
-            if (twoHanded)
+            if (twoHanded && !seamothGrip)
             {
                 Vector3 safe = SafeElbowPole(suffix, direction);
                 Transform sourceUpper = state.SourceUpper;
@@ -453,7 +459,7 @@ namespace MikuPlayerReplacer
                     Vector3 previous = Vector3.ProjectOnPlane(_container.TransformDirection(state.PoleLocal), direction);
                     if (previous.sqrMagnitude > 1e-8f)
                         pole = Vector3.RotateTowards(previous.normalized, pole.normalized,
-                            8f * Time.deltaTime, 0f);
+                            8f * historyStep, 0f);
                 }
             }
             if (pole.sqrMagnitude < 0.0001f && state.PoleValid)
@@ -462,7 +468,7 @@ namespace MikuPlayerReplacer
             state.PoleLocal = _container.InverseTransformDirection(pole.normalized);
             state.PoleValid = true;
             ArmRest armRest = _armRest[side];
-            if (normalizeRoot && armRest != null && armRest.HasGripFrame)
+            if (!seamothGrip && normalizeRoot && armRest != null && armRest.HasGripFrame)
             {
                 // Select the elbow plane that best matches the fixed support
                 // palm's natural forearm direction. A torso-fixed pole can force
@@ -477,13 +483,13 @@ namespace MikuPlayerReplacer
             // Hand-specific candidates may guide the solve but cannot bypass this constraint.
             {
                 Vector3 safe = AnatomicalElbowPole(side, direction, _adaptiveTorsoFrame);
-                pole = ConstrainBodyElbowPole(side, rifle && !fixedSupport ? safe : pole, direction, _adaptiveTorsoFrame);
+                pole = ResolveGripElbowPole(side, rifle && !fixedSupport ? safe : pole, direction, _adaptiveTorsoFrame, seamothGrip);
                 if (state.ElbowPoleValid)
                 {
                     Vector3 previous = ConstrainBodyElbowPole(side, _adaptiveTorsoFrame * state.ElbowPoleLocal, direction, _adaptiveTorsoFrame);
-                    pole = Vector3.RotateTowards(previous, pole, 6f * Time.deltaTime, 0f);
+                    pole = Vector3.RotateTowards(previous, pole, 6f * historyStep, 0f);
                 }
-                pole = ConstrainBodyElbowPole(side, pole, direction, _adaptiveTorsoFrame);
+                pole = ResolveGripElbowPole(side, pole, direction, _adaptiveTorsoFrame, seamothGrip);
                 state.ElbowPoleLocal = Quaternion.Inverse(_adaptiveTorsoFrame) * pole;
                 state.ElbowPoleValid = true;
             }
@@ -493,7 +499,7 @@ namespace MikuPlayerReplacer
             {
                 Vector3 elbow, wrist;
                 target = grip - desired * modelOffset;
-                pole = ConstrainBodyElbowPole(side, pole, (target - upper.position).normalized, _adaptiveTorsoFrame);
+                pole = ResolveGripElbowPole(side, pole, (target - upper.position).normalized, _adaptiveTorsoFrame, seamothGrip);
                 if (!AdaptiveTriangle(upper.position, target, pole, a, b, out elbow, out wrist)) return;
                 upper.rotation = Quaternion.FromToRotation(mid.position - upper.position,
                     elbow - upper.position) * upper.rotation;
@@ -523,7 +529,7 @@ namespace MikuPlayerReplacer
             // Last orientation limit changed the wrist target: close position once more.
             Vector3 finalElbow, finalWrist;
             target = grip - desired * modelOffset;
-            pole = ConstrainBodyElbowPole(side, pole, (target - upper.position).normalized, _adaptiveTorsoFrame);
+            pole = ResolveGripElbowPole(side, pole, (target - upper.position).normalized, _adaptiveTorsoFrame, seamothGrip);
             if (AdaptiveTriangle(upper.position, target, pole, a, b, out finalElbow, out finalWrist))
             {
                 upper.rotation = Quaternion.FromToRotation(mid.position - upper.position,
@@ -561,7 +567,7 @@ namespace MikuPlayerReplacer
                 float elbowSafe = Vector3.Dot(actualPole,
                     AnatomicalElbowPole(side, (hand.position - upper.position).normalized, _adaptiveTorsoFrame));
                 Logger.LogInfo(string.Format("AdaptiveIK {0} item={1} weight={2:F2} error={3:F4} reach={4:F4}/{5:F4} angle={6:F1} elbow={7:F1} wrist={8:F1} naturalRoot={9} target={10} twist={11:F1} elbowSafe={12:F3} upperRollRemoved={13:F1}",
-                    suffix, _adaptiveItem.name, solveWeight, error,
+                    suffix, worldTarget!=null?"vehicle-grip":_adaptiveItem!=null?_adaptiveItem.name:"none", solveWeight, error,
                     Vector3.Distance(upper.position, target), a + b,
                     Quaternion.Angle(hand.rotation * state.ModelFrame, gameHandRotation * state.SourceFrame),
                     Vector3.Angle(upper.position - mid.position, hand.position - mid.position),

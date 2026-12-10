@@ -1,0 +1,18 @@
+﻿using UnityEngine;using UnityEngine.Rendering;
+namespace MikuPlayerReplacer {
+ // A bounded batch of curved surface rivulets; no extra skinning pass per strip.
+ internal sealed class SurfaceWaterRibbons:System.IDisposable {
+  const int Slots=8,Rings=8;readonly Mesh mesh;readonly MeshRenderer renderer;readonly Vector3[] v=new Vector3[Slots*Rings*3],n=new Vector3[Slots*Rings*3];readonly int[] selected=new int[Slots];readonly float[] score=new float[Slots];int count;Camera lastView;Vector3 eye;readonly WaterEnvironment environment;readonly MaterialPropertyBlock lighting=new MaterialPropertyBlock();
+  public float SurfaceScale=1,OffsetCorrection;public int Count{get{return count;}}
+  public SurfaceWaterRibbons(Transform parent,Material material,int layer,WaterEnvironment environment){this.environment=environment;var go=new GameObject("MMS_CurvedSurfaceWater");go.layer=layer;go.transform.SetParent(parent,false);mesh=new Mesh{name="MMS_SurfaceWaterStrips"};mesh.MarkDynamic();var uv=new Vector2[v.Length];var ix=new int[Slots*(Rings-1)*12];int at=0;for(int s=0;s<Slots;s++)for(int r=0;r<Rings;r++)for(int j=0;j<3;j++){int a=(s*Rings+r)*3+j;uv[a]=new Vector2(r/7f,j*.5f);if(r<7&&j<2){ix[at++]=a;ix[at++]=a+3;ix[at++]=a+1;ix[at++]=a+1;ix[at++]=a+3;ix[at++]=a+4;}}mesh.vertices=v;mesh.normals=n;mesh.uv=uv;mesh.triangles=ix;go.AddComponent<MeshFilter>().sharedMesh=mesh;renderer=go.AddComponent<MeshRenderer>();renderer.sharedMaterial=material;renderer.shadowCastingMode=ShadowCastingMode.Off;renderer.enabled=false;}
+  public void Begin(){count=0;lastView=null;}
+  public void Offer(int index,Vector3 point,Vector3 normal,Camera camera,float wet){float priority=wet;if(camera!=null){if(camera!=lastView){eye=camera.transform.position;lastView=camera;}var d=eye-point;if(d.sqrMagnitude<.0025f)return;priority*=(.05f+Mathf.Max(0,Vector3.Dot(normal,d.normalized)))/(.2f+d.sqrMagnitude);}int at=count;for(int i=0;i<count;i++)if(priority>score[i]){at=i;break;}if(at>=Slots)return;for(int j=Mathf.Min(count,Slots-1);j>at;j--){selected[j]=selected[j-1];score[j]=score[j-1];}selected[at]=index;score[at]=priority;count=Mathf.Min(Slots,count+1);}
+  public int Selected(int slot){return selected[slot];}
+  readonly Vector3[] trail=new Vector3[Rings],normals=new Vector3[Rings];
+  public void Write(int slot,SurfaceDrainage graph,SurfaceDrainage.Track track,float wet,float fresh){for(int r=0;r<Rings;r++){trail[r]=graph.TrailPoint(track,r);normals[r]=graph.TrailNormal(track,r);}
+   for(int r=0;r<Rings;r++){Vector3 p=trail[r],before=trail[Mathf.Max(0,r-1)],after=trail[Mathf.Min(7,r+1)];Vector3 tangent=(after-before).normalized,normal=normals[r];p+=normal*OffsetCorrection;if(tangent.sqrMagnitude<.001f)tangent=Vector3.ProjectOnPlane(Vector3.down,normal).normalized;Vector3 side=Vector3.Cross(tangent,normal).normalized;float width=Mathf.Lerp(.003f,.018f,fresh)*wet*SurfaceScale;for(int j=0;j<3;j++){int a=(slot*8+r)*3+j;float edge=j-1;v[a]=p+normal*(j==1?.0025f:.0005f)*SurfaceScale+side*(edge*width);n[a]=(normal+side*edge*.55f).normalized;}}}
+  public void ClearSlot(int slot){for(int i=slot*24;i<(slot+1)*24;i++)v[i]=Vector3.zero;}
+  public void End(bool visible){if(!visible||count==0){renderer.enabled=false;return;}for(int s=count;s<Slots;s++)for(int i=s*24;i<(s+1)*24;i++){v[i]=count>0?v[0]:Vector3.zero;n[i]=Vector3.up;}renderer.enabled=visible&&count>0;if(!renderer.enabled)return;renderer.GetPropertyBlock(lighting);environment.Apply(renderer,lighting);renderer.SetPropertyBlock(lighting);mesh.vertices=v;mesh.normals=n;mesh.RecalculateBounds();}
+  public void Dispose(){WaterEffectsLifetime.Release(mesh);if(renderer!=null)WaterEffectsLifetime.Release(renderer.gameObject);}
+ }
+}

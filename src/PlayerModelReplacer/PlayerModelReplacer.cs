@@ -1,9 +1,13 @@
-﻿using System;
+﻿#if ANDROID_PORT
+using Mathf = MikuPlayerReplacer.AndroidMathf;
+#endif
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using System.Linq;
 using BepInEx;
 using BepInEx.Configuration;
 using HarmonyLib;
@@ -13,6 +17,9 @@ using UnityEngine.Rendering;
 #if ANDROID_PORT
 using Il2CppInterop.Runtime.Attributes;
 using UnityEngine.UI;
+// BepInEx 6 brings StartCoroutine(IEnumerator) as an extension; the IL2CPP
+// MonoBehaviour only exposes the string overload natively.
+using BepInEx.Unity.IL2CPP.Utils;
 #endif
 
 namespace MikuPlayerReplacer
@@ -61,12 +68,16 @@ namespace MikuPlayerReplacer
         public Material NativeMaterial;
         public string Name;
         public string Texture;
+        public string Sphere;
+        public byte SphereMode;
+        public Color PmxSpecular=Color.black;
+        public float PmxSpecularPower;
         public int Cull;
         // MMD multiplies the diffuse map by this tint, and a diffuse alpha below
         // one draws the material translucent (glass, ribbons, some hair tips).
         public Color Diffuse = Color.white;
         public float Alpha = 1f;
-       
+
     }
 
     // What the PDA page shows for one toggleable material.
@@ -86,6 +97,7 @@ namespace MikuPlayerReplacer
         public Vector3[] Vertices;
         public Vector3[] Normals;
         public Vector2[] Uvs;
+        public Vector4[] Tangents;
         public BoneWeight[] Weights;
         public int[] SubMeshMaterials;
         public int[][] Indices;
@@ -104,6 +116,9 @@ namespace MikuPlayerReplacer
         // hair bones). Its own chains drive the hair; the synthetic long-shell
         // rebuild must not re-weight them onto head-bound bundles.
         public bool HasNativeHairPhysics;
+        // 0.1.5 kept YYB's authored hair layout: never run the synthetic
+        // standard-plan rebuild on a model whose name contains YYB.
+        public bool PreserveYybHairLayout;
         public readonly List<BoneData> Bones = new List<BoneData>();
         public readonly List<MaterialData> Materials = new List<MaterialData>();
         public readonly List<MeshData> Meshes = new List<MeshData>();
@@ -141,7 +156,7 @@ namespace MikuPlayerReplacer
                     BoneData b = new BoneData();
                     b.Name = ReadString(br);
                     b.Parent = br.ReadInt32();
-                    b.LocalPos = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                    b.LocalPos = MmsVector.Create(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     b.LocalRot = new Quaternion(br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     model.Bones.Add(b);
                 }
@@ -169,8 +184,8 @@ namespace MikuPlayerReplacer
 
                     for (int v = 0; v < vertexCount; v++)
                     {
-                        md.Vertices[v] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
-                        md.Normals[v] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                        md.Vertices[v] = MmsVector.Create(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                        md.Normals[v] = MmsVector.Create(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                         md.Uvs[v] = new Vector2(br.ReadSingle(), br.ReadSingle());
 
                         BoneWeight bw = new BoneWeight();
@@ -241,7 +256,7 @@ namespace MikuPlayerReplacer
         public const string PluginGuid = "com.miku.subnautica.playerreplacer";
         // MMS = MikuMikuSwim: the mod's short name, also the PDA tab label.
         public const string PluginName = "MMS";
-        public const string PluginVersion = "0.1.5";
+        public const string PluginVersion = "0.1.6";
 
         // ---- configuration ----
         private ConfigEntry<float> _scale;
@@ -265,7 +280,9 @@ namespace MikuPlayerReplacer
         private ConfigEntry<bool> _useGameShader;
         private ConfigEntry<bool> _respectModelAlpha;
         private ConfigEntry<float> _emissionFill;
+        private ConfigEntry<bool> _emissionSceneLight;
         private ConfigEntry<float> _highlightGlow;
+        private ConfigEntry<float> _authoredEmission;
         private ConfigEntry<string> _glowMaterials;
         private ConfigEntry<float> _decalOffset;
         private ConfigEntry<bool> _alignHands;
@@ -285,6 +302,7 @@ namespace MikuPlayerReplacer
         private ConfigEntry<bool> _hairCollision;
         private ConfigEntry<bool> _limbCollision;
         private ConfigEntry<bool> _skirtPhysics;
+        private ConfigEntry<bool> _skipClothFirstPerson;
         private ConfigEntry<bool> _clothesPhysics;
         private ConfigEntry<bool> _accessoryPhysics;
         private ConfigEntry<bool> _surfacePhysics;
@@ -304,12 +322,17 @@ namespace MikuPlayerReplacer
         // Multiplier on the skirt's MaxLag leash (how far the hem may travel from
         // the authored pose before being pulled back).
         private ConfigEntry<float> _skirtLeash;
+        private ConfigEntry<int> _hairContactSamples;
+        internal ConfigEntry<int> HairContactSamples {get{return _hairContactSamples;}}
+        private ConfigEntry<int> _hairSegments;
+        internal ConfigEntry<int> HairSegments {get{return _hairSegments;}}
         private ConfigEntry<float> _hairStiffness;
         private ConfigEntry<float> _hairGravity;
         private ConfigEntry<float> _hairDamping;
         private ConfigEntry<float> _hairFlow;
         private ConfigEntry<float> _hairTwistFollow;
         private ConfigEntry<float> _fringeSway;
+        private ConfigEntry<float> _hairRootHideLength;
         private static Font _uiFont;
         private ConfigEntry<bool> _showHair;
         // Read by the Harmony prefixes that silence the pain, jump and breathing
@@ -429,6 +452,10 @@ namespace MikuPlayerReplacer
         // original GlowMaterials list so existing configs keep their highlights.
         private readonly Dictionary<string, HashSet<string>> _glowByModel =
             new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        private readonly HashSet<string> _localSettingsDirtyModels=new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<string,Dictionary<string,float>> _partGlowStrength=new Dictionary<string,Dictionary<string,float>>(StringComparer.Ordinal);
+        private readonly Dictionary<string,Dictionary<string,float>> _partLightStrength=new Dictionary<string,Dictionary<string,float>>(StringComparer.Ordinal);
+        private readonly Dictionary<string,HashSet<string>> _partLightDisabled=new Dictionary<string,HashSet<string>>(StringComparer.Ordinal);
         private string _currentModelId = "";
         private int _buildGeneration;
         private bool _configDirty;
@@ -526,10 +553,13 @@ namespace MikuPlayerReplacer
             public Dictionary<string,List<string>> Names,Stems;
             public string TextureRoot;
             public NativeVrmPreview NativePreview;
+            public PmxStaticPreview PmxPreview;
+            public Task PbrWarmTask;
             public double MaxStepMs;
         }
         private PreviewJob _pendingPreview;
         private bool _hasModelEyeAnchor;
+        private bool _neckPivotHeadLook;
         private Vector3 _modelEyeHeadLocal;
         private Vector3 _modelHeadRestLocal;
         private NativeVrmAsset _previewNativeAsset;
@@ -783,6 +813,8 @@ namespace MikuPlayerReplacer
         // Last position and its age, for the "is the player actually travelling"
         // test above.
         private Vector3 _idleRefPos;
+        private PlayerController _cachedPlayerController;
+        private Player _cachedControllerPlayer;
         private float _idleRefTime;
         // What the head is actually turned by, in degrees. The clamped target
         // flips from +60 to -60 when the view crosses the body's 180 degree line
@@ -812,6 +844,7 @@ namespace MikuPlayerReplacer
         private PlayerMask _playerMask;
         private Renderer[] _maskRenderers;
         private bool _maskHidden;
+        private MaskVisibilityState _maskVisibility;
         private float _maskScanAt;
         // The mode currently being blended; lagging behind _viewMode lets a mode change
         // fade out to first person first instead of snapping through it.
@@ -825,7 +858,7 @@ namespace MikuPlayerReplacer
         // game wrote a different one since, _camBaseLocalRot is refreshed from it, so
         // leaving the view restores the player's actual current look direction.
         private Quaternion _camAppliedLocalRot;
-        private readonly RaycastHit[] _camHits = new RaycastHit[16];
+        private readonly RaycastHit[] _camHits = new RaycastHit[64];
         // Stand-in transform handed to the player motors while second person has the
         // real camera turned around. See SecondPersonForward().
         private Transform _viewProbe;
@@ -850,6 +883,18 @@ namespace MikuPlayerReplacer
             public float SpringSwingLimit;
             public int ScalpSegments;
             public bool HasAuthoredHairPhysics;
+            public int CuffPoint=-1;public Transform CuffHand,CuffForearm;public Vector3 CuffOffset;
+            public bool AuthoredClothCollision;
+            public bool ArticulatedLight;
+            public float ShortRestTime;
+            public int ShortRestSettings;
+            public bool ShortSleeping;
+            public Vector3 ShortRestRoot;
+            public Quaternion ShortRestRotation;
+            public Vector3[] ShortRestMin,ShortRestMax,ShortBonePosition;
+            public Quaternion[] ShortBoneRotation,ShortFilteredRotation;
+            public Vector3[] ContactIncoming,ContactPredicted,AcceptedHistory,SettlingAnchor;
+            public float[] Settling;
             public string Name;
             public Transform Root;         // transform the chain is pinned to
             public Transform[] Bones;
@@ -861,6 +906,8 @@ namespace MikuPlayerReplacer
             public Quaternion[] RestBend;  // rest turn from segment k to k+1, in root space
             public Quaternion[] RestAimToBone;
             public Quaternion RestRootInverse;
+            public Quaternion PoseRootRotation;
+            public int SurfaceGroup,SurfaceColumn;public bool LinkAdjusted;public Quaternion[] VolumeFrame;
             public float[] Length;         // world segment lengths
             public Vector3[] Points;       // simulated joints in world space
             public Vector3[] Prev;
@@ -876,7 +923,12 @@ namespace MikuPlayerReplacer
             // hangs straight down instead of drifting like kelp at the surface.
             public float AirGravityScale = 1f;
             public float AirDampScale = 1f;
+            public float IntegrationStep;
             public bool Light;             // fringe / sideburns: amplitude follows FringeSway
+            // Author-rigged strands retain their PMX joint bounds. Generated
+            // fallback strands have no authored angular frame; their own shape
+            // and length constraints apply instead.
+            public bool Limit;
             // Fringe hair is leashed to the rigidly posed strand: any joint further
             // than this from where the head alone would put it is pulled back. Long
             // tails leave this at zero and swing freely.
@@ -888,6 +940,15 @@ namespace MikuPlayerReplacer
             // Total rigid lean of a light strand this frame (fringe: a few degrees).
             public Quaternion Swing = Quaternion.identity;
             public float MaxSwing;
+            // Collision diagnostics for the 2 s strand log: largest correction a
+            // contact applied since the last report, whether the head stack was in
+            // this strand's active list, and how many slices it had.
+            public float DebugPush;
+            public float DebugRaw;
+            public float DebugAllow;
+            public bool DebugInside;
+            public bool DebugHeadSlice;
+            public int DebugSlices;
             public Vector3 LastRoot;
             public Quaternion LastRootRotation;
             public bool HasLastRoot;
@@ -960,7 +1021,14 @@ namespace MikuPlayerReplacer
         // chain still needs its long hair split off the head renderer, otherwise the
         // whole hairstyle disappears as soon as the camera is in the head.
         private bool[] _hairVisibleMask;
+        private bool[] _hairRootCandidates;
+        private MeshData _hairRootMeshData;
         private float _nextHairLog;
+        private double _hairSolveMs,_clothSolveMs,_physicsTotalMs;
+        private long _hairContactTicks,_clothContactTicks,_secondaryPoseTicks;
+        private double _physicsSetupMs;
+        private int _hairContactCalls,_clothContactCalls;
+        private int _lastClothFrame=-1;
         private int _clothResets;
 
         private static object _instanceBox;
@@ -1068,9 +1136,16 @@ namespace MikuPlayerReplacer
 
         private void FrameLateLate()
         {
-            if (_container == null)
+            if (!MasterEnabled || !RuntimeRigReady()) ReleaseWaterDrops();
+            if (!RuntimeRigReady())
             {
+#if !ANDROID_PORT
+                ReleaseCharacterSelfShadow();
+#endif
+                if(_switchVisual!=null){var pose=_switchVisual.GetComponent<ModelSwitchPose>();if(pose!=null)pose.TickFinal();}
+                UpdateVrCamera(Camera.main);
                 RestoreMovedItem();
+                UpdateWaterDrops();
                 return;
             }
             _latePass = true;
@@ -1079,11 +1154,21 @@ namespace MikuPlayerReplacer
                 TryCaptureHoldPose();
                 FrameLate();
                 if(_pmxPbrLighting!=null)_pmxPbrLighting.Apply();
+#if !ANDROID_PORT
+                if (CharacterRenderExperiment != 0 && _imported && _data != null && !_data.VrmSource)
+                {
+                    var light = UpdateCharacterLightDirection();
+                    if (_characterSelfShadow == null) _characterSelfShadow = new CharacterSelfShadow();
+                    _characterSelfShadow.Render(_container, light);
+                }
+                else ReleaseCharacterSelfShadow();
+#endif
                 // The model pose is final here (both retarget passes are done and
                 // the game's own LateUpdate has already animated the tool socket),
                 // so the held tool can be rebuilt from the model's hand.
-                AdjustMovedItem();
-                UpdateAdaptiveHeldIk();
+                if(!DetachedCamera){AdjustMovedItem();
+                UpdateAdaptiveHeldIk();}
+                UpdateWaterDrops();
 #if ANDROID_PORT
                 PerformanceProbe.Split(PerformanceProbe.Tail);
 #endif
@@ -1118,8 +1203,8 @@ namespace MikuPlayerReplacer
                 Transform elbow = rest.WristTwistElbow;
                 Transform hand = rest.WristTwistHand;
                 Quaternion handWorld = hand.rotation;
-                Quaternion relative = Quaternion.Inverse(elbow.rotation) * handWorld;
-                Quaternion extra = relative * Quaternion.Inverse(rest.WristLocal);
+                Quaternion relative = MmsRotation.Mul(MmsRotation.Inverse(elbow.rotation) ,handWorld);
+                Quaternion extra = MmsRotation.Mul(relative ,MmsRotation.Inverse(rest.WristLocal));
                 float theta = SignedTwist(extra, rest.WristTwistAxis);
                 float share = rest.WristTwistShare;
                 rest.WristTwist.localRotation =
@@ -1241,7 +1326,7 @@ namespace MikuPlayerReplacer
             // game reparented it (draw from the container, holster and redraw).
             if (_movedItemBaseValid
                 && (parent != _movedItemParent
-                    || Vector3.Distance(track.localPosition, _movedItemWrittenPos) > 1e-4f
+                    || MmsVector.Distance(track.localPosition, _movedItemWrittenPos) > 1e-4f
                     || Quaternion.Angle(track.localRotation, _movedItemWrittenRot) > 0.02f))
             {
                 _movedItemBaseValid = false;
@@ -1262,9 +1347,9 @@ namespace MikuPlayerReplacer
             if (modelMode)
             {
                 Vector3 basePos = parent.TransformPoint(_movedItemBasePos);
-                Quaternion baseRot = parent.rotation * _movedItemBaseRot;
+                Quaternion baseRot = MmsRotation.Mul(parent.rotation ,_movedItemBaseRot);
                 Vector3 pull = _itemPullValid ? _itemPullVec : Vector3.zero;
-                track.position = basePos + pull;
+                track.position = MmsVector.Add(basePos ,pull);
                 track.rotation = baseRot;
                 track.localScale = _movedItemBaseScale;
                 _movedItemWrittenPos = track.localPosition;
@@ -1274,7 +1359,7 @@ namespace MikuPlayerReplacer
                 {
                     _movedItemLogged = true;
                     Logger.LogInfo("Item pull: " + item.name
-                        + " move=" + pull.magnitude.ToString("F3") + " m"
+                        + " move=" + MmsVector.Magnitude(pull).ToString("F3") + " m"
                         + " twoHand=" + HeldItemUsesLeftHand()
                         + " rig=" + (firstPersonRig ? "fp" : "body"));
                 }
@@ -1295,9 +1380,9 @@ namespace MikuPlayerReplacer
             }
 
             Vector3 baseWorldPos = parent.TransformPoint(_movedItemBasePos);
-            Quaternion baseWorldRot = parent.rotation * _movedItemBaseRot;
-            Vector3 wantedPos = deltaRot * baseWorldPos + deltaPos;
-            Quaternion wantedRot = deltaRot * baseWorldRot;
+            Quaternion baseWorldRot = MmsRotation.Mul(parent.rotation ,_movedItemBaseRot);
+            Vector3 wantedPos = MmsVector.Add(MmsRotation.Mul(deltaRot ,baseWorldPos ) ,deltaPos);
+            Quaternion wantedRot = MmsRotation.Mul(deltaRot ,baseWorldRot);
 
             if (modelMode)
             {
@@ -1316,8 +1401,8 @@ namespace MikuPlayerReplacer
                 {
                     float dt = Time.unscaledDeltaTime;
                     float k = dt > 0f ? 1f - Mathf.Exp(-dt / 0.035f) : 1f;
-                    _itemCarryPos = Vector3.Lerp(_itemCarryPos, wantedPos, k);
-                    float step = Vector3.Distance(_itemCarryPos, _itemCarryLastPos);
+                    _itemCarryPos = MmsVector.Lerp(_itemCarryPos, wantedPos, k);
+                    float step = MmsVector.Distance(_itemCarryPos, _itemCarryLastPos);
                     _itemCarryLastPos = _itemCarryPos;
                     if (dt > 0f)
                     {
@@ -1356,15 +1441,15 @@ namespace MikuPlayerReplacer
                 Vector3 targetKnuckle;
                 if (hasLeftAnchor)
                 {
-                    targetKnuckle = gameLeftAnchor.Point + deltaPos;
+                    targetKnuckle = MmsVector.Add(gameLeftAnchor.Point ,deltaPos);
                 }
                 else if (gameLeftKnuckle != null)
                 {
-                    targetKnuckle = gameLeftKnuckle.position + deltaPos;
+                    targetKnuckle = MmsVector.Add(gameLeftKnuckle.position ,deltaPos);
                 }
                 else if (gameLeft != null)
                 {
-                    targetKnuckle = gameLeft.position + deltaPos;
+                    targetKnuckle = MmsVector.Add(gameLeft.position ,deltaPos);
                 }
                 else
                 {
@@ -1373,9 +1458,9 @@ namespace MikuPlayerReplacer
                 Vector3 targetWrist = targetKnuckle;
                 if (modelLeft != null && modelLeftKnuckle != null)
                 {
-                    targetWrist = targetKnuckle
-                        - modelLeft.rotation
-                        * (modelLeftKnuckle.position - modelLeft.position);
+                    targetWrist = MmsVector.Sub(targetKnuckle
+,MmsRotation.Mul(modelLeft.rotation
+,(MmsVector.Sub(modelLeftKnuckle.position ,modelLeft.position))));
                 }
                 if (hasLeftAnchor || gameLeft != null)
                 {
@@ -1391,7 +1476,7 @@ namespace MikuPlayerReplacer
                 UpdateSupportArm(false, Vector3.zero);
             }
 
-            float movedDist = Vector3.Distance(track.position, baseWorldPos);
+            float movedDist = MmsVector.Distance(track.position, baseWorldPos);
             float turned = Quaternion.Angle(track.rotation, baseWorldRot);
             if (!_movedItemLogged)
             {
@@ -1406,7 +1491,7 @@ namespace MikuPlayerReplacer
                     : parent == gameHand ? "hand"
                     : parent.IsChildOf(gameHand) ? "under-hand" : "other";
                 float handGap = gameHand != null && modelHand != null
-                    ? Vector3.Distance(gameHand.position, modelHand.position) : -1f;
+                    ? MmsVector.Distance(gameHand.position, modelHand.position) : -1f;
                 Logger.LogInfo("Item adapt: " + item.name
                     + " mode=" + (_holdMode != null ? _holdMode.Value : "?")
                     + " parent=" + GetPath(parent, null) + " (" + rel + ")"
@@ -1488,13 +1573,13 @@ namespace MikuPlayerReplacer
             // out of the hands. Backwards is also the axis the short model arm
             // cannot cover.
             Vector3 dir = _container != null ? -_container.forward : Vector3.back;
-            if (dir.sqrMagnitude < 1e-6f)
+            if (MmsVector.SqrMagnitude(dir) < 1e-6f)
             {
                 dir = Vector3.back;
             }
             float max = _itemPull != null
                 ? Mathf.Clamp(_itemPull.Value, 0f, 0.2f) : 0.06f;
-            Vector3 target = dir.normalized * (max * _itemPullWeight);
+            Vector3 target = MmsVector.Mul(MmsVector.Normalize(dir) ,(max * _itemPullWeight));
             if (!_itemPullValid)
             {
                 _itemPullSmooth = target;
@@ -1503,7 +1588,7 @@ namespace MikuPlayerReplacer
             else
             {
                 float k = dt > 0f ? 1f - Mathf.Exp(-dt / 0.05f) : 1f;
-                _itemPullSmooth = Vector3.Lerp(_itemPullSmooth, target, k);
+                _itemPullSmooth = MmsVector.Lerp(_itemPullSmooth, target, k);
             }
             _itemPullVec = _itemPullSmooth;
         }
@@ -1572,7 +1657,7 @@ namespace MikuPlayerReplacer
                 _modelArmTargetR = target;
                 _modelArmTargetValidR = true;
                 _modelArmSmoothR = _modelArmSmoothValidR
-                    ? Vector3.Lerp(_modelArmSmoothR, target,
+                    ? MmsVector.Lerp(_modelArmSmoothR, target,
                         dt > 0f ? 1f - Mathf.Exp(-dt / 0.03f) : 1f)
                     : target;
                 _modelArmSmoothValidR = true;
@@ -1583,7 +1668,7 @@ namespace MikuPlayerReplacer
                 _modelArmTargetL = target;
                 _modelArmTargetValidL = true;
                 _modelArmSmoothL = _modelArmSmoothValidL
-                    ? Vector3.Lerp(_modelArmSmoothL, target,
+                    ? MmsVector.Lerp(_modelArmSmoothL, target,
                         dt > 0f ? 1f - Mathf.Exp(-dt / 0.03f) : 1f)
                     : target;
                 _modelArmSmoothValidL = true;
@@ -1624,7 +1709,7 @@ namespace MikuPlayerReplacer
                 : SourceTransform("hand_" + side + "_midl_mid");
             if (k != null && m != null)
             {
-                return (k.position + m.position) * 0.5f;
+                return MmsVector.Mul((MmsVector.Add(k.position ,m.position)) ,0.5f);
             }
             Transform h = model
                 ? ModelTransform("hand_" + side) : SourceTransform("hand_" + side);
@@ -1644,7 +1729,7 @@ namespace MikuPlayerReplacer
                 return gamePalm;
             }
             Vector3 palm = PalmPoint(side, true);
-            return gamePalm - hand.rotation * (palm - hand.position);
+            return MmsVector.Sub(gamePalm ,MmsRotation.Mul(hand.rotation ,(MmsVector.Sub(palm ,hand.position))));
         }
 
         /// <summary>
@@ -1686,7 +1771,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Quaternion want = game.rotation * rest.PalmFix;
+            Quaternion want = MmsRotation.Mul(game.rotation ,rest.PalmFix);
             // Split the palm correction: roll the FOREARM by the twist part so
             // the hand and fingers rotate rigidly (no finger shear), then put
             // only the configured share of the remaining swing on the hand
@@ -1694,16 +1779,16 @@ namespace MikuPlayerReplacer
             // the fingers.
             if (mid != null)
             {
-                Vector3 fore = end.position - mid.position;
-                if (fore.sqrMagnitude > 1e-8f)
+                Vector3 fore = MmsVector.Sub(end.position ,mid.position);
+                if (MmsVector.SqrMagnitude(fore) > 1e-8f)
                 {
                     fore.Normalize();
-                    Quaternion delta = want * Quaternion.Inverse(end.rotation);
+                    Quaternion delta = MmsRotation.Mul(want ,MmsRotation.Inverse(end.rotation));
                     float twist = SignedTwist(delta, fore);
                     if (Mathf.Abs(twist) > 0.05f)
                     {
-                        mid.rotation = Quaternion.AngleAxis(twist * weight, fore)
-                            * mid.rotation;
+                        mid.rotation = MmsRotation.Mul(Quaternion.AngleAxis(twist * weight, fore)
+,mid.rotation);
                     }
                 }
             }
@@ -1739,44 +1824,44 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            float l1 = Vector3.Distance(upper.position, mid.position);
-            float l2 = Vector3.Distance(mid.position, end.position);
+            float l1 = MmsVector.Distance(upper.position, mid.position);
+            float l2 = MmsVector.Distance(mid.position, end.position);
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
                 return;
             }
             Vector3 a = upper.position;
             Vector3 b = mid.position;
-            Vector3 want = target - a;
-            float dist = want.magnitude;
+            Vector3 want = MmsVector.Sub(target ,a);
+            float dist = MmsVector.Magnitude(want);
             if (dist < 1e-5f)
             {
                 return;
             }
-            Vector3 tDir = want / dist;
+            Vector3 tDir = MmsVector.Div(want ,dist);
             float reach = l1 + l2 - 0.002f;
             float dd = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, reach);
             Vector3 pole = StablePole(side, a, b, tDir);
             float cosA = (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd);
             float angA = Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
-            Vector3 newB = a + (tDir * Mathf.Cos(angA) + pole * Mathf.Sin(angA)) * l1;
+            Vector3 newB = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(angA) ) ,MmsVector.Mul(pole ,Mathf.Sin(angA)))) ,l1));
 
-            Vector3 upperNow = b - a;
-            if (upperNow.sqrMagnitude > 1e-8f && (newB - a).sqrMagnitude > 1e-8f)
+            Vector3 upperNow = MmsVector.Sub(b ,a);
+            if (MmsVector.SqrMagnitude(upperNow) > 1e-8f && MmsVector.SqrMagnitude((MmsVector.Sub(newB ,a))) > 1e-8f)
             {
-                upper.rotation = Quaternion.Slerp(Quaternion.identity,
-                    Quaternion.FromToRotation(upperNow, newB - a), w) * upper.rotation;
+                upper.rotation = MmsRotation.Mul(Quaternion.Slerp(Quaternion.identity,
+                    Quaternion.FromToRotation(upperNow, MmsVector.Sub(newB ,a)), w) ,upper.rotation);
             }
             // Forearm: point it at the target. When the target is reachable
             // this puts the wrist exactly there; when it is not, the hand ends
             // up short along the same line instead of the arm folding.
             Vector3 b2 = mid.position;
-            Vector3 aim = target - b2;
-            Vector3 foreNow = end.position - b2;
-            if (aim.sqrMagnitude > 1e-8f && foreNow.sqrMagnitude > 1e-8f)
+            Vector3 aim = MmsVector.Sub(target ,b2);
+            Vector3 foreNow = MmsVector.Sub(end.position ,b2);
+            if (MmsVector.SqrMagnitude(aim) > 1e-8f && MmsVector.SqrMagnitude(foreNow) > 1e-8f)
             {
-                mid.rotation = Quaternion.Slerp(Quaternion.identity,
-                    Quaternion.FromToRotation(foreNow, aim), w) * mid.rotation;
+                mid.rotation = MmsRotation.Mul(Quaternion.Slerp(Quaternion.identity,
+                    Quaternion.FromToRotation(foreNow, aim), w) ,mid.rotation);
             }
             // Hand rotation intentionally unchanged: it already follows the
             // game hand from the retarget, and rotating it here is what used
@@ -1796,19 +1881,19 @@ namespace MikuPlayerReplacer
             {
                 outDir = -outDir;
             }
-            Vector3 desired = down * 0.8f + outDir * 0.45f;
-            desired -= Vector3.Dot(desired, tDir) * tDir;
-            if (desired.sqrMagnitude < 1e-6f)
+            Vector3 desired = MmsVector.Add(MmsVector.Mul(down ,0.8f ) ,MmsVector.Mul(outDir ,0.45f));
+            desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(desired) < 1e-6f)
             {
                 Vector3 fwd = _container != null ? _container.forward : Vector3.forward;
-                desired = Vector3.Cross(tDir, fwd);
-                desired -= Vector3.Dot(desired, tDir) * tDir;
+                desired = MmsVector.Cross(tDir, fwd);
+                desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
             }
-            if (desired.sqrMagnitude < 1e-8f)
+            if (MmsVector.SqrMagnitude(desired) < 1e-8f)
             {
                 desired = down;
             }
-            return desired.normalized;
+            return MmsVector.Normalize(desired);
         }
 
         /// <summary>
@@ -1823,7 +1908,7 @@ namespace MikuPlayerReplacer
                 if (_modelArmLastValidR)
                 {
                     _modelArmJitterMax = Mathf.Max(_modelArmJitterMax,
-                        Vector3.Distance(r.position, _modelArmLastR));
+                        MmsVector.Distance(r.position, _modelArmLastR));
                 }
                 _modelArmLastR = r.position;
                 _modelArmLastValidR = true;
@@ -1834,7 +1919,7 @@ namespace MikuPlayerReplacer
                 if (_modelArmLastValidL)
                 {
                     _modelArmJitterMax = Mathf.Max(_modelArmJitterMax,
-                        Vector3.Distance(l.position, _modelArmLastL));
+                        MmsVector.Distance(l.position, _modelArmLastL));
                 }
                 _modelArmLastL = l.position;
                 _modelArmLastValidL = true;
@@ -1874,10 +1959,10 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Quaternion desired = game.rotation * rest.PalmFix;
-            Quaternion delta = desired * Quaternion.Inverse(end.rotation);
-            Vector3 fore = end.position - mid.position;
-            if (fore.sqrMagnitude < 1e-8f)
+            Quaternion desired = MmsRotation.Mul(game.rotation ,rest.PalmFix);
+            Quaternion delta = MmsRotation.Mul(desired ,MmsRotation.Inverse(end.rotation));
+            Vector3 fore = MmsVector.Sub(end.position ,mid.position);
+            if (MmsVector.SqrMagnitude(fore) < 1e-8f)
             {
                 return;
             }
@@ -1902,7 +1987,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            mid.rotation = Quaternion.AngleAxis(twist, fore) * mid.rotation;
+            mid.rotation = MmsRotation.Mul(Quaternion.AngleAxis(twist, fore) ,mid.rotation);
         }
 
         /// <summary>
@@ -1918,13 +2003,13 @@ namespace MikuPlayerReplacer
             Transform modelL = ModelTransform("hand_L");
             Transform gameL = SourceTransform("hand_L");
             float errR = modelR != null
-                ? Vector3.Distance(PalmPoint("R", true), gamePalmRight) : -1f;
+                ? MmsVector.Distance(PalmPoint("R", true), gamePalmRight) : -1f;
             float errL = -1f;
             float rotR = -1f;
             float rotL = -1f;
             if (modelL != null && _modelArmWeightL > 0.001f)
             {
-                errL = Vector3.Distance(PalmPoint("L", true), gamePalmLeft);
+                errL = MmsVector.Distance(PalmPoint("L", true), gamePalmLeft);
             }
             if (modelR != null && gameR != null)
             {
@@ -1988,12 +2073,12 @@ namespace MikuPlayerReplacer
             Transform gameLeft = SourceTransform("hand_L_midl_base");
             Transform modelLeft = ModelTransform("hand_L_midl_base");
             float rightGap = gameKnuckle != null && modelKnuckle != null
-                ? Vector3.Distance(modelKnuckle.position, gameKnuckle.position) : -1f;
+                ? MmsVector.Distance(modelKnuckle.position, gameKnuckle.position) : -1f;
             float leftGap = -1f;
             if (gameLeft != null && modelLeft != null && HeldItemUsesLeftHand())
             {
-                leftGap = Vector3.Distance(modelLeft.position,
-                    gameLeft.position + deltaPos);
+                leftGap = MmsVector.Distance(modelLeft.position,
+                    MmsVector.Add(                    gameLeft.position ,deltaPos));
             }
             Camera cam = Camera.main;
             Vector3 screen = cam != null
@@ -2017,7 +2102,7 @@ namespace MikuPlayerReplacer
                 + "Rgap={4:F3} Lgap={5:F3} support={6:F2} rig={7} "
                 + "screen=({8:F0},{9:F0},{10:F1}) visible={11} camAngle={12:F0}",
                 item.name,
-                Vector3.Distance(track.position, baseWorldPos),
+                MmsVector.Distance(track.position, baseWorldPos),
                 Quaternion.Angle(track.rotation, baseWorldRot),
                 _itemJitterMax,
                 rightGap, leftGap, _supportWeightL,
@@ -2097,11 +2182,11 @@ namespace MikuPlayerReplacer
                     ? (side == "L" ? arms.leftHand : arms.rightHand) : null;
                 if (fp != null && gameHand != null)
                 {
-                    Quaternion carry = fp.rotation
-                        * Quaternion.Inverse(gameHand.rotation);
-                    game.Point = fp.position
-                        + carry * (game.Point - gameHand.position);
-                    game.Frame = carry * game.Frame;
+                    Quaternion carry = MmsRotation.Mul(fp.rotation
+,MmsRotation.Inverse(gameHand.rotation));
+                    game.Point = MmsVector.Add(fp.position
+,MmsRotation.Mul(carry ,(MmsVector.Sub(game.Point ,gameHand.position))));
+                    game.Frame = MmsRotation.Mul(carry ,game.Frame);
                 }
             }
             model.Point = modelKnuckle.position;
@@ -2136,12 +2221,12 @@ namespace MikuPlayerReplacer
             }
             if (alignRotation)
             {
-                rot = modelR.Frame * Quaternion.Inverse(gameR.Frame);
-                pos = modelR.Point - rot * gameR.Point;
+                rot = MmsRotation.Mul(modelR.Frame ,MmsRotation.Inverse(gameR.Frame));
+                pos = MmsVector.Sub(modelR.Point ,MmsRotation.Mul(rot ,gameR.Point));
             }
             else
             {
-                pos = modelR.Point - gameR.Point;
+                pos = MmsVector.Sub(modelR.Point ,gameR.Point);
             }
             return true;
         }
@@ -2295,8 +2380,8 @@ namespace MikuPlayerReplacer
             Vector3 s = up.position;
             Vector3 e = mid.position;
             Vector3 w = hand.position;
-            float l1 = Vector3.Distance(s, e);
-            float l2 = Vector3.Distance(e, w);
+            float l1 = MmsVector.Distance(s, e);
+            float l2 = MmsVector.Distance(e, w);
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
                 HoldPending("bad arm lengths l1=" + l1.ToString("F4")
@@ -2324,12 +2409,13 @@ namespace MikuPlayerReplacer
                 // curled around the handle, so the curl is part of both frames
                 // and cancels in the mapping. The rest-pose calibration reads
                 // that curl as a roll error (the knife sat ~30 degrees off).
-                handWorld = gamePalmLive * Quaternion.Inverse(modelPalmLive)
-                    * hand.rotation;
+                handWorld = MmsRotation.Mul(MmsRotation.Mul(gamePalmLive ,MmsRotation.Inverse(modelPalmLive)
+)
+,hand.rotation);
             }
             else if (rest.HasPalm)
             {
-                handWorld = srcHand.Bone.rotation * rest.PalmFix;
+                handWorld = MmsRotation.Mul(srcHand.Bone.rotation ,rest.PalmFix);
             }
             else
             {
@@ -2339,8 +2425,8 @@ namespace MikuPlayerReplacer
                 return;
             }
             Vector3 t = _container.TransformPoint(target);
-            Vector3 at = t - s;
-            float dist = at.magnitude;
+            Vector3 at = MmsVector.Sub(t ,s);
+            float dist = MmsVector.Magnitude(at);
             if (dist < 1e-4f)
             {
                 return;
@@ -2353,72 +2439,74 @@ namespace MikuPlayerReplacer
             // lands on the game's knuckle instead.
             if (modelKnuckle != null && gameKnuckle != null)
             {
-                float palmLength = Vector3.Distance(modelKnuckle.position, hand.position);
-                Vector3 gameHandDir = gameKnuckle.position - srcHand.Bone.position;
+                float palmLength = MmsVector.Distance(modelKnuckle.position, hand.position);
+                Vector3 gameHandDir = MmsVector.Sub(gameKnuckle.position ,srcHand.Bone.position);
                 if (palmLength > 0.02f * reach && palmLength < 0.5f * l1
-                    && gameHandDir.sqrMagnitude > 1e-8f)
+                    && MmsVector.SqrMagnitude(gameHandDir) > 1e-8f)
                 {
-                    Vector3 grip = gameKnuckle.position
-                        - gameHandDir.normalized * palmLength;
-                    if (Vector3.Distance(grip, t) < 0.35f * l2)
+                    Vector3 grip = MmsVector.Sub(gameKnuckle.position
+,MmsVector.Mul(MmsVector.Normalize(gameHandDir) ,palmLength));
+                    if (MmsVector.Distance(grip, t) < 0.35f * l2)
                     {
                         t = grip;
-                        at = t - s;
-                        dist = at.magnitude;
+                        at = MmsVector.Sub(t ,s);
+                        dist = MmsVector.Magnitude(at);
                         target = _container.InverseTransformPoint(t);
                     }
                 }
             }
             float dd = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, reach - 0.002f);
-            Vector3 tDir = at / dist;
+            Vector3 tDir = MmsVector.Div(at ,dist);
             Vector3 perp = -_container.up;
-            perp -= Vector3.Dot(perp, tDir) * tDir;
-            if (perp.sqrMagnitude < 1e-6f)
+            perp -= MmsVector.Mul(MmsVector.Dot(perp, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(perp) < 1e-6f)
             {
-                perp = Vector3.Cross(tDir, _container.right);
+                perp = MmsVector.Cross(tDir, _container.right);
             }
-            if (perp.sqrMagnitude < 1e-6f)
+            if (MmsVector.SqrMagnitude(perp) < 1e-6f)
             {
-                perp = Vector3.Cross(tDir, Vector3.forward);
+                perp = MmsVector.Cross(tDir, Vector3.forward);
             }
             perp.Normalize();
             float cosA = (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd);
             float angA = Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
-            Vector3 elbow = s + (tDir * Mathf.Cos(angA) + perp * Mathf.Sin(angA)) * l1;
+            Vector3 elbow = MmsVector.Add(s ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(angA) ) ,MmsVector.Mul(perp ,Mathf.Sin(angA)))) ,l1));
 
-            Quaternion upperSolved = Quaternion.FromToRotation(e - s, elbow - s)
-                * up.rotation;
+            Quaternion upperSolved = MmsRotation.Mul(Quaternion.FromToRotation(MmsVector.Sub(e ,s), MmsVector.Sub(elbow ,s))
+,up.rotation);
             Quaternion midSolved;
             if (rest.HasWrist)
             {
-                Quaternion desiredMid = handWorld * Quaternion.Inverse(rest.WristLocal);
-                Vector3 dirNow = w - elbow;
-                Vector3 aim = t - elbow;
-                midSolved = dirNow.sqrMagnitude > 1e-8f && aim.sqrMagnitude > 1e-8f
-                    ? Quaternion.FromToRotation(dirNow, aim) * desiredMid
+                Quaternion desiredMid = MmsRotation.Mul(handWorld ,MmsRotation.Inverse(rest.WristLocal));
+                Vector3 dirNow = MmsVector.Sub(w ,elbow);
+                Vector3 aim = MmsVector.Sub(t ,elbow);
+                midSolved = MmsVector.SqrMagnitude(dirNow) > 1e-8f && MmsVector.SqrMagnitude(aim) > 1e-8f
+                    ? MmsRotation.Mul(Quaternion.FromToRotation(dirNow, aim) ,desiredMid
+)
                     : desiredMid;
             }
             else
             {
-                Vector3 dirNow = w - elbow;
-                Vector3 aim = t - elbow;
-                midSolved = dirNow.sqrMagnitude > 1e-8f && aim.sqrMagnitude > 1e-8f
-                    ? Quaternion.FromToRotation(dirNow, aim) * mid.rotation
+                Vector3 dirNow = MmsVector.Sub(w ,elbow);
+                Vector3 aim = MmsVector.Sub(t ,elbow);
+                midSolved = MmsVector.SqrMagnitude(dirNow) > 1e-8f && MmsVector.SqrMagnitude(aim) > 1e-8f
+                    ? MmsRotation.Mul(Quaternion.FromToRotation(dirNow, aim) ,mid.rotation
+)
                     : mid.rotation;
             }
 
-            Quaternion containerInv = Quaternion.Inverse(_container.rotation);
+            Quaternion containerInv = MmsRotation.Inverse(_container.rotation);
             HoldPoseData pose = new HoldPoseData();
             pose.Class = cls;
-            pose.LocalUpper = containerInv * upperSolved;
-            pose.LocalMid = containerInv * midSolved;
-            pose.LocalHand = containerInv * handWorld;
-            pose.SrcUpper0 = Quaternion.Inverse(srcUpper.SmrTransform.rotation)
-                * srcUpper.Bone.rotation;
-            pose.SrcMid0 = Quaternion.Inverse(srcMid.SmrTransform.rotation)
-                * srcMid.Bone.rotation;
-            pose.SrcHand0 = Quaternion.Inverse(srcHand.SmrTransform.rotation)
-                * srcHand.Bone.rotation;
+            pose.LocalUpper = MmsRotation.Mul(containerInv ,upperSolved);
+            pose.LocalMid = MmsRotation.Mul(containerInv ,midSolved);
+            pose.LocalHand = MmsRotation.Mul(containerInv ,handWorld);
+            pose.SrcUpper0 = MmsRotation.Mul(MmsRotation.Inverse(srcUpper.SmrTransform.rotation)
+,srcUpper.Bone.rotation);
+            pose.SrcMid0 = MmsRotation.Mul(MmsRotation.Inverse(srcMid.SmrTransform.rotation)
+,srcMid.Bone.rotation);
+            pose.SrcHand0 = MmsRotation.Mul(MmsRotation.Inverse(srcHand.SmrTransform.rotation)
+,srcHand.Bone.rotation);
             pose.TwistRestLocal = twist != null ? twist.localRotation : Quaternion.identity;
             Transform heldTrack = held != null && held.item != null
                 ? held.item.transform : null;
@@ -2501,47 +2589,48 @@ namespace MikuPlayerReplacer
             Quaternion retHand = hand.rotation;
             Vector3 s = up.position;
             Vector3 t = srcHand.Bone.position;
-            Vector3 at = t - s;
-            float dist = at.magnitude;
+            Vector3 at = MmsVector.Sub(t ,s);
+            float dist = MmsVector.Magnitude(at);
             if (dist < 1e-4f)
             {
                 return;
             }
-            float l1 = Vector3.Distance(s, mid.position);
-            float l2 = Vector3.Distance(mid.position, hand.position);
+            float l1 = MmsVector.Distance(s, mid.position);
+            float l2 = MmsVector.Distance(mid.position, hand.position);
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
                 return;
             }
             float dd = Mathf.Clamp(dist,
                 Mathf.Abs(l1 - l2) + 0.002f, l1 + l2 - 0.002f);
-            Vector3 tDir = at / dist;
+            Vector3 tDir = MmsVector.Div(at ,dist);
             // The vanilla elbow picks the bend side and the bend plane, so the
             // model's elbow follows the game's animation instead of folding
             // backwards or snapping across the arm.
-            Vector3 perp = srcMid.Bone.position - s;
-            if (perp.sqrMagnitude < 1e-6f)
+            Vector3 perp = MmsVector.Sub(srcMid.Bone.position ,s);
+            if (MmsVector.SqrMagnitude(perp) < 1e-6f)
             {
                 perp = _container != null ? -_container.up : Vector3.down;
             }
-            perp -= Vector3.Dot(perp, tDir) * tDir;
-            if (perp.sqrMagnitude < 1e-6f)
+            perp -= MmsVector.Mul(MmsVector.Dot(perp, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(perp) < 1e-6f)
             {
-                perp = Vector3.Cross(tDir,
+                perp = MmsVector.Cross(tDir,
                     _container != null ? _container.right : Vector3.right);
             }
             perp.Normalize();
             float cosA = (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd);
             float angA = Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
-            Vector3 elbow = s
-                + (tDir * Mathf.Cos(angA) + perp * Mathf.Sin(angA)) * l1;
-            Quaternion upperSolved = Quaternion.FromToRotation(
-                mid.position - s, elbow - s) * retUpper;
-            Vector3 dirNow = hand.position - elbow;
-            Vector3 aim = t - elbow;
-            Quaternion midSolved = dirNow.sqrMagnitude > 1e-8f
-                && aim.sqrMagnitude > 1e-8f
-                ? Quaternion.FromToRotation(dirNow, aim) * retMid
+            Vector3 elbow = MmsVector.Add(s
+,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(angA) ) ,MmsVector.Mul(perp ,Mathf.Sin(angA)))) ,l1));
+            Quaternion upperSolved = MmsRotation.Mul(Quaternion.FromToRotation(
+                MmsVector.Sub(                mid.position ,s), MmsVector.Sub(elbow ,s)) ,retUpper);
+            Vector3 dirNow = MmsVector.Sub(hand.position ,elbow);
+            Vector3 aim = MmsVector.Sub(t ,elbow);
+            Quaternion midSolved = MmsVector.SqrMagnitude(dirNow) > 1e-8f
+                && MmsVector.SqrMagnitude(aim) > 1e-8f
+                ? MmsRotation.Mul(Quaternion.FromToRotation(dirNow, aim) ,retMid
+)
                 : retMid;
             // The vanilla hand's own orientation, mapped onto the model palm
             // through the live palm frames: the finger curl is part of both
@@ -2561,8 +2650,9 @@ namespace MikuPlayerReplacer
                     && PalmFrame(hand, modelKnuckle, modelThumb,
                         out modelPalm))
                 {
-                    handTarget = gamePalm * Quaternion.Inverse(modelPalm)
-                        * retHand;
+                    handTarget = MmsRotation.Mul(MmsRotation.Mul(gamePalm ,MmsRotation.Inverse(modelPalm)
+)
+,retHand);
                 }
             }
             up.rotation = Quaternion.Slerp(retUpper, upperSolved, weight);
@@ -2627,9 +2717,9 @@ namespace MikuPlayerReplacer
                 float sum2 = 0f;
                 for (int t = 0; t < tips.Count; t++)
                 {
-                    Vector3 radial = tips[t] - axes[a]
-                        * Vector3.Dot(tips[t], axes[a]);
-                    float d = radial.magnitude;
+                    Vector3 radial = MmsVector.Sub(tips[t] ,MmsVector.Mul(axes[a]
+,MmsVector.Dot(tips[t], axes[a])));
+                    float d = MmsVector.Magnitude(radial);
                     sum += d;
                     sum2 += d * d;
                 }
@@ -2657,16 +2747,16 @@ namespace MikuPlayerReplacer
                 {
                     return false;
                 }
-                Vector3 palmDir = gameKnuckle.position - gameHand.position;
-                if (palmDir.sqrMagnitude <= 1e-8f)
+                Vector3 palmDir = MmsVector.Sub(gameKnuckle.position ,gameHand.position);
+                if (MmsVector.SqrMagnitude(palmDir) <= 1e-8f)
                 {
                     return false;
                 }
                 palmDir.Normalize();
-                Vector3 thumbDir = gameThumb.position - gameHand.position;
-                Vector3 lateral = thumbDir
-                    - palmDir * Vector3.Dot(thumbDir, palmDir);
-                if (lateral.sqrMagnitude <= 1e-8f)
+                Vector3 thumbDir = MmsVector.Sub(gameThumb.position ,gameHand.position);
+                Vector3 lateral = MmsVector.Sub(thumbDir
+,MmsVector.Mul(palmDir ,MmsVector.Dot(thumbDir, palmDir)));
+                if (MmsVector.SqrMagnitude(lateral) <= 1e-8f)
                 {
                     return false;
                 }
@@ -2675,7 +2765,7 @@ namespace MikuPlayerReplacer
                 float bestDot = -1f;
                 for (int a = 0; a < 3; a++)
                 {
-                    float d = Mathf.Abs(Vector3.Dot(axes[a], latLocal));
+                    float d = Mathf.Abs(MmsVector.Dot(axes[a], latLocal));
                     if (d > bestDot)
                     {
                         bestDot = d;
@@ -2684,12 +2774,12 @@ namespace MikuPlayerReplacer
                 }
                 Vector3 ax = axes[best];
                 Vector3 kn = track.InverseTransformPoint(gameKnuckle.position);
-                centerLocal = ax * Vector3.Dot(kn, ax);
+                centerLocal = MmsVector.Mul(ax ,MmsVector.Dot(kn, ax));
                 Vector3 tb = track.InverseTransformPoint(gameThumb.position);
-                Vector3 radial = kn - ax * Vector3.Dot(kn, ax);
-                Vector3 tbRadial = tb - ax * Vector3.Dot(tb, ax);
+                Vector3 radial = MmsVector.Sub(kn ,MmsVector.Mul(ax ,MmsVector.Dot(kn, ax)));
+                Vector3 tbRadial = MmsVector.Sub(tb ,MmsVector.Mul(ax ,MmsVector.Dot(tb, ax)));
                 radius = Mathf.Max(0.008f,
-                    0.5f * Mathf.Min(radial.magnitude, tbRadial.magnitude));
+                    0.5f * Mathf.Min(MmsVector.Magnitude(radial), MmsVector.Magnitude(tbRadial)));
                 axisLocal = ax;
                 return true;
             }
@@ -2697,9 +2787,9 @@ namespace MikuPlayerReplacer
             float projSum = 0f;
             for (int t = 0; t < tips.Count; t++)
             {
-                projSum += Vector3.Dot(tips[t], axis);
+                projSum += MmsVector.Dot(tips[t], axis);
             }
-            centerLocal = axis * (projSum / tips.Count);
+            centerLocal = MmsVector.Mul(axis ,(projSum / tips.Count));
             axisLocal = axis;
             radius = Mathf.Max(0.005f, bestMean);
             return true;
@@ -2731,23 +2821,23 @@ namespace MikuPlayerReplacer
             }
             Logger.LogInfo("Grip analyze: socketInHand pos="
                 + gameHand.InverseTransformPoint(track.position).ToString("F4")
-                + " rot=" + (Quaternion.Inverse(gameHand.rotation)
-                    * track.rotation).eulerAngles.ToString("F1"));
+                + " rot=" + (MmsRotation.Mul(MmsRotation.Inverse(gameHand.rotation)
+,track.rotation)).eulerAngles.ToString("F1"));
             Transform gameKnuckle = SourceTransform("hand_R_midl_base");
             Transform gameThumb = SourceTransform("hand_R_thumb_base");
             if (gameKnuckle != null && gameThumb != null)
             {
-                Vector3 palmDir = gameKnuckle.position - gameHand.position;
-                if (palmDir.sqrMagnitude > 1e-8f)
+                Vector3 palmDir = MmsVector.Sub(gameKnuckle.position ,gameHand.position);
+                if (MmsVector.SqrMagnitude(palmDir) > 1e-8f)
                 {
                     palmDir.Normalize();
-                    Vector3 thumbDir = gameThumb.position - gameHand.position;
-                    Vector3 lateral = thumbDir
-                        - palmDir * Vector3.Dot(thumbDir, palmDir);
-                    if (lateral.sqrMagnitude > 1e-8f)
+                    Vector3 thumbDir = MmsVector.Sub(gameThumb.position ,gameHand.position);
+                    Vector3 lateral = MmsVector.Sub(thumbDir
+,MmsVector.Mul(palmDir ,MmsVector.Dot(thumbDir, palmDir)));
+                    if (MmsVector.SqrMagnitude(lateral) > 1e-8f)
                     {
                         lateral.Normalize();
-                        Vector3 up = Vector3.Cross(palmDir, lateral);
+                        Vector3 up = MmsVector.Cross(palmDir, lateral);
                         Logger.LogInfo("Grip analyze: palmAxesInSocket fwd="
                             + track.InverseTransformDirection(palmDir).ToString("F3")
                             + " lat="
@@ -2794,9 +2884,9 @@ namespace MikuPlayerReplacer
                 int cnt = 0;
                 for (int t = 0; t < tips.Count; t++)
                 {
-                    Vector3 radial = tips[t] - axes[a]
-                        * Vector3.Dot(tips[t], axes[a]);
-                    float d = radial.magnitude;
+                    Vector3 radial = MmsVector.Sub(tips[t] ,MmsVector.Mul(axes[a]
+,MmsVector.Dot(tips[t], axes[a])));
+                    float d = MmsVector.Magnitude(radial);
                     sum += d;
                     sum2 += d * d;
                     cnt++;
@@ -2834,17 +2924,17 @@ namespace MikuPlayerReplacer
             Transform modelThumb = ModelTransform("hand_R_thumb_base");
             if (modelHand != null && modelKnuckle != null && modelThumb != null)
             {
-                Vector3 palmDir = modelKnuckle.position - modelHand.position;
-                if (palmDir.sqrMagnitude > 1e-8f)
+                Vector3 palmDir = MmsVector.Sub(modelKnuckle.position ,modelHand.position);
+                if (MmsVector.SqrMagnitude(palmDir) > 1e-8f)
                 {
                     palmDir.Normalize();
-                    Vector3 thumbDir = modelThumb.position - modelHand.position;
-                    Vector3 lateral = thumbDir
-                        - palmDir * Vector3.Dot(thumbDir, palmDir);
-                    if (lateral.sqrMagnitude > 1e-8f)
+                    Vector3 thumbDir = MmsVector.Sub(modelThumb.position ,modelHand.position);
+                    Vector3 lateral = MmsVector.Sub(thumbDir
+,MmsVector.Mul(palmDir ,MmsVector.Dot(thumbDir, palmDir)));
+                    if (MmsVector.SqrMagnitude(lateral) > 1e-8f)
                     {
                         lateral.Normalize();
-                        Vector3 up = Vector3.Cross(palmDir, lateral);
+                        Vector3 up = MmsVector.Cross(palmDir, lateral);
                         Logger.LogInfo("Grip model (" + cls + "): palmAxesInSocket fwd="
                             + track.InverseTransformDirection(palmDir).ToString("F3")
                             + " lat="
@@ -2890,7 +2980,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Vector3 axis = track.rotation * pose.CylAxisLocal;
+            Vector3 axis = MmsRotation.Mul(track.rotation ,pose.CylAxisLocal);
             float scale = (Mathf.Abs(track.lossyScale.x)
                 + Mathf.Abs(track.lossyScale.y)
                 + Mathf.Abs(track.lossyScale.z)) / 3f;
@@ -2925,18 +3015,18 @@ namespace MikuPlayerReplacer
                 Transform tip = chain[chain.Count - 1];
                 // Closest point on the cylinder surface to the current tip.
                 Vector3 tipPos = tip.position;
-                Vector3 along = axis * Vector3.Dot(tipPos - center, axis);
-                Vector3 radial = tipPos - center - along;
-                if (radial.sqrMagnitude < 1e-8f)
+                Vector3 along = MmsVector.Mul(axis ,MmsVector.Dot(MmsVector.Sub(tipPos ,center), axis));
+                Vector3 radial = MmsVector.Sub(MmsVector.Sub(tipPos ,center ) ,along);
+                if (MmsVector.SqrMagnitude(radial) < 1e-8f)
                 {
-                    radial = tipPos - b0.position;
-                    radial -= axis * Vector3.Dot(radial, axis);
-                    if (radial.sqrMagnitude < 1e-8f)
+                    radial = MmsVector.Sub(tipPos ,b0.position);
+                    radial -= MmsVector.Mul(axis ,MmsVector.Dot(radial, axis));
+                    if (MmsVector.SqrMagnitude(radial) < 1e-8f)
                     {
                         continue;
                     }
                 }
-                Vector3 target = center + along + radial.normalized * radius;
+                Vector3 target = MmsVector.Add(MmsVector.Add(center ,along ) ,MmsVector.Mul(MmsVector.Normalize(radial) ,radius));
                 SolveFingerChain(b0, b1, tip, target, weight);
             }
         }
@@ -2952,43 +3042,44 @@ namespace MikuPlayerReplacer
             Vector3 s = b0.position;
             Vector3 e = b1.position;
             Vector3 w = tip.position;
-            float l1 = Vector3.Distance(s, e);
-            float l2 = Vector3.Distance(e, w);
+            float l1 = MmsVector.Distance(s, e);
+            float l2 = MmsVector.Distance(e, w);
             if (l1 < 1e-5f || l2 < 1e-5f)
             {
                 return;
             }
-            Vector3 at = target - s;
-            float dist = at.magnitude;
+            Vector3 at = MmsVector.Sub(target ,s);
+            float dist = MmsVector.Magnitude(at);
             if (dist < 1e-5f)
             {
                 return;
             }
             float dd = Mathf.Clamp(dist,
                 Mathf.Abs(l1 - l2) + 1e-4f, l1 + l2 - 1e-4f);
-            Vector3 tDir = at / dist;
-            Vector3 perp = e - s;
-            perp -= Vector3.Dot(perp, tDir) * tDir;
-            if (perp.sqrMagnitude < 1e-6f)
+            Vector3 tDir = MmsVector.Div(at ,dist);
+            Vector3 perp = MmsVector.Sub(e ,s);
+            perp -= MmsVector.Mul(MmsVector.Dot(perp, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(perp) < 1e-6f)
             {
-                perp = Vector3.Cross(tDir, Vector3.up);
-                if (perp.sqrMagnitude < 1e-6f)
+                perp = MmsVector.Cross(tDir, Vector3.up);
+                if (MmsVector.SqrMagnitude(perp) < 1e-6f)
                 {
-                    perp = Vector3.Cross(tDir, Vector3.right);
+                    perp = MmsVector.Cross(tDir, Vector3.right);
                 }
             }
             perp.Normalize();
             float cosA = (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd);
             float angA = Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
-            Vector3 elbow = s
-                + (tDir * Mathf.Cos(angA) + perp * Mathf.Sin(angA)) * l1;
-            Quaternion r0 = Quaternion.FromToRotation(e - s, elbow - s)
-                * b0.rotation;
-            Vector3 dirNow = w - elbow;
-            Vector3 aim = target - elbow;
-            Quaternion r1 = dirNow.sqrMagnitude > 1e-8f
-                && aim.sqrMagnitude > 1e-8f
-                ? Quaternion.FromToRotation(dirNow, aim) * b1.rotation
+            Vector3 elbow = MmsVector.Add(s
+,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(angA) ) ,MmsVector.Mul(perp ,Mathf.Sin(angA)))) ,l1));
+            Quaternion r0 = MmsRotation.Mul(Quaternion.FromToRotation(MmsVector.Sub(e ,s), MmsVector.Sub(elbow ,s))
+,b0.rotation);
+            Vector3 dirNow = MmsVector.Sub(w ,elbow);
+            Vector3 aim = MmsVector.Sub(target ,elbow);
+            Quaternion r1 = MmsVector.SqrMagnitude(dirNow) > 1e-8f
+                && MmsVector.SqrMagnitude(aim) > 1e-8f
+                ? MmsRotation.Mul(Quaternion.FromToRotation(dirNow, aim) ,b1.rotation
+)
                 : b1.rotation;
             b0.rotation = Quaternion.Slerp(b0.rotation, r0, weight);
             b1.rotation = Quaternion.Slerp(b1.rotation, r1, weight);
@@ -3000,9 +3091,9 @@ namespace MikuPlayerReplacer
             {
                 return Quaternion.identity;
             }
-            Quaternion now = Quaternion.Inverse(bone.SmrTransform.rotation)
-                * bone.Bone.rotation;
-            return now * Quaternion.Inverse(mesh0);
+            Quaternion now = MmsRotation.Mul(MmsRotation.Inverse(bone.SmrTransform.rotation)
+,bone.Bone.rotation);
+            return MmsRotation.Mul(now ,MmsRotation.Inverse(mesh0));
         }
 
         private Transform SourceTransform(string name)
@@ -3023,6 +3114,9 @@ namespace MikuPlayerReplacer
         /// </summary>
         private Vector3 ViewForward()
         {
+            if ((DroneViewActive || ExternalCyclopsView) && Player.main != null) return Player.main.transform.forward;
+            if (FreecamActive && TryGetPlayerViewPose(out _, out var actorView))
+                return MmsRotation.Mul(actorView ,Vector3.forward);
             Camera cam = Camera.main;
             if (cam == null)
             {
@@ -3033,9 +3127,10 @@ namespace MikuPlayerReplacer
             {
                 Transform parent = t.parent;
                 Quaternion baseRot = parent != null
-                    ? parent.rotation * _camBaseLocalRot
+                    ? MmsRotation.Mul(parent.rotation ,_camBaseLocalRot
+)
                     : _camBaseLocalRot;
-                return baseRot * Vector3.forward;
+                return MmsRotation.Mul(baseRot ,Vector3.forward);
             }
             return t.forward;
         }
@@ -3161,11 +3256,11 @@ namespace MikuPlayerReplacer
                 return;
             }
             Vector3 forward = ViewForward();
-            if (forward.sqrMagnitude < 1e-6f)
+            if (MmsVector.SqrMagnitude(forward) < 1e-6f)
             {
                 return;
             }
-            float pitchUp = Mathf.Asin(Mathf.Clamp(forward.normalized.y, -1f, 1f))
+            float pitchUp = Mathf.Asin(Mathf.Clamp(MmsVector.Normalize(forward).y, -1f, 1f))
                 * MmsMath.Rad2Deg;
 
             // The seaglide's own aim pose already points the head at the camera,
@@ -3189,7 +3284,7 @@ namespace MikuPlayerReplacer
                 viewDir.y = 0f;
                 Vector3 bodyDir = _container.forward;
                 bodyDir.y = 0f;
-                if (viewDir.sqrMagnitude > 1e-6f && bodyDir.sqrMagnitude > 1e-6f)
+                if (MmsVector.SqrMagnitude(viewDir) > 1e-6f && MmsVector.SqrMagnitude(bodyDir) > 1e-6f)
                 {
                     float bodyYaw = Mathf.Atan2(bodyDir.x, bodyDir.z) * MmsMath.Rad2Deg;
                     float viewYaw = Mathf.Atan2(viewDir.x, viewDir.z) * MmsMath.Rad2Deg;
@@ -3223,15 +3318,15 @@ namespace MikuPlayerReplacer
             Vector3 rightAxis = _headBone.right;
             if (neckShare > 0f)
             {
-                Quaternion neckTurn = Quaternion.AngleAxis(yawAngle * neckShare, upAxis)
-                    * Quaternion.AngleAxis(angle * neckShare, rightAxis);
-                _neckBone.rotation = neckTurn * _neckBone.rotation;
+                Quaternion neckTurn = MmsRotation.Mul(Quaternion.AngleAxis(yawAngle * neckShare, upAxis)
+,Quaternion.AngleAxis(angle * neckShare, rightAxis));
+                _neckBone.rotation = MmsRotation.Mul(neckTurn ,_neckBone.rotation);
             }
             // Setting the neck's world rotation already carried the head with it;
             // the head only adds the remaining share.
-            Quaternion headTurn = Quaternion.AngleAxis(yawAngle * (1f - neckShare), upAxis)
-                * Quaternion.AngleAxis(angle * (1f - neckShare), rightAxis);
-            _headBone.rotation = headTurn * _headBone.rotation;
+            Quaternion headTurn = MmsRotation.Mul(Quaternion.AngleAxis(yawAngle * (1f - neckShare), upAxis)
+,Quaternion.AngleAxis(angle * (1f - neckShare), rightAxis));
+            _headBone.rotation = MmsRotation.Mul(headTurn ,_headBone.rotation);
         }
 
         // ---- retargeting ----
@@ -3699,6 +3794,10 @@ namespace MikuPlayerReplacer
                 "player turns, runs or swims instead of being welded to the hips. " +
                 "The model's own skirt bone chains (スカート / skirt / 裙 ...) are used " +
                 "for this.");
+            _skipClothFirstPerson = Config.Bind("Physics", "SkipClothFirstPerson", false,
+                "Skip skirt/coat cloth solving while the camera is in first person. Saves about 0.8 ms " +
+                "per frame; the cloth is normally off-screen there, but looking straight down can reveal " +
+                "the frozen hem. Off by default so the picture is unchanged.");
             _clothesPhysics = Config.Bind("Physics", "ClothesPhysics", true,
                 "Give garments other than the skirt secondary motion: capes, coats, " +
                 "mantles and robes (ケープ / cape / マント / コート / robe ...). These " +
@@ -3767,6 +3866,8 @@ namespace MikuPlayerReplacer
                     "stiff skirt that never folds. Can be dragged live in the PDA " +
                     "model page.",
                     new AcceptableValueRange<float>(0f, 3f)));
+            _hairContactSamples=Config.Bind("Physics","HairContactSamples",4,"Hair collision samples per segment, 2-4. Lower values reduce cost and precision.");
+            _hairSegments = Config.Bind("Physics", "GeneratedHairSegments", 12, "Automatic hair segments per chain, 4-16. Reapply model after changing.");
             _hairStiffness = Config.Bind("Physics", "HairStiffness", 5.0f,
                 new ConfigDescription(
                     "Bending stiffness of the hair (1/s): how strongly each joint resists " +
@@ -3790,9 +3891,9 @@ namespace MikuPlayerReplacer
                     new AcceptableValueRange<float>(0f, 20f)));
             _hairFlow = Config.Bind("Physics", "HairFlow", 0.03f,
                 new ConfigDescription(
-                    "Strength of the slow ambient current that ripples along the hair while " +
-                    "the player is still, so it keeps floating instead of freezing. " +
-                    "0 stops all idle motion.",
+                    "Additional movement-induced current strength. Native PMX hair retains " +
+                    "normal relative-water drag at zero; extra current vanishes at rest. " +
+                    "Legacy imported hair uses this value for its ambient ripple.",
                     new AcceptableValueRange<float>(0f, 1f)));
             _hairTwistFollow = Config.Bind("Physics", "HairTwistFollow", 2.0f,
                 new ConfigDescription(
@@ -3804,7 +3905,9 @@ namespace MikuPlayerReplacer
                     "after the chest, fastest at the knot and half that at the tip. " +
                     "Lower is looser and heavier, higher follows the body more exactly.",
                     new AcceptableValueRange<float>(0.3f, 20f)));
-            _fringeSway = Config.Bind("Physics", "FringeSway", 0.35f,
+            _hairRootHideLength=Config.Bind("Visibility","HairRootHideLength",.06f,
+                new ConfigDescription("First-person PMX long-hair root band in model metres; 0 disables trimming.",new AcceptableValueRange<float>(0f,.5f)));
+            _fringeSway = Config.Bind("Physics", "FringeSway", 0.15f,
                 new ConfigDescription(
                     "Sway amplitude of the fringe and sideburns (前髪 / もみあげ / 側髪). " +
                     "Each light strand leans rigidly about its root on a short leash, which " +
@@ -3818,6 +3921,12 @@ namespace MikuPlayerReplacer
                 "Optional: pull the mouth of each bell sleeve in to the wrist so it stops " +
                 "hiding the hand in first person. Off by default, which keeps the sleeve " +
                 "exactly as the model was authored; turn it on if the wide cuff is in the way.");
+#if !ANDROID_PORT
+            _characterShading = Config.Bind("Rendering", "ExperimentalCharacterShading", false,
+                "Use stylized, material-specific lighting for the entire PMX character.");
+            _characterToon = Config.Bind("Rendering", "ExperimentalCharacterPbrToon", false,
+                "Use the separate PMX PBR Toon experiment with a character-local fill light.");
+#endif
             _useGameShader = Config.Bind("Rendering", "UseGameSuitShader", true,
                 "Build the model materials from the game's own suit material (MarmosetUBER). " +
                 "This is the recommended path: the game shader follows Subnautica's ambient " +
@@ -3830,7 +3939,7 @@ namespace MikuPlayerReplacer
                 "bikini and leg ribbons, for example) are drawn solid instead of vanishing. " +
                 "The alpha channel of the texture alone never makes a material translucent; " +
                 "it only masks pixels out. Turn this off to draw every material solid.");
-            _emissionFill = Config.Bind("Rendering", "EmissionFill", 0.12f,
+            _emissionFill = Config.Bind("Rendering", "EmissionFill", 0.1f,
                 new ConfigDescription(
                     "Faint glow over the whole model: feeds this fraction of the albedo " +
                     "texture through the shader's glow channel on every material, so the " +
@@ -3842,6 +3951,8 @@ namespace MikuPlayerReplacer
                 "Legacy list from versions that bundled a model of their own; it no " +
                 "longer applies to anything. Glow is now chosen per material in the PDA " +
                 "model page (right-hand checkbox) and saved per model in GlowPartsByModel.");
+            _authoredEmission=Config.Bind("Rendering","AuthoredEmission",1f,"Multiplier for the model original emission. 0 disables it, 1 preserves the authored output.");
+            _emissionSceneLight=Config.Bind("Rendering","EmissionSceneLight",true,"Allow emitting model parts to illuminate nearby objects and cast real-time shadows. Material emission remains independent.");
             _highlightGlow = Config.Bind("Rendering", "HighlightGlow", 1.0f,
                 new ConfigDescription(
                     "How strongly the GlowMaterials emissive parts light up. 0 turns the " +
@@ -3887,6 +3998,11 @@ namespace MikuPlayerReplacer
                     "decal is skinned with the weights of the arm around it, so 0 keeps it " +
                     "exactly where the source model put it; raise only if it z-fights.",
                     new AcceptableValueRange<float>(0f, 0.02f)));
+            _waterEffectMarkers = Config.Bind("Effects", "WaterMarkers", false, "Highlight generated water for inspection.");
+            _waterEffectQuality = Config.Bind("Effects", "WaterQuality", DefaultWaterQuality,
+                "Low: body decals. Medium: body decals and ground pools. High: realtime surface runoff, droplets and impacts.");
+            _surfaceWetnessEnabled = Config.Bind("Effects", "ExitWaterDrops", true,
+                "Model surface wetness after leaving water.");
             _verbose = Config.Bind("Debug", "VerboseLogging", false,
                 "Log bone mapping and material details.");
             _glowTest = Config.Bind("Debug", "GlowTest", false,
@@ -4003,9 +4119,11 @@ namespace MikuPlayerReplacer
                 _currentModelId=FindActiveModel().Id;
                 Logger.LogInfo("Native VRM startup load deferred until Player.main; StartScreen clears persistent Unity objects.");
             }
-            else if (!LoadModel(FindActiveModel(), false))
+            else
             {
-                Logger.LogWarning("The active model could not be loaded; pick another one in the PDA.");
+                _startupPmxEntry=FindActiveModel();var startup=_startupPmxEntry;
+                _startupPmxTask=MmsWorker.Run(()=>ParseModel(startup));
+                _startupPmxTask.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
             }
 
             // Decode the worn model's PNG/JPG textures on Unity's worker threads now,
@@ -4036,6 +4154,7 @@ namespace MikuPlayerReplacer
             // static reference and pump from a Harmony patch on Player.LateUpdate.
             _instanceBox = this;
             Harmony harmony = new Harmony(PluginGuid);
+            InstallVrPatches(harmony);
             bool setTabs = TryPatch(harmony, typeof(PlayerLateUpdatePatch), "Player.LateUpdate");
             bool tabList = TryPatch(harmony, typeof(PdaSetTabsPatch), "uGUI_PDA.SetTabs");
             bool tabPage = TryPatch(harmony, typeof(PdaInitializePatch), "uGUI_PDA.Initialize");
@@ -4054,6 +4173,16 @@ namespace MikuPlayerReplacer
             bool movePatch = TryPatch(harmony, typeof(GroundMotorSecondPersonPatch), "GroundMotor.UpdateMove")
                 & TryPatch(harmony, typeof(UnderwaterMotorSecondPersonPatch), "UnderwaterMotor.UpdateMove");
             TryPatch(harmony, typeof(ThirdPersonInteractionPatch), "Targeting.GetTarget");
+            TryPatch(harmony, typeof(CyclopsThirdPersonLookPatch), "Cyclops third-person pilot look");
+            TryPatch(harmony, typeof(MmsFreeCameraPatch), "Freecam actor ownership");
+            TryPatch(harmony, typeof(FreecamActorMotorPatch), "Freecam actor motor input");
+            TryPatch(harmony, typeof(MapRoomCameraTakeoverPatch), "Scanner room drone camera");
+            TryPatch(harmony, typeof(MapRoomCameraReleasePatch), "Scanner room drone camera release");
+            TryPatch(harmony, typeof(VehicleDockCameraPatch), "Vehicle docking camera");
+            TryPatch(harmony, typeof(FreecamActorPitchPatch), "Freecam actor animation pitch");
+            TryPatch(harmony, typeof(FreecamActorAimPatch), "Freecam actor aiming");
+            TryPatch(harmony, typeof(FreecamArmAimPatch), "Freecam actor swim motion");
+            TryPatch(harmony, typeof(CyclopsRemoteViewPatch), "Cyclops external camera ownership");
             TryPatch(harmony, typeof(ArmsControllerSecondPersonPatch), "ArmsController.Update");
             TryPatch(harmony, typeof(PlayerDamageSoundsPatch), "PlayerDamageSounds.OnTakeDamage");
 #if ANDROID_PORT
@@ -4152,7 +4281,7 @@ namespace MikuPlayerReplacer
             {
                 string ext = Path.GetExtension(files[i]).ToLowerInvariant();
                 if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" &&
-                    ext != ".bmp" && ext != ".tga" && ext != ".dds")
+                    ext != ".bmp" && ext != ".tga" && ext != ".dds" && ext != ".sph" && ext != ".spa")
                 {
                     continue;
                 }
@@ -4303,10 +4432,12 @@ namespace MikuPlayerReplacer
         // model catalog: <plugin>/Models/<folder>/<anything>.pmx
         // ------------------------------------------------------------------
 
+        private int _catalogRevision;
         private void ScanModels()
         {
             // The mod ships no model of its own: everything comes from the user's
             // Models folder. An empty catalog means the mod simply does nothing.
+            _catalogRevision++;
             _modelCatalog.Clear();
             string root = Path.Combine(_modelDir, "Models");
             if (!Directory.Exists(root))
@@ -4314,78 +4445,16 @@ namespace MikuPlayerReplacer
                 return;
             }
 
-            string[] dirs;
-            try
+            foreach(var item in ModelCatalogPaths.Read(root))
             {
-                dirs = Directory.GetDirectories(root);
+                AddModelEntry(item.Id,item.Label,item.Path,null);
+                var local=ModelLocalSettings.Read(item.Path);
+                var hidden=ModelLocalSettings.Names(local,"hidden");if(hidden!=null)_hiddenByModel[item.Id]=hidden;
+                var glow=ModelLocalSettings.Names(local,"glow");if(glow!=null)_glowByModel[item.Id]=glow;
+                _partGlowStrength[item.Id]=ModelLocalSettings.Strengths(local);
+                _partLightStrength[item.Id]=ModelLocalSettings.LightStrengths(local);
+                _partLightDisabled[item.Id]=ModelLocalSettings.Names(local,"lightDisabled")??new HashSet<string>(StringComparer.Ordinal);
             }
-            catch (Exception e)
-            {
-                Logger.LogWarning("Could not scan Models/: " + e.Message);
-                return;
-            }
-            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-
-            for (int i = 0; i < dirs.Length; i++)
-            {
-                string[] pmx;
-                try
-                {
-                    // PMX is the native format; VRM is converted into the same
-                    // PmxData by VrmReader, so both can live in one folder.
-                    List<string> found = new List<string>();
-                    found.AddRange(Directory.GetFiles(dirs[i], "*.pmx", SearchOption.AllDirectories));
-                    found.AddRange(Directory.GetFiles(dirs[i], "*.vrm", SearchOption.AllDirectories));
-                    pmx = found.ToArray();
-                }
-                catch (Exception)
-                {
-                    continue;
-                }
-                if (pmx.Length == 0)
-                {
-                    continue;
-                }
-                Array.Sort(pmx, StringComparer.OrdinalIgnoreCase);
-
-                // A folder can hold more than one model (e.g. a Black and a White
-                // variant of the same character). Each PMX becomes its own list
-                // entry so it can be previewed and worn independently. The entry
-                // for the folder's default file keeps the bare folder name as its
-                // id, so existing configs (ActiveModel, hidden materials) still
-                // point at the same model they always did.
-                string folderName = Path.GetFileName(dirs[i]);
-                int primary = 0;
-                for (int k = 0; k < pmx.Length; k++)
-                {
-                    string leaf = Path.GetFileName(pmx[k]);
-                    if (string.Equals(leaf, "model.pmx", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(leaf, "model.vrm", StringComparison.OrdinalIgnoreCase))
-                    {
-                        primary = k;
-                        break;
-                    }
-                }
-                bool multi = pmx.Length > 1;
-                HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                AddModelEntry(folderName,
-                    multi ? folderName + " · " +
-                        Path.GetFileNameWithoutExtension(pmx[primary]) : folderName,
-                    pmx[primary], used);
-
-                for (int k = 0; k < pmx.Length; k++)
-                {
-                    if (k == primary)
-                    {
-                        continue;
-                    }
-                    string stem = Path.GetFileNameWithoutExtension(pmx[k]);
-                    AddModelEntry(MakeUniqueId(used, folderName + "/" + stem),
-                        folderName + " · " + stem, pmx[k], used);
-                }
-            }
-
             Logger.LogInfo("Model catalog: " + _modelCatalog.Count + " entries ("
                 + root + ")");
             for (int i = 0; i < _modelCatalog.Count; i++)
@@ -4526,7 +4595,7 @@ namespace MikuPlayerReplacer
             return pristine;
         }
 
-        private bool LoadModel(ModelEntry entry, bool live)
+        private bool LoadModel(ModelEntry entry, bool live,ModelData prepared=null)
         {
             if (entry == null)
             {
@@ -4542,7 +4611,7 @@ namespace MikuPlayerReplacer
                 return false;
             }
 
-            ModelData data = CloneModel(pristine);
+            ModelData data = prepared??CloneModel(pristine);
             _data = data;
             _currentModelId = entry.Id;
             _imported = true;
@@ -4553,7 +4622,7 @@ namespace MikuPlayerReplacer
             {
                 // Destroy the old model's materials, decoded textures, baked textures and
                 // meshes before the textures dictionary is repopulated for the new model.
-                ReleaseModelAssets();
+                ReleaseModelAssets(true);
                 TrimNativeModelCache(data);
                 if (_pendingTextures != null)
                 {
@@ -4619,6 +4688,7 @@ namespace MikuPlayerReplacer
                     }
                     _pendingTextures = null;
                     _pendingTextureModel = null;
+                    if(_previewRoot!=null&&_previewModelId==_currentModelId)_previewSharedAssets=true;
                 }
                 _built = false;
                 _nextTry = 0f;
@@ -4639,6 +4709,7 @@ namespace MikuPlayerReplacer
             dst.NativeVrm=src.NativeVrm;
             dst.HasEyeAnchor=src.HasEyeAnchor;dst.EyePosition=src.EyePosition;
             dst.HasNativeHairPhysics = src.HasNativeHairPhysics;
+            dst.PreserveYybHairLayout = src.PreserveYybHairLayout;
             dst.VrmSource = src.VrmSource;
             dst.HasAuthoredSpringDefinition = src.HasAuthoredSpringDefinition;
             dst.ArmPoseBaked = src.ArmPoseBaked;
@@ -4659,6 +4730,7 @@ namespace MikuPlayerReplacer
                 d.Vertices = s.Vertices != null ? (Vector3[])s.Vertices.Clone() : null;
                 d.Normals = s.Normals != null ? (Vector3[])s.Normals.Clone() : null;
                 d.Uvs = s.Uvs != null ? (Vector2[])s.Uvs.Clone() : null;
+                d.Tangents=s.Tangents;
                 d.Weights = s.Weights != null ? (BoneWeight[])s.Weights.Clone() : null;
                 d.SubMeshMaterials = s.SubMeshMaterials;
                 d.Indices = s.Indices;
@@ -4674,8 +4746,53 @@ namespace MikuPlayerReplacer
         /// VRAM per imported model), which caused the growing stutter and the occasional
         /// crash after a few model changes.
         /// </summary>
-        private void ReleaseModelAssets()
+        private GameObject _switchVisual;
+        private NativeVrmAsset _switchNativeAsset;
+        private readonly HashSet<UnityEngine.Object> _switchAssets=new HashSet<UnityEngine.Object>();
+        private void RetainSwitchVisual()
         {
+            if(!_built||_container==null)return;
+            ReleaseSwitchVisual();
+            _switchVisual=_container.gameObject;
+            _vrRetainedHead=_headBone;_vrRetainedEye=_modelEyeHeadLocal;_vrRetainedHasEye=_hasModelEyeAnchor;
+            foreach(var script in _switchVisual.GetComponentsInChildren<MonoBehaviour>(true))script.enabled=false;
+#if !ANDROID_PORT
+            if(_pairs!=null)
+            {
+                var sources=new Transform[_pairs.Length];var targets=new Transform[_pairs.Length];
+                for(int i=0;i<_pairs.Length;i++){sources[i]=_pairs[i].Source;targets[i]=_pairs[i].Target;}
+                var pose=_switchVisual.AddComponent<ModelSwitchPose>();pose.Bind(sources,targets);
+                pose.CaptureCamera(Camera.main,_camMoved,_camAppliedLocalPos-_camBaseLocalPos,MmsRotation.Inverse(_camBaseLocalRot)*_camAppliedLocalRot);
+            }
+#endif
+            foreach(var light in _switchVisual.GetComponentsInChildren<Light>(true))light.enabled=false;
+            foreach(var skin in _switchVisual.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                if(skin.sharedMesh!=null&&!NativeVrmLoader.Owns(skin.sharedMesh))_switchAssets.Add(skin.sharedMesh);
+            if(_nativeBinding!=null)_switchNativeAsset=_nativeBinding.Asset;
+            if(_materials!=null)foreach(var material in _materials)if(material!=null)_switchAssets.Add(material);
+            foreach(var texture in _textures.Values)if(texture!=null)_switchAssets.Add(texture);
+            foreach(var texture in _derivedTextures)if(texture!=null)_switchAssets.Add(texture);
+            _container=null;_materials=null;_textures.Clear();_derivedTextures.Clear();
+        }
+        private void ReleaseSwitchVisual()
+        {
+            if(_switchVisual!=null)Destroy(_switchVisual);
+            _switchVisual=null;_switchNativeAsset=null;_vrRetainedHead=null;
+            foreach(var asset in _switchAssets)if(asset!=null)Destroy(asset);
+            _switchAssets.Clear();
+        }
+
+        private void ReleaseModelAssets(bool preserveVisual=false)
+        {
+#if !ANDROID_PORT
+            ReleaseCharacterSelfShadow();
+#endif
+            ReleasePhysicsDebug();
+            ReleaseWaterDrops();
+            _buildTicket++;
+            _constructionData=null;
+            if(preserveVisual)RetainSwitchVisual();else ReleaseSwitchVisual();
+            if(_switchVisual==null)RestoreGameBody();
             ReleaseNeckInterior();
             // A preview of the worn model holds the very materials and textures that
             // are about to be destroyed; drop it first so nothing dangles.
@@ -4744,8 +4861,9 @@ namespace MikuPlayerReplacer
             _nativeBinding = null;
             _pmxPbrLighting = null;
             _hairRenderer = null;
+            DisposeGameNativeHair();
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _clothChains.Clear();
+            ResetLooseHairVolume();_clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
             _activeHairChains.Clear();
@@ -4762,47 +4880,42 @@ namespace MikuPlayerReplacer
         }
 
         private int _selectionGeneration;
+        private int _selectingGeneration=-1;
+        internal bool ApplyingModel {get{return _selectingGeneration==_selectionGeneration || (_data!=null&&!_built&&_buildTask!=null&&!_buildTask.IsCompleted);}}
+        private ModelEntry _startupPmxEntry;
+        private Task<ModelData> _startupPmxTask;
         private System.Collections.IEnumerator SelectParsedModel(ModelEntry entry,int generation)
         {
-            var task=Task.Run(()=>ParseModel(entry));
-            while(!task.IsCompleted)yield return null;
-            if(task.IsFaulted){Logger.LogError("Model background parse failed: "+task.Exception);yield break;}
+            _selectingGeneration=generation;
+            try
+            {
+            ModelData pristine;
+            if(!_modelCache.TryGetValue(entry.PmxPath,out pristine)||!NativeCacheAlive(pristine))
+            {
+                var task=VrmReader.LooksLikeVrm(entry.PmxPath)?NativeVrmLoader.LoadPreviewAsync(entry.PmxPath,entry.Id,()=>generation==_selectionGeneration):MmsWorker.Run(()=>ParseModel(entry));
+                task.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+                while(!task.IsCompleted)yield return null;
+                if(task.IsFaulted){Logger.LogError("Model background load failed: "+task.Exception);DiscardFailedDonation(entry,generation);yield break;}
+                if(task.IsCanceled||generation!=_selectionGeneration){if(task.Status==TaskStatus.RanToCompletion&&task.Result!=null&&task.Result.NativeVrm!=null)task.Result.NativeVrm.Dispose();yield break;}
+                pristine=task.Result;if(pristine==null)yield break;
+                _modelCache[entry.PmxPath]=pristine;
+            }
+            var copy=MmsWorker.Run(()=>CloneModel(pristine));
+            while(!copy.IsCompleted)yield return null;
+            if(copy.IsFaulted){Logger.LogError("Model copy failed: "+copy.Exception);DiscardFailedDonation(entry,generation);yield break;}
             if(generation!=_selectionGeneration)yield break;
-            _modelCache[entry.PmxPath]=task.Result;
-            SelectModel(entry);
+            if(!LoadModel(entry,true,copy.Result)){DiscardFailedDonation(entry,generation);yield break;}
+            PrefetchModelTextures(_data,entry.Id);
+            if(_activeModel!=null){_activeModel.Value=entry.Id;try{Config.Save();}catch(Exception e){Logger.LogWarning(e.Message);}}
+            Logger.LogInfo("Model switched asynchronously to "+entry.Id);
+            }
+            finally {if(_selectingGeneration==generation)_selectingGeneration=-1;}
         }
         private void SelectModel(ModelEntry entry)
         {
-            if (entry == null)
-            {
-                return;
-            }
-            int selection=++_selectionGeneration;
-            if(!VrmReader.LooksLikeVrm(entry.PmxPath)&&!_modelCache.ContainsKey(entry.PmxPath))
-            {StartCoroutine(SelectParsedModel(entry,selection));return;}
-            string id = entry.Id;
-            string current = _activeModel != null ? _activeModel.Value : "";
-            if (id == current && _data != null)
-            {
-                return;
-            }
-            if (!LoadModel(entry, true))
-            {
-                return;
-            }
-            if (_activeModel != null)
-            {
-                _activeModel.Value = id;
-                try
-                {
-                    Config.Save();
-                }
-                catch (Exception e)
-                {
-                    Logger.LogWarning("Could not save the config: " + e.Message);
-                }
-            }
-            Logger.LogInfo("Model switched to " + entry.Id);
+            if(entry==null)return;
+            if(entry.Id==(_activeModel!=null?_activeModel.Value:"")&&_data!=null&&NativeCacheAlive(_data))return;
+            RunCoroutine(SelectParsedModel(entry,++_selectionGeneration));
         }
 
         // ---- standalone T-pose preview -------------------------------------
@@ -4935,7 +5048,7 @@ namespace MikuPlayerReplacer
             Logger.LogInfo("Parsing " + entry.Id + " for the preview...");
             Task<ModelData> parse = VrmReader.LooksLikeVrm(entry.PmxPath)
                 ? ParseNativePreview(entry,job)
-                : Task.Run(() => ParseModel(entry));
+                : MmsWorker.Run(() => ParseModel(entry));
             job.ParseTask = parse;
             // Observe a fault even if the player clicks another model first, so a
             // failed parse never surfaces as an UnobservedTaskException.
@@ -4950,7 +5063,10 @@ namespace MikuPlayerReplacer
         private static ModelData ParseModel(ModelEntry entry)
         {
             PmxData pmx = ReadModelSource(entry.PmxPath);
-            return PmxConverter.Convert(pmx, entry.Id);
+            var data=PmxConverter.Convert(pmx,entry.Id);
+            if(data.Materials.Exists(m=>m.Pbr!=null||PmxSphereRendering.Supported(m)))
+                foreach(var mesh in data.Meshes)mesh.Tangents=MeshTangents.Calculate(mesh.Vertices,mesh.Normals,mesh.Uvs,mesh.Indices);
+            return data;
         }
 
         private async Task<ModelData> ParseNativePreview(ModelEntry entry,PreviewJob job)
@@ -5025,6 +5141,7 @@ namespace MikuPlayerReplacer
             var keep=new HashSet<NativeVrmAsset>();
             if(next!=null&&next.NativeVrm!=null)keep.Add(next.NativeVrm);
             if(_data!=null&&_data.NativeVrm!=null)keep.Add(_data.NativeVrm);
+            if(_switchNativeAsset!=null)keep.Add(_switchNativeAsset);
             if(_pendingPreview!=null&&_pendingPreview.Data!=null&&_pendingPreview.Data.NativeVrm!=null)keep.Add(_pendingPreview.Data.NativeVrm);
             if(_previewRoot!=null)
             {
@@ -5175,6 +5292,7 @@ namespace MikuPlayerReplacer
         {
             if(job==null)return;
             if(job.NativePreview!=null){job.NativePreview.Dispose();job.NativePreview=null;}
+            if(job.PmxPreview!=null){job.PmxPreview.Dispose();job.PmxPreview=null;}
             if(!job.SharesWorn && job.Materials!=null)foreach(var material in job.Materials)if(material!=null)Destroy(material);
             foreach(var texture in job.Textures.Values)if(texture!=null)Destroy(texture);
             foreach(var texture in job.Derived)if(texture!=null)Destroy(texture);
@@ -5213,9 +5331,13 @@ namespace MikuPlayerReplacer
                         while(job.TextureCursor<job.Data.Materials.Count)
                         {
                             var material=job.Data.Materials[job.TextureCursor];
-                            var paths=TextureCandidates(material.Texture);
-                            if(paths.Exists(path=>TexturePrefetch.IsPending(path)))return false;
-                            LoadTexture(material.Texture);job.TextureCursor++;
+                            foreach(string reference in new[]{material.Texture,material.Sphere})
+                            {
+                                var paths=TextureCandidates(reference);
+                                if(paths.Exists(path=>TexturePrefetch.IsPending(path)))return false;
+                                LoadTexture(reference);
+                            }
+                            job.TextureCursor++;
                             if(watch.Elapsed.TotalMilliseconds>=4)return false;
                         }
                     }
@@ -5231,12 +5353,21 @@ namespace MikuPlayerReplacer
                             var candidates=TextureCandidates(job.Data.Materials[i].Texture);
                             if(candidates.Exists(path=>TexturePrefetch.IsPending(path)))break;
                         }
+                        if(job.Data.Materials[i].Pbr!=null)
+                        {
+                            if(job.PbrWarmTask==null)job.PbrWarmTask=BackgroundImage.WarmMaterial(job.Data.Materials[i],job.Textures,()=>{if(_pendingPreview!=job)throw new OperationCanceledException();});
+                            if(!job.PbrWarmTask.IsCompleted)break;
+                            job.PbrWarmTask.GetAwaiter().GetResult();job.PbrWarmTask=null;
+                            // This stage's texture resolver was installed before
+                            // warming completed; import the newly uploaded maps.
+                            foreach(var pair in job.Textures)_textures[pair.Key]=pair.Value;
+                        }
                         job.Materials.Add(CreateMaterial(job.Data.Materials[i],job.Blend!=null&&i<job.Blend.Length&&job.Blend[i],CutoffFor(job.Id,i)));
                     }while(job.Materials.Count<job.Data.Materials.Count && watch.Elapsed.TotalMilliseconds<4);
                 }
                 finally
                 {
-                    job.Textures.Clear();foreach(var pair in _textures)job.Textures[pair.Key]=pair.Value;
+                    foreach(var pair in _textures)job.Textures[pair.Key]=pair.Value;
                     if(_derivedTextures.Count>derived){job.Derived.AddRange(_derivedTextures.GetRange(derived,_derivedTextures.Count-derived));_derivedTextures.RemoveRange(derived,_derivedTextures.Count-derived);}
                     _textures.Clear();foreach(var pair in textures)_textures[pair.Key]=pair.Value;
                     _textureFiles=files;_textureNames=names;_textureStems=stems;_textureRoot=textureRoot;
@@ -5251,7 +5382,9 @@ namespace MikuPlayerReplacer
                 if(job.NativePreview==null){job.NativePreview=new NativeVrmPreview(job.Data.NativeVrm,job.Materials,PdaModelTab.PreviewLayer);return false;}
                 bool ready=job.NativePreview.Step();job.MaxStepMs=Math.Max(job.MaxStepMs,job.NativePreview.MaxStepMs);return ready;
             }
-            return true;
+            if(job.PmxPreview==null){job.PmxPreview=new PmxStaticPreview(job.Data,job.Materials,PdaModelTab.PreviewLayer);return false;}
+            bool complete=job.PmxPreview.Step();job.MaxStepMs=Math.Max(job.MaxStepMs,watch.Elapsed.TotalMilliseconds);return complete;
+
         }
 
         private void BuildPreviewNow(PreviewJob job)
@@ -5359,64 +5492,17 @@ namespace MikuPlayerReplacer
                 }
                 else
                 {
-                for (int mi = 0; mi < data.Meshes.Count; mi++)
+                var staged=job.PmxPreview.Take();job.PmxPreview.Dispose();job.PmxPreview=null;
+                staged.transform.SetParent(root,false);staged.SetActive(true);
+                var renderers=staged.GetComponentsInChildren<MeshRenderer>(true);
+                for(int mi=0;mi<renderers.Length;mi++)
                 {
-                    MeshData md = data.Meshes[mi];
-                    if (md == null || md.Vertices == null || md.Vertices.Length == 0)
+                    var renderer=renderers[mi];built.Add(renderer);var md=data.Meshes[mi];var mesh=renderer.GetComponent<MeshFilter>().sharedMesh;
+                    for(int slot=0;slot<md.Indices.Length;slot++)
                     {
-                        continue;
+                        int mat=md.SubMeshMaterials[slot];_previewParts.Add(new MeshPart{Mesh=mesh,SubMesh=slot,Triangles=data.Materials[mat].AuthoredHiddenHead?NoTriangles:md.Indices[slot],Material=data.Materials[mat].Name??"",Texture=data.Materials[mat].Texture});
                     }
-                    GameObject meshGo = new GameObject(string.IsNullOrEmpty(md.Name)
-                        ? "PreviewMesh" + mi : md.Name);
-                    meshGo.layer = PdaModelTab.PreviewLayer;
-                    meshGo.transform.SetParent(root, false);
-
-                    Mesh mesh = new Mesh();
-                    mesh.name = md.Name;
-                    mesh.indexFormat = IndexFormat.UInt32;
-                    mesh.vertices = md.Vertices;
-                    mesh.normals = md.Normals;
-                    mesh.uv = md.Uvs;
-                    int subCount = md.Indices != null ? md.Indices.Length : 0;
-                    mesh.subMeshCount = subCount;
-                    Material[] meshMaterials = new Material[subCount];
-                    for (int s = 0; s < subCount; s++)
-                    {
-                        int matIndex = md.SubMeshMaterials[s];
-                        meshMaterials[s] = matIndex >= 0 && matIndex < materials.Count
-                            ? materials[matIndex]
-                            : null;
-                        MeshPart part = new MeshPart();
-                        part.Mesh = mesh;
-                        part.SubMesh = s;
-                        part.Triangles = matIndex>=0 && matIndex<data.Materials.Count && data.Materials[matIndex].AuthoredHiddenHead?NoTriangles:md.Indices[s];
-                        if (matIndex >= 0 && matIndex < data.Materials.Count)
-                        {
-                            part.Material = data.Materials[matIndex].Name ?? "";
-                            part.Texture = data.Materials[matIndex].Texture;
-                        }
-                        else
-                        {
-                            part.Material = "";
-                        }
-                        _previewParts.Add(part);
-                        mesh.SetTriangles(part.Triangles, s);
-                    }
-                    if(data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
-                    mesh.RecalculateBounds();
-
-                    MeshFilter filter = meshGo.AddComponent<MeshFilter>();
-                    filter.sharedMesh = mesh;
-                    MeshRenderer renderer = meshGo.AddComponent<MeshRenderer>();
-                    renderer.sharedMaterials = meshMaterials;
-                    renderer.shadowCastingMode = ShadowCastingMode.Off;
-                    renderer.receiveShadows = false;
-                    // Off outside the manual preview render: the main camera must
-                    // never see this copy, whatever its culling mask includes.
-                    renderer.enabled = false;
-                    built.Add(renderer);
                 }
-
                 }
                 // PMX vertices are authored in MMD units, where a 1.5 m character is
                 // about 19 units tall. Fit the copy to a person-sized box so the
@@ -5432,7 +5518,7 @@ namespace MikuPlayerReplacer
                     if (pb.size.y > 0.001f)
                     {
                         float s = 1.7f / pb.size.y;
-                        root.localScale = new Vector3(s, s, s);
+                        root.localScale = MmsVector.Create(s, s, s);
                     }
                 }
 
@@ -5449,6 +5535,7 @@ namespace MikuPlayerReplacer
                 _previewMaterials = shareWorn ? null : materials;
                 _previewSharedAssets = shareWorn;
                 _previewRoot = root;
+                _previewHairData=data;
                 _previewNativeAsset=data.NativeVrm;
                 _previewModelRenderers = built.ToArray();
                 _previewModelId = id;
@@ -5461,6 +5548,7 @@ namespace MikuPlayerReplacer
                 // right away; CreateMaterial only bakes the model whose id is
                 // current when it runs, and a preview can outlive that pass.
                 ApplyPreviewGlow();
+                RefreshHairProtectionPreview(true);
                 _previewGeneration++;
                 Logger.LogInfo(string.Format(
                     "Preview built: {0} mesh(es), {1} material(s){2} in {3} ms",
@@ -5562,8 +5650,19 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private void DiscardPendingDonation()
+        {
+            if(_pendingMaterials!=null)foreach(var material in _pendingMaterials)if(material!=null)Destroy(material);
+            if(_pendingTextures!=null)foreach(var texture in _pendingTextures.Values)if(texture!=null)Destroy(texture);
+            if(_pendingDerivedTextures!=null)foreach(var texture in _pendingDerivedTextures)if(texture!=null)Destroy(texture);
+            _pendingMaterials=null;_pendingTextures=null;_pendingDerivedTextures=null;_pendingBlendFlags=null;_pendingTextureModel=null;
+        }
+        private void DiscardFailedDonation(ModelEntry entry,int generation)
+        {if(generation==_selectionGeneration&&_pendingTextureModel==entry.Id)DiscardPendingDonation();}
+
         internal void ApplyPreviewModel()
         {
+            if(ApplyingModel)return;
             // Read the target before touching the preview state: ReleasePreviewModel
             // resets both fields, and reading them afterwards made every apply select
             // index -1 and silently do nothing.
@@ -5572,7 +5671,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            if (_previewSharedAssets || _previewRoot == null)
+            if (_previewSharedAssets || _previewRoot == null || (_data!=null&&_currentModelId==_modelCatalog[index].Id))
             {
                 // Already the worn model: nothing to hand over.
                 return;
@@ -5593,50 +5692,20 @@ namespace MikuPlayerReplacer
             _previewDerivedTextures.Clear();
             string donatedModel = _previewModelId;
             _previewRequested = false;
-            ReleasePreviewModel();
+            // Keep the static preview visible while its assets move to the player.
+            DiscardPendingDonation();
             _pendingTextures = donated;
             _pendingMaterials = donatedMaterials;
             _pendingBlendFlags = donatedBlend;
             _pendingDerivedTextures = donatedDerived;
             _pendingTextureModel = donatedModel;
             SelectModelAt(index);
-            if (_pendingTextures != null)
-            {
-                // The switch did not happen (same model, bad data): give the textures
-                // back to the preview so the page keeps drawing them. The materials
-                // are no longer attached to anything, so destroy them.
-                if (_pendingMaterials != null)
-                {
-                    for (int i = 0; i < _pendingMaterials.Count; i++)
-                    {
-                        if (_pendingMaterials[i] != null)
-                        {
-                            Destroy(_pendingMaterials[i]);
-                        }
-                    }
-                }
-                _pendingMaterials = null;
-                _pendingBlendFlags = null;
-                if (_pendingDerivedTextures != null)
-                {
-                    for (int i = 0; i < _pendingDerivedTextures.Count; i++)
-                    {
-                        if (_pendingDerivedTextures[i] != null)
-                        {
-                            Destroy(_pendingDerivedTextures[i]);
-                        }
-                    }
-                    _pendingDerivedTextures = null;
-                }
-                _previewTextures = _pendingTextures;
-                _pendingTextures = null;
-                _pendingTextureModel = null;
-                _previewGeneration++;
-            }
         }
+
 
         internal void ReleasePreviewModel()
         {
+            ClearHairProtectionPreview();_previewHairData=null;
             ReleasePreviewJob(_pendingPreview);
             _previewNativeAsset=null;
             if (_previewRoot != null)
@@ -6203,11 +6272,7 @@ namespace MikuPlayerReplacer
             }
             ReleasePreviewModel();
             ModelEntry entry = FindActiveModel();
-            if (entry == null || !LoadModel(entry, true))
-            {
-                return;
-            }
-            PrefetchModelTextures(_data, _currentModelId ?? "");
+            if(entry!=null)RunCoroutine(SelectParsedModel(entry,++_selectionGeneration));
         }
 
         // Destroys the visible model but keeps _materials/_textures around. The
@@ -6215,6 +6280,11 @@ namespace MikuPlayerReplacer
         // every texture again.
         private void TearDownContainer()
         {
+#if !ANDROID_PORT
+            ReleaseCharacterSelfShadow();
+#endif
+            ReleaseSwitchVisual();
+            _buildTicket++;
             ReleaseNeckInterior();
             if (_container != null)
             {
@@ -6260,8 +6330,9 @@ namespace MikuPlayerReplacer
             _nativeBinding = null;
             _pmxPbrLighting = null;
             _hairRenderer = null;
+            DisposeGameNativeHair();
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _clothChains.Clear();
+            ResetLooseHairVolume();_clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
             _activeHairChains.Clear();
@@ -6271,6 +6342,8 @@ namespace MikuPlayerReplacer
             _meshParts.Clear();
             _clothVertexMask = null;
             _hairVisibleMask = null;
+            RestoreCinematicHair();
+            _hairRootCandidates=null;_hairRootMeshData=null;
         }
 
         private void RestoreGameBody()
@@ -6309,7 +6382,7 @@ namespace MikuPlayerReplacer
             // (there is no shipped model to fall back to any more).
             if (_data == null && _modelCatalog.Count > 0)
             {
-                LoadModel(_modelCatalog[0], false);
+                RunCoroutine(SelectParsedModel(_modelCatalog[0],++_selectionGeneration));
                 _built = false;
             }
         }
@@ -6323,6 +6396,17 @@ namespace MikuPlayerReplacer
         {
             return index >= 0 && index < _modelCatalog.Count ? _modelCatalog[index].Label : "";
         }
+
+        internal int CatalogRevision {get{return _catalogRevision;}}
+        internal string ModelFolderAt(int index)
+        {
+            if(index<0||index>=_modelCatalog.Count)return "";
+            string root=Path.GetFullPath(Path.Combine(_modelDir,"Models")).TrimEnd('\\','/');
+            string folder=Path.GetFullPath(_modelCatalog[index].Folder);
+            return folder.Length>root.Length?folder.Substring(root.Length).TrimStart('\\','/').Replace('\\','/'):"";
+        }
+        internal string ModelFileAt(int index)
+        {return index>=0&&index<_modelCatalog.Count?Path.GetFileName(_modelCatalog[index].PmxPath):"";}
 
         internal string ActiveModelId
         {
@@ -6364,6 +6448,7 @@ namespace MikuPlayerReplacer
             get { return _container != null && _container.gameObject.activeInHierarchy; }
         }
 
+        internal ConfigEntry<float> HairRootHideLength {get{return _hairRootHideLength;}}
         internal ConfigEntry<float> FringeSway { get { return _fringeSway; } }
         internal ConfigEntry<float> HeadLook { get { return _headLook; } }
         internal ConfigEntry<float> IdleDelay { get { return _idleDelay; } }
@@ -6387,6 +6472,9 @@ namespace MikuPlayerReplacer
         internal ConfigEntry<float> SkirtClearance { get { return _skirtClearance; } }
         internal ConfigEntry<float> AirGravity { get { return _airGravity; } }
         internal ConfigEntry<float> AirDamping { get { return _airDamping; } }
+        internal ConfigEntry<float> EmissionFill {get{return _emissionFill;}}
+        internal ConfigEntry<bool> EmissionSceneLight {get{return _emissionSceneLight;}}
+        internal ConfigEntry<float> AuthoredEmission {get{return _authoredEmission;}}
         internal ConfigEntry<float> HighlightGlow { get { return _highlightGlow; } }
         internal ConfigEntry<bool> MutePlayerSounds { get { return _mutePlayerSounds; } }
 
@@ -6397,7 +6485,9 @@ namespace MikuPlayerReplacer
 
         internal void ResetPhysicsDefaults()
         {
-            _fringeSway.Value = 0.35f;
+            _fringeSway.Value = 0.15f;
+            _hairRootHideLength.Value=.06f;
+            RefreshHairRootVisibility();
             _hairStiffness.Value = 5f;
             _hairGravity.Value = 0.8f;
             _hairDamping.Value = 10f;
@@ -6419,6 +6509,8 @@ namespace MikuPlayerReplacer
             {
                 _highlightGlow.Value = 1f;
             }
+            if(_authoredEmission!=null)_authoredEmission.Value=1f;
+            if(_emissionFill!=null)_emissionFill.Value=0.1f;
             if (_headLook != null)
             {
                 _headLook.Value = 0.7f;
@@ -6446,6 +6538,7 @@ namespace MikuPlayerReplacer
                 return;
             }
             _configDirty = false;
+            SaveLocalModelSettings();
             if (_hiddenMaterials != null)
             {
                 _hiddenMaterials.Value = SerializeHiddenMaterials();
@@ -6556,6 +6649,7 @@ namespace MikuPlayerReplacer
             }
             ApplyPartVisibility();
             ApplyPreviewVisibility();
+            MarkLocalSettingsDirty(id);
             _configDirty = true;
         }
 
@@ -6570,6 +6664,7 @@ namespace MikuPlayerReplacer
             set.Clear();
             ApplyPartVisibility();
             ApplyPreviewVisibility();
+            MarkLocalSettingsDirty(id);
             _configDirty = true;
         }
 
@@ -6580,7 +6675,6 @@ namespace MikuPlayerReplacer
         /// </summary>
         private void ApplyPartVisibility()
         {
-            _cinematicArmsDirty = true;
             HashSet<string> set;
             if (!_hiddenByModel.TryGetValue(_currentModelId ?? "", out set))
             {
@@ -6769,6 +6863,32 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private Task _localSettingsSave=Task.FromResult(0);
+        private void SaveLocalModelSettings()
+        {
+            if(_localSettingsDirtyModels==null||_localSettingsDirtyModels.Count==0)return;
+            var writes=new List<Action>();
+            foreach(var entry in _modelCatalog)
+            {
+                if(!_localSettingsDirtyModels.Contains(entry.Id))continue;
+                HashSet<string> hidden,glow;
+                bool hasHidden=_hiddenByModel.TryGetValue(entry.Id,out hidden),hasGlow=_glowByModel.TryGetValue(entry.Id,out glow);
+                Dictionary<string,float> levels;_partGlowStrength.TryGetValue(entry.Id,out levels);
+                Dictionary<string,float> lightLevels;_partLightStrength.TryGetValue(entry.Id,out lightLevels);
+                HashSet<string> lightDisabled;_partLightDisabled.TryGetValue(entry.Id,out lightDisabled);
+                float protection;bool hasProtection=_hairProtectionByModel.TryGetValue(entry.Id,out protection);
+                if(!hasHidden&&!hasGlow&&levels==null&&lightLevels==null&&lightDisabled==null&&!hasProtection)continue;
+                string path=entry.PmxPath,id=entry.Id,label=entry.Label;
+                var h=hidden!=null?hidden.ToArray():new string[0];var g=glow!=null?glow.ToArray():new string[0];
+                var strengths=levels!=null?new Dictionary<string,float>(levels,StringComparer.Ordinal):new Dictionary<string,float>();
+                var lightValues=lightLevels!=null?new Dictionary<string,float>(lightLevels,StringComparer.Ordinal):new Dictionary<string,float>();
+                var lightOff=lightDisabled!=null?lightDisabled.ToArray():new string[0];
+                writes.Add(()=>{ModelLocalSettings.SaveWithLighting(path,id,label,h,g,strengths,lightOff,lightValues);if(hasProtection)ModelLocalSettings.SaveHairProtection(path,protection);});
+            }
+            _localSettingsDirtyModels.Clear();
+            _localSettingsSave=_localSettingsSave.ContinueWith(previous=>{foreach(var write in writes)try{write();}catch(Exception error){Logger.LogWarning("Could not save model settings: "+error.Message);}},TaskScheduler.Default);
+        }
+
         private string SerializeGlowParts()
         {
             StringBuilder sb = new StringBuilder();
@@ -6811,6 +6931,35 @@ namespace MikuPlayerReplacer
             return set != null && set.Contains((material ?? "").Trim());
         }
 
+        private void MarkLocalSettingsDirty(string id){if(_localSettingsDirtyModels!=null)_localSettingsDirtyModels.Add(id??"");}
+        internal float PartGlowStrength(string name){return GlowStrengthFor(PartModelId,name);}
+        internal bool IsPartLightEnabled(string name){return LightEnabledFor(PartModelId,name);}
+        private bool LightEnabledFor(string model,string name)
+        {HashSet<string> off;return !_partLightDisabled.TryGetValue(model??"",out off)||!off.Contains(name??"");}
+        internal float PartLightStrength(string name){return LightStrengthFor(PartModelId,name);}
+        private float LightStrengthFor(string model,string name)
+        {Dictionary<string,float> values;float value;return _partLightStrength.TryGetValue(model??"",out values)&&values.TryGetValue(name??"",out value)?value:1f;}
+        internal void SetPartLightEnabled(string name,bool enabled)
+        {
+            string id=PartModelId;HashSet<string> off;if(!_partLightDisabled.TryGetValue(id,out off))_partLightDisabled[id]=off=new HashSet<string>(StringComparer.Ordinal);
+            if(enabled)off.Remove(name??"");else off.Add(name??"");MarkLocalSettingsDirty(id);MarkConfigDirty();
+        }
+        internal void SetPartLightStrength(string name,float strength)
+        {
+            string id=PartModelId;Dictionary<string,float> values;if(!_partLightStrength.TryGetValue(id,out values))_partLightStrength[id]=values=new Dictionary<string,float>(StringComparer.Ordinal);
+            values[name??""]=Mathf.Clamp(strength,0,3);MarkLocalSettingsDirty(id);MarkConfigDirty();
+        }
+        private float GlowStrengthFor(string model,string name)
+        {Dictionary<string,float> levels;float value;return _partGlowStrength!=null&&_partGlowStrength.TryGetValue(model??"",out levels)&&levels.TryGetValue(name??"",out value)?value:1f;}
+        internal void SetPartGlowStrength(string name,float value)
+        {
+            string id=PartModelId;Dictionary<string,float> levels;
+            if(!_partGlowStrength.TryGetValue(id,out levels))_partGlowStrength[id]=levels=new Dictionary<string,float>(StringComparer.Ordinal);
+            levels[name??""]=Mathf.Clamp(value,0,3);MarkLocalSettingsDirty(id);ApplyGlow();_configDirty=true;
+        }
+        private static void ScalePartEmission(Material material,float scale)
+        {if(material.HasProperty("_MMSMaterialGlow"))material.SetFloat("_MMSMaterialGlow",material.GetFloat("_MMSMaterialGlow")*scale);if(material.HasProperty("_EmissionColor")){material.SetColor("_EmissionColor",material.GetColor("_EmissionColor")*scale);if(scale<=0)material.DisableKeyword("_EMISSION");}}
+
         internal void SetPartGlow(string material, bool glow)
         {
             // IsGlowMaterial trims the name it looks up, so store it trimmed too;
@@ -6829,6 +6978,7 @@ namespace MikuPlayerReplacer
                 return;
             }
             ApplyGlow();
+            MarkLocalSettingsDirty(id);
             _configDirty = true;
         }
 
@@ -6880,77 +7030,41 @@ namespace MikuPlayerReplacer
             }
             // This emission is the face's base colour, not a user glow accent.
             if(m.name.StartsWith("Miku_FlatFace_",StringComparison.Ordinal))return;
-            bool glow = IsGlowMaterial(name, modelId);
-            if(m.GetTag("MMS_NativeVRM",false)=="1")
-            {NativeVrmLoader.ApplyGlow(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f);return;}
-            if(m.GetTag("MMS_PmxPBR",false)=="1")
-            {PmxPbrRendering.Glow(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f);return;}
             float fill = _emissionFill != null ? Mathf.Max(0f, _emissionFill.Value) : 0f;
+            bool glow = IsGlowMaterial(name, modelId);
+            float partStrength=GlowStrengthFor(modelId,name);
+            if(m.GetTag("MMS_NativeVRM",false)=="1")
+            {NativeVrmLoader.ApplyGlowWithEmission(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f,_authoredEmission!=null?Mathf.Max(0,_authoredEmission.Value):1f);ScalePartEmission(m,partStrength);if(m.HasProperty("_MMSModelFill"))m.SetFloat("_MMSModelFill",fill);return;}
+            if(m.GetTag("MMS_PmxPBR",false)=="1"||m.GetTag("MMS_PmxSphere",false)=="1")
+            {PmxPbrRendering.GlowWithEmission(m,glow,_highlightGlow!=null?_highlightGlow.Value:0f,_authoredEmission!=null?Mathf.Max(0,_authoredEmission.Value):1f);ScalePartEmission(m,partStrength);if(m.HasProperty("_MMSModelFill"))m.SetFloat("_MMSModelFill",fill);return;}
             float highlight = glow && _highlightGlow != null
-                ? Mathf.Max(0f, _highlightGlow.Value) : 0f;
-            Texture tex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") : null;
-            if(tex==Texture2D.whiteTexture)fill=0f;
-            float strength = fill + highlight;
-            if (m.HasProperty("_GlowStrength"))
-            {
-                // Game suit shader (MarmosetUBER): the glow channel multiplies the
-                // _Illum texture by _GlowStrength, so pointing _Illum at the albedo
-                // keeps each part glowing in its own painted colour.
-                if (tex != null && strength > 0f)
-                {
-                    if (m.HasProperty("_EnableGlow"))
-                    {
-                        m.SetFloat("_EnableGlow", 1f);
-                    }
-                    if (m.HasProperty("_Illum"))
-                    {
-                        m.SetTexture("_Illum", tex);
-                    }
-                    if (m.HasProperty("_GlowColor"))
-                    {
-                        m.SetColor("_GlowColor", Color.white);
-                    }
-                    m.SetFloat("_GlowStrength", strength);
-                    if (m.HasProperty("_GlowStrengthNight"))
-                    {
-                        m.SetFloat("_GlowStrengthNight", strength);
-                    }
-                    if (m.HasProperty("_GlowUVfromVC"))
-                    {
-                        m.SetFloat("_GlowUVfromVC", 0f);
-                    }
-                    m.EnableKeyword("MARMO_EMISSION");
-                }
-                else
-                {
-                    m.SetFloat("_GlowStrength", 0f);
-                    if (m.HasProperty("_GlowStrengthNight"))
-                    {
-                        m.SetFloat("_GlowStrengthNight", 0f);
-                    }
-                    m.DisableKeyword("MARMO_EMISSION");
-                }
-                return;
-            }
-            // Standard shader fallback: emission map x colour.
-            if (m.HasProperty("_EmissionColor"))
-            {
-                if (tex != null && strength > 0f)
-                {
-                    if (m.HasProperty("_EmissionMap"))
-                    {
-                        m.SetTexture("_EmissionMap", tex);
-                    }
-                    m.SetColor("_EmissionColor", new Color(strength, strength, strength));
-                    m.EnableKeyword("_EMISSION");
-                }
-                else
-                {
-                    m.SetColor("_EmissionColor", Color.black);
-                    m.DisableKeyword("_EMISSION");
-                }
-            }
+                ? Mathf.Max(0f, _highlightGlow.Value)*partStrength : 0f;
+            ApplyModelFill(m,fill,highlight);
         }
+
+        private Color MaterialGlowLightColor(Material material)
+        {
+            if(!material.HasProperty("_MMSMaterialGlow"))return Color.black;
+            int index=_materials!=null?_materials.IndexOf(material):-1;if(index<0||_data==null||index>=_data.Materials.Count)return Color.black;
+            string name=_data.Materials[index].Name;HashSet<string> hidden;if(!LightEnabledFor(_currentModelId,name)||(_hiddenByModel.TryGetValue(_currentModelId??"",out hidden)&&hidden.Contains(name)))return Color.black;
+            return (material.HasProperty("_Color")?material.color:Color.white)*Mathf.Max(0,material.GetFloat("_MMSMaterialGlow"))*LightStrengthFor(_currentModelId,name);
+        }
+        private Color EmissionLightColor(Material material)
+        {
+            int index=_materials!=null?_materials.IndexOf(material):-1;
+            if(index<0||_data==null||index>=_data.Materials.Count)return Color.black;
+            string name=_data.Materials[index].Name;HashSet<string> hidden;
+            if(!LightEnabledFor(_currentModelId,name))return Color.black;
+            float lightStrength=LightStrengthFor(_currentModelId,name);
+            if(_hiddenByModel.TryGetValue(_currentModelId??"",out hidden)&&hidden.Contains(name))return Color.black;
+            if(material.GetTag("MMS_NativeVRM",false)=="1"||material.GetTag("MMS_PmxPBR",false)=="1"||material.GetTag("MMS_PmxSphere",false)=="1")
+                return material.HasProperty("_EmissionColor")?material.GetColor("_EmissionColor")*lightStrength:Color.black;
+            return IsGlowMaterial(name,_currentModelId)?(material.HasProperty("_Color")?material.color:Color.white)*Mathf.Max(0,_highlightGlow.Value)*GlowStrengthFor(_currentModelId,name)*lightStrength:Color.black;
+        }
+
+        internal static void ApplyModelFill(Material m,float fill,float highlight)
+        {ModelEmission.Apply(m,fill,highlight);}
+
 
         private void MigrateAirSettle()
         {
@@ -7039,14 +7153,14 @@ namespace MikuPlayerReplacer
 
             Transform t = standalone ? _previewRoot : _container;
             Vector3 up = t.up;
-            if (up.sqrMagnitude < 0.0001f)
+            if (MmsVector.SqrMagnitude(up) < 0.0001f)
             {
                 up = Vector3.up;
             }
             up.Normalize();
 
             Vector3 forward = t.forward;
-            if (forward.sqrMagnitude < 0.0001f)
+            if (MmsVector.SqrMagnitude(forward) < 0.0001f)
             {
                 forward = Vector3.forward;
             }
@@ -7056,17 +7170,17 @@ namespace MikuPlayerReplacer
             // around the model, which keeps the preview independent of the world
             // character's transform.
             Quaternion yawRot = Quaternion.AngleAxis(orbitYaw, up);
-            Vector3 dir = yawRot * forward;
+            Vector3 dir = MmsRotation.Mul(yawRot ,forward);
             if (Mathf.Abs(orbitPitch) > 0.01f)
             {
                 // The base camera looks back along -forward, so its right axis is
                 // the cross of the view direction and up. Rotating the camera
                 // position about the negative axis raises it for a positive pitch.
-                Vector3 rightAxis = yawRot * Vector3.Cross(-forward, up);
-                dir = Quaternion.AngleAxis(-orbitPitch, rightAxis) * dir;
+                Vector3 rightAxis = MmsRotation.Mul(yawRot ,MmsVector.Cross(-forward, up));
+                dir = MmsRotation.Mul(Quaternion.AngleAxis(-orbitPitch, rightAxis) ,dir);
             }
 
-            float radius = Mathf.Max(bounds.extents.magnitude, 0.05f);
+            float radius = Mathf.Max(MmsVector.Magnitude(bounds.extents), 0.05f);
             float tanV = Mathf.Tan(cam.fieldOfView * 0.5f * MmsMath.Deg2Rad);
             float dist;
             if (standalone)
@@ -7078,8 +7192,8 @@ namespace MikuPlayerReplacer
                 // horizontal limits are honoured, so wide models still fit.
                 float aspect = cam.aspect > 0.01f ? cam.aspect : 1f;
                 Quaternion fitRot = Quaternion.LookRotation(-dir, up);
-                Vector3 rightAxis = fitRot * Vector3.right;
-                Vector3 upAxis = fitRot * Vector3.up;
+                Vector3 rightAxis = MmsRotation.Mul(fitRot ,Vector3.right);
+                Vector3 upAxis = MmsRotation.Mul(fitRot ,Vector3.up);
                 Vector3 ext = bounds.extents;
                 dist = 0f;
                 for (int sx = -1; sx <= 1; sx += 2)
@@ -7088,11 +7202,11 @@ namespace MikuPlayerReplacer
                     {
                         for (int sz = -1; sz <= 1; sz += 2)
                         {
-                            Vector3 corner = new Vector3(ext.x * sx,
+                            Vector3 corner = MmsVector.Create(ext.x * sx,
                                 ext.y * sy, ext.z * sz);
-                            float toward = Vector3.Dot(corner, dir);
-                            float x = Mathf.Abs(Vector3.Dot(corner, rightAxis));
-                            float y = Mathf.Abs(Vector3.Dot(corner, upAxis));
+                            float toward = MmsVector.Dot(corner, dir);
+                            float x = Mathf.Abs(MmsVector.Dot(corner, rightAxis));
+                            float y = Mathf.Abs(MmsVector.Dot(corner, upAxis));
                             float need = toward + Mathf.Max(y / tanV,
                                 x / (tanV * aspect));
                             if (need > dist)
@@ -7117,18 +7231,18 @@ namespace MikuPlayerReplacer
                 * Mathf.Clamp(zoom, 0.3f, 3f);
 
             Vector3 target = bounds.center;
-            Vector3 camPos = target + dir * dist;
-            Quaternion camRot = Quaternion.LookRotation(target - camPos, up);
+            Vector3 camPos = MmsVector.Add(target ,MmsVector.Mul(dir ,dist));
+            Quaternion camRot = Quaternion.LookRotation(MmsVector.Sub(target ,camPos), up);
 
             // Pan slides the framed point across the view plane; the scale is tied
             // to the distance so it feels the same zoomed in or out.
             if (Mathf.Abs(panX) > 0.01f || Mathf.Abs(panY) > 0.01f)
             {
                 float k = dist * 0.0016f;
-                Vector3 shift = camRot * new Vector3(-panX, -panY, 0f) * k;
+                Vector3 shift = MmsVector.Mul(MmsRotation.Mul(camRot ,MmsVector.Create(-panX, -panY, 0f) ) ,k);
                 target += shift;
                 camPos += shift;
-                camRot = Quaternion.LookRotation(target - camPos, up);
+                camRot = Quaternion.LookRotation(MmsVector.Sub(target ,camPos), up);
             }
 
             cam.transform.position = camPos;
@@ -7146,8 +7260,8 @@ namespace MikuPlayerReplacer
                 // (see PdaModelTab.EnsureRig), so the doll on the Default layer
                 // stays lit while the rest of that layer, ten kilometres away,
                 // stays out of its range.
-                fill.transform.position = camPos
-                    + camRot * new Vector3(1.2f, 1.6f, 0.6f);
+                fill.transform.position = MmsVector.Add(camPos
+,MmsRotation.Mul(camRot ,MmsVector.Create(1.2f, 1.6f, 0.6f)));
 #else
                 // Key light from over the camera's shoulder so the face is never
                 // lost in its own shadow.
@@ -7442,6 +7556,9 @@ namespace MikuPlayerReplacer
 
         public void Tick()
         {
+            ObserveBodyWater();
+            UpdateVrCinematicOptions();
+            CheckVrViewSwitch();
             if (!_loggedUpdate)
             {
                 _loggedUpdate = true;
@@ -7511,6 +7628,7 @@ namespace MikuPlayerReplacer
             }
 
             UpdatePendingPreview();
+            if(_buildTask!=null&&!_buildTask.IsCompleted)return;
 
             // Idle / cinematic state, seaglide thrust and the head-follow fade.
             // Runs before the facing update so both agree about the pose.
@@ -7536,6 +7654,14 @@ namespace MikuPlayerReplacer
                     + " data=" + (_data != null) + " player=" + hasPlayer);
             }
 
+            if(_startupPmxTask!=null)
+            {
+                if(!_startupPmxTask.IsCompleted||Player.main==null)return;
+                var task=_startupPmxTask;var entry=_startupPmxEntry;_startupPmxTask=null;_startupPmxEntry=null;
+                if(task.IsFaulted)Logger.LogError("Startup model parse failed: "+task.Exception);
+                else if(_data==null&&FindActiveModel()!=null&&FindActiveModel().Id==entry.Id)
+                {_modelCache[entry.PmxPath]=task.Result;RunCoroutine(SelectParsedModel(entry,++_selectionGeneration));}
+            }
             if(UpdateNativePlayerLoad())return;
             if (_data == null)
             {
@@ -7601,10 +7727,45 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private ModelData _constructionData;
+        private Task _buildTask;
+        private int _buildTicket;
+        private long _buildSliceStart;
+        private async Task YieldBuild(int ticket,Transform view,bool force=false)
+        {
+            if(ticket!=_buildTicket||view==null||!MasterEnabled)throw new OperationCanceledException();
+            long now=System.Diagnostics.Stopwatch.GetTimestamp();
+            if(force || (now-_buildSliceStart)*1000.0/System.Diagnostics.Stopwatch.Frequency>=1.5)
+            {
+                await new VRMShaders.RuntimeOnlyAwaitCaller().NextFrame();
+                if(ticket!=_buildTicket||view==null||!MasterEnabled)throw new OperationCanceledException();
+                _buildSliceStart=System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+        }
         private void TryBuild(Transform pv)
+        {if(_buildTask==null||_buildTask.IsCompleted)_buildTask=TryBuildAsync(pv,++_buildTicket);}
+
+        private async Task RestoreConstructionDataAsync(int ticket,Transform pv)
+        {
+            // Scene reloads and retries must not rebind the modified runtime
+            // weights, which already refer to generated tail bones.
+            if(ReferenceEquals(_constructionData,_data))
+            {
+                var entry=_modelCatalog.Find(item=>item.Id==_currentModelId);ModelData pristine;
+                if(entry==null||!_modelCache.TryGetValue(entry.PmxPath,out pristine)||!NativeCacheAlive(pristine))throw new InvalidOperationException("Pristine model unavailable for rebuild");
+                var original=_data;var fresh=await MmsWorker.Run(()=>CloneModel(pristine));
+                if(ticket!=_buildTicket||pv==null||!ReferenceEquals(_data,original))throw new OperationCanceledException();
+                _data=fresh;_constructionData=null;
+                Logger.LogInfo("Rebuild restored pristine model arrays: "+_currentModelId);
+            }
+
+        }
+
+        private async Task TryBuildAsync(Transform pv,int ticket)
         {
             try
             {
+                await RestoreConstructionDataAsync(ticket,pv);
                 if (!_loggedTry)
                 {
                     _loggedTry = true;
@@ -7640,6 +7801,7 @@ namespace MikuPlayerReplacer
                 }
                 _missingLogged = false;
 
+                ReleaseWaterDrops();
                 if (_container != null)
                 {
                     Destroy(_container.gameObject);
@@ -7656,7 +7818,7 @@ namespace MikuPlayerReplacer
 
                 System.Diagnostics.Stopwatch buildWatch =
                     System.Diagnostics.Stopwatch.StartNew();
-                EnsureMaterials(sources);
+                await EnsureMaterialsAsync(sources,ticket,pv);
                 if (_materials == null)
                 {
                     return;
@@ -7669,15 +7831,20 @@ namespace MikuPlayerReplacer
                 ApplyGlow();
                 long materialMs = buildWatch.ElapsedMilliseconds;
 
-                BuildModel(pv, male, sources);
+                await BuildModelAsync(pv,male,sources,ticket);
                 _built = true;
+                _wetnessPreparationFailed = false;
+                BeginWaterPreparation();
+                ReleaseSwitchVisual();
                 _nextTry = 0f;
                 Logger.LogInfo("Miku player model attached (" + materialMs
                     + " ms materials, " + buildWatch.ElapsedMilliseconds
                     + " ms total).");
             }
+            catch (OperationCanceledException){return;}
             catch (Exception e)
             {
+                if(ticket!=_buildTicket)return;
                 Logger.LogError("Failed to build the Miku player model: " + e);
                 if (_container != null)
                 {
@@ -7777,7 +7944,7 @@ namespace MikuPlayerReplacer
                     sb.Bone = bt;
                     sb.SmrTransform = r.transform;
                     sb.RestLocalRot = inv.rotation;
-                    sb.RestLocalPos = new Vector3(inv.m03, inv.m13, inv.m23);
+                    sb.RestLocalPos = MmsVector.Create(inv.m03, inv.m13, inv.m23);
                     map.Bones[name] = sb;
                 }
             }
@@ -7855,7 +8022,7 @@ namespace MikuPlayerReplacer
             SourceBone sb = new SourceBone();
             sb.Bone = aim;
             sb.SmrTransform = clav.SmrTransform;
-            sb.RestLocalRot = clav.RestLocalRot * AimBoneRestLocalRot;
+            sb.RestLocalRot = MmsRotation.Mul(clav.RestLocalRot ,AimBoneRestLocalRot);
             // RestLocalPos is only read for the shoulder/elbow arm-pose bake.
             sb.RestLocalPos = clav.RestLocalPos;
             map.Bones[aimName] = sb;
@@ -7975,7 +8142,7 @@ namespace MikuPlayerReplacer
             return data.NativeMaterial!=null && material!=null && material.shader==data.NativeMaterial.shader;
         }
 
-        private void EnsureMaterials(SourceMap sources)
+        private async Task EnsureMaterialsAsync(SourceMap sources,int ticket,Transform view)
         {
             CaptureSuitTemplate(sources);
             if (_materials != null)
@@ -8051,6 +8218,16 @@ namespace MikuPlayerReplacer
                 DumpCutoutSamples();
             }
 
+            PrefetchModelTextures(_data,_currentModelId);
+            foreach(var material in _data.Materials)
+            {
+                foreach(string reference in new[]{material.Texture,material.Sphere})
+                {
+                    var paths=TextureCandidates(reference);
+                    while(paths.Exists(path=>TexturePrefetch.IsPending(path)))await YieldBuild(ticket,view,true);
+                    LoadTexture(reference);await YieldBuild(ticket,view);
+                }
+            }
             _blendFlags = GetBlendFlags(_currentModelId ?? "", _data);
             // IsGlowMaterial reads the per-model selection; materials are created
             // once per model, so remember whose materials these are.
@@ -8061,6 +8238,8 @@ namespace MikuPlayerReplacer
 #endif
             for (int i = 0; i < _data.Materials.Count; i++)
             {
+                await BackgroundImage.WarmMaterial(_data.Materials[i],_textures,()=>{if(ticket!=_buildTicket)throw new OperationCanceledException();});
+                await YieldBuild(ticket,view);
                 bool blend = _blendFlags != null && i < _blendFlags.Length && _blendFlags[i];
                 _materials.Add(CreateMaterial(_data.Materials[i], blend,
                     CutoffFor(_materialModelId, i)));
@@ -8337,9 +8516,8 @@ namespace MikuPlayerReplacer
                 return cached;
             }
             bool[] blend = ClassifyTranslucentMaterials();
-            // The PMX diffuse alpha is the one translucency switch MMD has: 0.4
-            // draws at 40%. Texture alpha never turns a material translucent here
-            // - see ClassifyTranslucentMaterials.
+            // Explicit PMX diffuse opacity also requests blending: 0.4
+            // draws at 40%. Texture-driven layers are classified separately.
             //
             // Zero is different. MMD models ship optional parts at alpha 0 and
             // show them through a material morph; this mod plays the game's own
@@ -8518,6 +8696,9 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < count; i++)
                 {
                     string file = _data.Materials[i].Texture;
+                    // Painted face/hair shadow layers are alpha compositing,
+                    // including tiny decals and mostly empty gradient atlases.
+                    if(IsSoftOverlay(_data.Materials[i])){blend[i]=true;cutoff[i]=0f;overlays.Add(_data.Materials[i].Name);continue;}
                     if (taken[i] == 0)
                     {
                         // Nothing could be sampled (no texture, or the alpha read
@@ -8580,7 +8761,8 @@ namespace MikuPlayerReplacer
                     // alpha is leftover paint never reaches zero coverage and has
                     // no name like these, so it keeps the solid path.
                     float opaqueFrac = (float)(taken[i] - zero - partial) / taken[i];
-                    bool overlay = !mask && partialFrac >= 0.5f && opaqueFrac <= 0.35f
+                    bool overlay = partialFrac >= .15f && IsAuthoredClothAlphaLayer(_data.Materials[i], _data.Materials)
+                        || !mask && partialFrac >= 0.5f && opaqueFrac <= 0.35f
                         && IsSoftOverlayName(_data.Materials[i].Name);
                     if (overlay)
                     {
@@ -8636,6 +8818,25 @@ namespace MikuPlayerReplacer
         /// shadows, blush. Their sheets carry a tint in the RGB and the opacity
         /// in the alpha channel, so they are only correct when blended.
         /// </summary>
+        internal static bool IsAuthoredClothAlphaLayer(MaterialData material, List<MaterialData> materials)
+        {
+            string name = material.Name;
+            const string suffix = "Alpha";
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(material.Texture) ||
+                !name.StartsWith("Cloth", StringComparison.OrdinalIgnoreCase) ||
+                !name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return false;
+
+            string opaqueName = name.Substring(0, name.Length - suffix.Length);
+            foreach (var candidate in materials)
+                if (string.Equals(candidate.Name, opaqueName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidate.Texture, material.Texture, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        private static bool IsSoftOverlay(MaterialData material)
+        {return material!=null&&(IsSoftOverlayName(material.Name)||IsSoftOverlayName(System.IO.Path.GetFileNameWithoutExtension(material.Texture??"")));}
+
         private static bool IsSoftOverlayName(string name)
         {
             if (string.IsNullOrEmpty(name))
@@ -8643,7 +8844,7 @@ namespace MikuPlayerReplacer
                 return false;
             }
             string lower = name.ToLowerInvariant();
-            return lower.Contains("shadow") || name.Contains("影")
+            return lower.Contains("shadow") || name.Contains("影") || lower.Contains("eyeblend")
                 || lower.Contains("cheek") || name.Contains("チーク")
                 || lower.Contains("blush") || name.Contains("頬")
                 || name.Contains("腮红") || name.Contains("脸颊");
@@ -8905,7 +9106,7 @@ namespace MikuPlayerReplacer
                 }
                 if (m.HasProperty("_ZWrite"))
                 {
-                    m.SetFloat("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlayName(md.Name) ? 1f : 0f);
+                    m.SetFloat("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlay(md) ? 1f : 0f);
                 }
                 m.DisableKeyword("MARMO_ALPHA_CLIP");
                 // The blend factors alone are not enough: MarmosetUBER only writes the
@@ -9085,6 +9286,9 @@ namespace MikuPlayerReplacer
         {
             if(_flatFaceLoadAttempted)return _flatFaceShader;
             _flatFaceLoadAttempted=true;
+#if !ANDROID_PORT
+            // The embedded face shader bundle is built for the Windows player and
+            // cannot be loaded on Android, so the model keeps its lit material.
             try
             {
                 using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("MMS.FlatFaceBundle"))
@@ -9107,20 +9311,229 @@ namespace MikuPlayerReplacer
                 }
             }
             catch(Exception error){Logger.LogError("Face shader load: "+error.Message);}
+#endif
             return _flatFaceShader;
         }
+
+#if !ANDROID_PORT
+        private ConfigEntry<bool> _characterShading;
+        private ConfigEntry<bool> _characterToon;
+        private DayNightCycle _characterLightCycle;
+        private DayNightLight _characterSun;
+        private CharacterSelfShadow _characterSelfShadow;
+        private static readonly int CharacterLightDirection = Shader.PropertyToID("_MMSCharacterLightDirection");
+        private static readonly int CharacterHeadUp = Shader.PropertyToID("_MMSCharacterHeadUp");
+        private static readonly int CharacterHeadForward = Shader.PropertyToID("_MMSCharacterHeadForward");
+        private static readonly int CharacterHeadRight = Shader.PropertyToID("_MMSCharacterHeadRight");
+        private static readonly int CharacterHeadPosition = Shader.PropertyToID("_MMSCharacterHeadPosition");
+        private static readonly int CharacterToonExposure = Shader.PropertyToID("_MMSCharacterToonExposure");
+
+        private void ReleaseCharacterSelfShadow()
+        {
+            if (_characterSelfShadow == null) return;
+            _characterSelfShadow.Release();
+            _characterSelfShadow = null;
+            Shader.SetGlobalVector(CharacterHeadUp, Vector4.zero);
+        }
+
+        private Vector3 UpdateCharacterLightDirection()
+        {
+            var cycle = DayNightCycle.main;
+            if (_characterLightCycle != cycle)
+            {
+                _characterLightCycle = cycle;
+                _characterSun = cycle != null ? cycle.GetComponentInChildren<DayNightLight>() : null;
+            }
+            Vector3 direction = _characterSun != null ? -_characterSun.transform.forward : Vector3.zero;
+            if (direction.y <= 0.15f) direction = new Vector3(0.31f, 0.88f, -0.36f).normalized;
+            Shader.SetGlobalVector(CharacterLightDirection, new Vector4(direction.x, direction.y, direction.z, 1));
+            if (CharacterRenderExperiment == 2)
+            {
+                var player = Player.main;
+                float daylight = cycle != null ? Mathf.Clamp01(cycle.GetLightScalar()) : 0.8f;
+                float exposure = Mathf.Lerp(0.30f, 1.0f, daylight);
+                if (player != null && player.IsUnderwater())
+                    exposure *= Mathf.Lerp(0.43f, 0.76f, Mathf.Clamp01((player.transform.position.y + 65f) / 65f));
+                else if (player != null && player.IsInside())
+                    exposure = Mathf.Clamp(exposure, 0.48f, 0.70f);
+                Shader.SetGlobalVector(CharacterToonExposure, new Vector4(exposure, 0, 0, 1));
+            }
+            if (_headBone == null)
+            {
+                Shader.SetGlobalVector(CharacterHeadUp, Vector4.zero);
+                return direction;
+            }
+            Vector3 up = _headBone.up;
+            Shader.SetGlobalVector(CharacterHeadUp, new Vector4(up.x, up.y, up.z, 1));
+            Shader.SetGlobalVector(CharacterHeadForward, _headBone.forward);
+            Shader.SetGlobalVector(CharacterHeadRight, _headBone.right);
+            Shader.SetGlobalVector(CharacterHeadPosition, _headBone.position);
+            return direction;
+        }
+        internal int CharacterRenderExperiment
+        {
+            get => _characterToon != null && _characterToon.Value ? 2 : _characterShading != null && _characterShading.Value ? 1 : 0;
+            set
+            {
+                if (_characterShading == null || _characterToon == null || value < 0 || value > 2 ||
+                    value == CharacterRenderExperiment) return;
+                _characterShading.Value = value == 1;
+                _characterToon.Value = value == 2;
+                MarkConfigDirty();
+                SaveConfigIfDirty();
+                RebuildModel();
+            }
+        }
+
+        private Material SetCharacterLighting(Material material, MaterialData data, bool enabled)
+        {
+            if (!enabled || material == null || !material.HasProperty("_MMSCharacterSurface")) return material;
+            string name = data.Name ?? "";
+            string texture = Path.GetFileNameWithoutExtension(data.Texture ?? "");
+            bool toon = CharacterRenderExperiment == 2;
+            int surface = CharacterRenderSurface(data, name, texture, toon);
+            material.SetFloat("_MMSCharacterSurface", surface);
+            if (material.HasProperty("_MMSCharacterToon"))
+                material.SetFloat("_MMSCharacterToon", toon ? 1 : 0);
+            if (surface > 0 && (texture.StartsWith("T_actor_", StringComparison.OrdinalIgnoreCase) ||
+                (toon && texture.StartsWith("T_wpn_", StringComparison.OrdinalIgnoreCase))))
+                BindCharacterShadingMaps(material, data, name, surface);
+            if (surface == 1) BindCharacterClothMap(material, data, texture);
+            return material;
+        }
+
+        private static int CharacterRenderSurface(MaterialData data, string name, string texture, bool toon)
+        {
+            if (IsSoftOverlay(data)) return 0;
+            if (CharacterMaterialMatches(name, texture, @"eye|iris|pupil|瞳|虹彩|眼白|目玉|^目(?:白|HL)?$")) return 4;
+            if (toon && (data.FlatFace || CharacterMaterialMatches(name, "", @"^面$|face|脸|臉|颜|顔"))) return 6;
+            if (toon && (texture.StartsWith("T_wpn_", StringComparison.OrdinalIgnoreCase) ||
+                CharacterMaterialMatches(name, texture, @"(?:^|[_ -])(?:metal|weapon|armor|armour|accessories|accessory|hardware|jewelry|jewellery|buckles?|zippers?|horns?)(?:$|[_ -])|五金|金属|金屬|饰品|飾品|武器|铠甲|鎧甲"))) return 7;
+            if (LongHairGeometry.IsHairMaterialName(name) || LongHairGeometry.IsHairMaterialName(texture)) return 3;
+            if (data.FlatFace || CharacterMaterialMatches(name, texture, @"face|skin|脸|臉|颜|顔|肌")) return 2;
+            if (CharacterMaterialMatches(name, texture, @"fur|plush|绒|絨|毛皮|ファー")) return 5;
+            return 1;
+        }
+
+        private void BindCharacterShadingMaps(Material material, MaterialData data, string name, int surface)
+        {
+            string source = TexturePaths.Normalize(data.Texture);
+            string stem = source.Substring(0, source.Length - Path.GetExtension(source).Length);
+            if (!stem.EndsWith("_D", StringComparison.OrdinalIgnoreCase)) return;
+            stem = stem.Substring(0, stem.Length - 2);
+            bool face = surface == 6 || (surface == 2 && CharacterMaterialMatches(name, "", @"^面$|face|脸|臉|颜|顔"));
+            string diffuseRamp = face ? "face_01" : surface == 2 ? "body_01" :
+                surface == 3 ? "hair_01" : surface == 1 ? "cloth_04" : null;
+            var maps = Vector4.zero;
+            if (diffuseRamp != null)
+                maps.x = BindCharacterMap(material, "_MMSCharacterRamp", false,
+                    stem + "_RD", "T_actor_common_" + diffuseRamp + "_RD") ? 1 : 0;
+            if (face)
+                maps.y = BindCharacterMap(material, "_MMSCharacterSDF", true,
+                    stem + "_SDF", "T_actor_common_female_face_01_SDF") ? 1 : 0;
+            if (surface == 3)
+            {
+                maps.z = BindCharacterMap(material, "_MMSCharacterHairMask", true, stem + "_P") ? 1 : 0;
+                maps.w = BindCharacterMap(material, "_MMSCharacterHairNoise", true,
+                    stem + "_ST", "T_actor_common_hairst_01_ST") ? 1 : 0;
+            }
+            if (surface == 1 || surface == 3 || surface == 7)
+                material.SetFloat("_MMSCharacterSpecularRampOn",
+                    BindCharacterMap(material, "_MMSCharacterSpecularRamp", false, stem + "_RS") ? 1 : 0);
+            if (surface == 1 || surface == 7)
+            {
+                var emission = Vector4.zero;
+                if (!material.IsKeywordEnabled("_EMISSION"))
+                    emission.x = BindCharacterMap(material, "_MMSCharacterEmission", false, stem + "_E") ? 1 : 0;
+                emission.y = BindCharacterMap(material, "_MMSCharacterEdge", true, stem + "_MMS_edge") ? 1 : 0;
+                material.SetVector("_MMSCharacterEmissionFlags", emission);
+            }
+            material.SetVector("_MMSCharacterMaps", maps);
+        }
+
+        private bool BindCharacterMap(Material material, string property, bool linear, params string[] names)
+        {
+            foreach (string name in names)
+            {
+                var candidates = TextureCandidates(name);
+                if (candidates.Count != 1) continue;
+                try
+                {
+                    material.SetTexture(property, LoadPbrMap(candidates[0], linear));
+                    if (_verbose != null && _verbose.Value)
+                        Logger.LogInfo("Experimental character map " + property + ": " + Path.GetFileName(candidates[0]));
+                    return true;
+                }
+                catch (Exception error) { Logger.LogWarning("Experimental character map skipped: " + error.Message); }
+            }
+            return false;
+        }
+
+        private void BindCharacterClothMap(Material material, MaterialData data, string texture)
+        {
+            // The ZMD cloth shader binds matching T_actor_<...>_cloth_<...>_P
+            // files as metallic R, AO B and roughness A. Keep explicit PMX maps.
+            if (material.IsKeywordEnabled("_METALLICGLOSSMAP")
+                || !System.Text.RegularExpressions.Regex.IsMatch(texture, @"^T_actor_.+_cloth_\d+_D$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return;
+            string source = TexturePaths.Normalize(data.Texture);
+            string extension = Path.GetExtension(source);
+            string companion = source.Substring(0, source.Length - extension.Length - 1) + "P" + extension;
+            var candidates = TextureCandidates(companion);
+            if (candidates.Count != 1) return;
+            string path = candidates[0];
+            string key = "zmd-cloth|" + path;
+            try
+            {
+                if (!_textures.TryGetValue(key, out var packed) || packed == null)
+                {
+                    packed = PmxPbrRendering.Pack(new PmxPbrData { Packed = path, Layout = "ZMD_P" },
+                        NativeVrmLoader.GetShader("Hidden/MMS/PmxMaps"), (file, linear) => LoadPbrMap(file, linear));
+                    _textures[key] = packed;
+                    Logger.LogInfo("Experimental character cloth map: " + Path.GetFileName(path));
+                }
+                material.SetTexture("_MetallicGlossMap", packed);
+                material.SetFloat("_GlossMapScale", 1);
+                material.EnableKeyword("_METALLICGLOSSMAP");
+                material.SetTexture("_OcclusionMap", packed);
+                material.SetFloat("_OcclusionStrength", 1);
+            }
+            catch (Exception error)
+            {
+                Logger.LogWarning("Experimental cloth map skipped: " + error.Message);
+            }
+        }
+
+        private static bool CharacterMaterialMatches(string name, string texture, string pattern)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(name, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                || System.Text.RegularExpressions.Regex.IsMatch(texture, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+#endif
 
         private Material CreateMaterial(MaterialData md, bool blend, float cutoff)
         {
             if(md.AuthoredHiddenHead)
             {
+#if ANDROID_PORT
+                // MMS/NativePBR is not in the mobile player; a clear-tinted
+                // built-in transparent shader keeps the hidden layer invisible.
+                Shader hiddenShader=Shader.Find("Sprites/Default")??Shader.Find("Unlit/Transparent Cutout")??Shader.Find("Standard");
+                var invisible=new Material(hiddenShader);
+                invisible.name="Miku_AuthoredHidden_"+md.Name;invisible.mainTexture=Texture2D.whiteTexture;
+                invisible.SetColor("_Color",Color.clear);invisible.renderQueue=3000;
+                return invisible;
+#else
                 var invisible=new Material(NativeVrmLoader.GetShader("MMS/NativePBR"));
                 invisible.name="Miku_AuthoredHidden_"+md.Name;invisible.SetColor("_Color",Color.clear);
                 invisible.SetFloat("_Mode",3);invisible.SetInt("_SrcBlend",(int)BlendMode.SrcAlpha);
                 invisible.SetInt("_DstBlend",(int)BlendMode.OneMinusSrcAlpha);invisible.SetInt("_ZWrite",0);
                 invisible.EnableKeyword("_ALPHABLEND_ON");invisible.SetOverrideTag("RenderType","Transparent");invisible.renderQueue=3000;
                 return invisible;
+#endif
             }
+#if !ANDROID_PORT
+            bool stylized = CharacterRenderExperiment != 0 && _imported && _data != null && !_data.VrmSource;
             if(md.NativeMaterial!=null)
             {
                 var native=new Material(md.NativeMaterial);
@@ -9129,6 +9542,8 @@ namespace MikuPlayerReplacer
                 NativeVrmLoader.RegisterMaterial(native,md.NativeMaterial);
                 return native;
             }
+            if(blend&&IsSoftOverlay(md))
+                return PmxPbrRendering.CreateDiffuse(md,NativeVrmLoader.GetShader("MMS/NativePBR"),LoadTexture(md.Texture),true,0f);
             if(md.Pbr!=null)
             {
                 var pbrShader=NativeVrmLoader.GetShader("MMS/NativePBR");
@@ -9140,9 +9555,26 @@ namespace MikuPlayerReplacer
                         {_textures[key]=map=PmxPbrRendering.Pack(p,NativeVrmLoader.GetShader("Hidden/MMS/PmxMaps"),(path,linear)=>LoadPbrMap(path,linear));}
                         return map;
                     },blend,cutoff);
+                PmxSphereRendering.Bind(material,md,LoadTexture);
                 Logger.LogInfo("PMX PBR material: "+md.Name+" normal="+(md.Pbr.Normal??"none")+" packed="+(md.Pbr.Packed??"none"));
-                return material;
+                return SetCharacterLighting(material, md, stylized);
             }
+            if(PmxSphereRendering.Supported(md))
+            {
+                var sphere=PmxSphereRendering.Create(md,NativeVrmLoader.GetShader("MMS/NativePBR"),LoadTexture,blend,cutoff);
+                Logger.LogInfo("PMX sphere material: "+md.Name+" mode="+md.SphereMode+" map="+md.Sphere);
+                return SetCharacterLighting(sphere, md, stylized);
+            }
+            // Soft painted overlays retain the game's transparent path. They
+            // are a compositing layer, not an opaque diffuse surface promoted
+            // to PBR when another part of the model has a sphere/PBR map.
+            if(stylized || (!(blend&&IsSoftOverlay(md))&&_data!=null&&_data.NativeVrm==null&&_data.Materials.Exists(definition=>definition.Pbr!=null||PmxSphereRendering.Supported(definition))))
+            {
+                var material=PmxPbrRendering.CreateDiffuse(md,NativeVrmLoader.GetShader("MMS/NativePBR"),LoadTexture(md.Texture),blend,cutoff);
+                Logger.LogInfo("PMX mixed lighting diffuse: "+md.Name);
+                return SetCharacterLighting(material, md, stylized);
+            }
+#endif
             if(md.FlatFace)
             {
                 Shader flat=LoadFlatFaceShader();
@@ -9304,7 +9736,7 @@ namespace MikuPlayerReplacer
                     m.SetOverrideTag("RenderType", "Transparent");
                     m.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
                     m.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
-                    m.SetInt("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlayName(md.Name) ? 1 : 0);
+                    m.SetInt("_ZWrite", _imported && _data != null && !_data.VrmSource && md.Alpha >= .5f && !IsSoftOverlay(md) ? 1 : 0);
                     m.DisableKeyword("_ALPHATEST_ON");
                     m.EnableKeyword("_ALPHABLEND_ON");
                     m.DisableKeyword("_ALPHAPREMULTIPLY_ON");
@@ -9380,7 +9812,7 @@ namespace MikuPlayerReplacer
                         continue;
                     }
                     applied[vi] = true;
-                    verts[vi] += md.Normals[vi] * offset;
+                    verts[vi] += MmsVector.Mul(md.Normals[vi] ,offset);
                 }
             }
             return verts ?? md.Vertices;
@@ -9400,6 +9832,17 @@ namespace MikuPlayerReplacer
         private bool IsHairMaterialName(string name)
         {
             return LongHairGeometry.IsHairMaterialName(name);
+        }
+
+        private static bool IsHairBunName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string lower = name.ToLowerInvariant();
+            return lower.Contains("bun") || lower.Contains("お団子")
+                || lower.Contains("団子") || lower.Contains("髷")
+                || lower.Contains("髪") || lower.Contains("发髻")
+                || lower.Contains("髮髻") || lower.Contains("丸子")
+                || lower.Contains("团子");
         }
 
         private static int BoneIndexOr(Dictionary<string, int> lookup, string name)
@@ -9603,8 +10046,8 @@ namespace MikuPlayerReplacer
                 }
                 Vector3 a = _armature.InverseTransformPoint(bones[elbowIndex].position);
                 Vector3 wrist = _armature.InverseTransformPoint(bones[handIndex].position);
-                Vector3 axis = wrist - a;
-                float length = axis.magnitude;
+                Vector3 axis = MmsVector.Sub(wrist ,a);
+                float length = MmsVector.Magnitude(axis);
                 if (length < 1e-4f)
                 {
                     continue;
@@ -9623,8 +10066,8 @@ namespace MikuPlayerReplacer
                     {
                         continue;
                     }
-                    Vector3 rel = md.Vertices[v] - a;
-                    float along = Vector3.Dot(rel, axis);
+                    Vector3 rel = MmsVector.Sub(md.Vertices[v] ,a);
+                    float along = MmsVector.Dot(rel, axis);
                     float t = along / length;
                     // The bell flares out past the wrist bone, so everything up to the
                     // cuff mouth is processed; the bin index clamps to the last slice.
@@ -9632,7 +10075,7 @@ namespace MikuPlayerReplacer
                     {
                         continue;
                     }
-                    float r = (rel - axis * along).magnitude;
+                    float r = MmsVector.Magnitude((MmsVector.Sub(rel ,MmsVector.Mul(axis ,along))));
                     if (r > MaxRadius)
                     {
                         continue;
@@ -9705,8 +10148,8 @@ namespace MikuPlayerReplacer
                     {
                         continue;
                     }
-                    Vector3 rel = md.Vertices[v] - a;
-                    float along = Vector3.Dot(rel, axis);
+                    Vector3 rel = MmsVector.Sub(md.Vertices[v] ,a);
+                    float along = MmsVector.Dot(rel, axis);
                     float t = along / length;
                     // The bell flares out past the wrist bone, so everything up to the
                     // cuff mouth is processed; the bin index clamps to the last slice.
@@ -9714,8 +10157,8 @@ namespace MikuPlayerReplacer
                     {
                         continue;
                     }
-                    Vector3 radial = rel - axis * along;
-                    if (radial.magnitude > MaxRadius)
+                    Vector3 radial = MmsVector.Sub(rel ,MmsVector.Mul(axis ,along));
+                    if (MmsVector.Magnitude(radial) > MaxRadius)
                     {
                         continue;
                     }
@@ -9725,7 +10168,7 @@ namespace MikuPlayerReplacer
                     int b1 = Mathf.Clamp(b0 + 1, 0, Bins - 1);
                     float s = Mathf.Lerp(scale[b0], scale[b1], Mathf.Clamp01(pos - b0));
 
-                    md.Vertices[v] = a + axis * Mathf.Min(along, EndT * length) + radial * s;
+                    md.Vertices[v] = MmsVector.Add(MmsVector.Add(a ,MmsVector.Mul(axis ,Mathf.Min(along, EndT * length) ) ) ,MmsVector.Mul(radial ,s));
                     moved++;
                 }
                 if (moved > 0)
@@ -9781,23 +10224,23 @@ namespace MikuPlayerReplacer
                 double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
                 for (int i = 0; i < pts.Count; i++)
                 {
-                    Vector3 d = pts[i] - mean;
+                    Vector3 d = MmsVector.Sub(pts[i] ,mean);
                     c00 += d.x * d.x; c01 += d.x * d.y; c02 += d.x * d.z;
                     c11 += d.y * d.y; c12 += d.y * d.z; c22 += d.z * d.z;
                 }
 
-                Vector3 axis = new Vector3(1f, 0f, 0f);
+                Vector3 axis = MmsVector.Create(1f, 0f, 0f);
                 for (int it = 0; it < 80; it++)
                 {
-                    Vector3 next = new Vector3(
+                    Vector3 next = MmsVector.Create(
                         (float)(c00 * axis.x + c01 * axis.y + c02 * axis.z),
                         (float)(c01 * axis.x + c11 * axis.y + c12 * axis.z),
                         (float)(c02 * axis.x + c12 * axis.y + c22 * axis.z));
-                    if (next.sqrMagnitude < 1e-12f)
+                    if (MmsVector.SqrMagnitude(next) < 1e-12f)
                     {
                         break;
                     }
-                    axis = next.normalized;
+                    axis = MmsVector.Normalize(next);
                 }
                 if (axis.y < 0f)
                 {
@@ -9824,29 +10267,29 @@ namespace MikuPlayerReplacer
                 return false;
             }
 
-            Vector3 centroid = (md.Vertices[a] + md.Vertices[b] + md.Vertices[c]) / 3f;
+            Vector3 centroid = MmsVector.Div((MmsVector.Add(MmsVector.Add(md.Vertices[a] ,md.Vertices[b] ) ,md.Vertices[c])) ,3f);
             SleeveAxis sa = axes[centroid.x > 0f ? 0 : 1];
             if (!sa.Valid)
             {
                 return false;
             }
 
-            Vector3 d = centroid - sa.Mean;
-            float along = Vector3.Dot(d, sa.Dir);
-            Vector3 radial = d - sa.Dir * along;
-            if (radial.sqrMagnitude < 1e-10f)
+            Vector3 d = MmsVector.Sub(centroid ,sa.Mean);
+            float along = MmsVector.Dot(d, sa.Dir);
+            Vector3 radial = MmsVector.Sub(d ,MmsVector.Mul(sa.Dir ,along));
+            if (MmsVector.SqrMagnitude(radial) < 1e-10f)
             {
                 return false;
             }
             radial.Normalize();
 
-            Vector3 n = md.Normals[a] + md.Normals[b] + md.Normals[c];
-            if (n.sqrMagnitude < 1e-10f)
+            Vector3 n = MmsVector.Add(MmsVector.Add(md.Normals[a] ,md.Normals[b] ) ,md.Normals[c]);
+            if (MmsVector.SqrMagnitude(n) < 1e-10f)
             {
                 return false;
             }
             n.Normalize();
-            return Vector3.Dot(n, radial) < -0.35f;
+            return MmsVector.Dot(n, radial) < -0.35f;
         }
 
         /// <summary>
@@ -9854,14 +10297,18 @@ namespace MikuPlayerReplacer
         /// skin around it blends shoulder and upper-arm weights. Re-bind the decal to the
         /// weights of the nearby skin so it deforms with the arm instead of sliding off it.
         /// </summary>
+        private string[] DecalMaterialNames(MeshData md)
+        {var names=new string[md.SubMeshMaterials.Length];for(int i=0;i<names.Length;i++)names[i]=MaterialName(md.SubMeshMaterials[i]);return names;}
         private void MatchDecalWeights(MeshData md)
+        {int count=MatchDecalWeightsCore(md,DecalMaterialNames(md));if(count>0)Logger.LogInfo("Matched "+count+" decal vertices to nearby skin weights.");}
+        private static int MatchDecalWeightsCore(MeshData md,string[] names)
         {
             List<int> decal = new List<int>();
             HashSet<int> decalSet = new HashSet<int>();
             HashSet<int> sourceSet = new HashSet<int>();
             for (int s = 0; s < md.Indices.Length; s++)
             {
-                bool isDecal = MaterialName(md.SubMeshMaterials[s])
+                bool isDecal = names[s]
                     .IndexOf("No01", StringComparison.OrdinalIgnoreCase) >= 0;
                 int[] idx = md.Indices[s];
                 for (int k = 0; k < idx.Length; k++)
@@ -9881,7 +10328,7 @@ namespace MikuPlayerReplacer
             }
             if (decal.Count == 0 || sourceSet.Count == 0)
             {
-                return;
+                return 0;
             }
 
             int[] sources = new int[sourceSet.Count];
@@ -9900,7 +10347,7 @@ namespace MikuPlayerReplacer
                 grid.Query(p,candidates);
                 for (int i = 0; i < candidates.Count; i++)
                 {
-                    float d = (md.Vertices[candidates[i]] - p).sqrMagnitude;
+                    float d = MmsVector.SqrMagnitude((MmsVector.Sub(md.Vertices[candidates[i]] ,p)));
                     if (d > maxDistSq)
                     {
                         continue;
@@ -9975,7 +10422,7 @@ namespace MikuPlayerReplacer
                 }
                 md.Weights[vi] = outWeight;
             }
-            Logger.LogInfo("Matched " + decal.Count + " decal vertices to nearby skin weights.");
+            return decal.Count;
         }
 
         private static void AddBoneWeight(Dictionary<int, float> acc, int bone, float weight)
@@ -10003,9 +10450,9 @@ namespace MikuPlayerReplacer
                 return;
             }
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < data.Materials.Count; i++)
+            foreach(var sourceMaterial in data.Materials)
+            foreach(string file in new[]{sourceMaterial.Texture,sourceMaterial.Sphere})
             {
-                string file = data.Materials[i].Texture;
                 if (string.IsNullOrEmpty(file) || !seen.Add(file))
                 {
                     continue;
@@ -10031,6 +10478,7 @@ namespace MikuPlayerReplacer
 
         private Texture2D LoadPbrMap(string path,bool linear,bool normal=false,bool flip=false)
         {
+            flip=normal&&flip;
             string key="pbr-map|"+linear+"|"+normal+"|"+flip+"|"+path;Texture2D texture;
             if(!_textures.TryGetValue(key,out texture)||texture==null)_textures[key]=texture=PmxPbrRendering.Load(path,linear,flip,normal);
             return texture;
@@ -10118,6 +10566,8 @@ namespace MikuPlayerReplacer
                 string ext = Path.GetExtension(path);
                 bool mmdFormat = string.Equals(ext, ".tga", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(ext, ".bmp", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".sph", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".spa", StringComparison.OrdinalIgnoreCase) ||
                     // Unity's own loader reports success on DDS but hands back
                     // an 8x8 placeholder, so the plugin decoder must run first.
                     string.Equals(ext, ".dds", StringComparison.OrdinalIgnoreCase);
@@ -10166,12 +10616,14 @@ namespace MikuPlayerReplacer
         // model construction
         // ------------------------------------------------------------------
 
-        private void BuildModel(Transform pv, Transform male, SourceMap sources)
+        private async Task BuildModelAsync(Transform pv, Transform male, SourceMap sources,int ticket)
         {
+            _constructionData=_data;
             _playerView = pv;
             _maleGeo = male;
+            DisposeGameNativeHair();
             if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
-            _clothChains.Clear();
+            ResetLooseHairVolume();_clothChains.Clear();
             _hairRigLinks.Clear();
             _hairPoseQueue.Clear();
             _activeHairChains.Clear();
@@ -10179,6 +10631,8 @@ namespace MikuPlayerReplacer
             _hairRenderer = null;
             _clothVertexMask = null;
             _hairVisibleMask = null;
+            RestoreCinematicHair();
+            _hairRootCandidates=null;_hairRootMeshData=null;
             _meshParts.Clear();
             // The poles are stored in the old container's space; a rebuild makes them
             // meaningless, so let the next solved frame choose fresh ones.
@@ -10215,13 +10669,14 @@ namespace MikuPlayerReplacer
             }
 
             GameObject containerGo = new GameObject("Miku_PlayerModel");
+            containerGo.SetActive(false);
             containerGo.layer = pv.gameObject.layer;
             containerGo.AddComponent<LateRetargetHost>();
             containerGo.AddComponent<AdaptiveItemRestoreHost>();
             _container = containerGo.transform;
             _container.SetParent(pv, false);
             _container.localRotation = Quaternion.Euler(0f, _yaw.Value, 0f);
-            _container.localScale = Vector3.one * _scale.Value;
+            _container.localScale = MmsVector.Mul(Vector3.one ,_scale.Value);
             // A rebuilt model starts aligned with the camera; the shoulder view
             // picks the detached heading up again on the next frame.
             _modelYawValid = false;
@@ -10251,6 +10706,7 @@ namespace MikuPlayerReplacer
             // topological, but this also tolerates any ordering).
             for (int i = 0; i < boneCount; i++)
             {
+                if((i&31)==0)await YieldBuild(ticket,pv);
                 if(nativeRoot!=null)continue;
                 GameObject go = new GameObject(_data.Bones[i].Name);
                 go.layer = containerGo.layer;
@@ -10259,6 +10715,7 @@ namespace MikuPlayerReplacer
 
             for (int i = 0; i < boneCount; i++)
             {
+                if((i&31)==0)await YieldBuild(ticket,pv);
                 BoneData b = _data.Bones[i];
                 if(nativeRoot!=null)
                 {
@@ -10281,7 +10738,7 @@ namespace MikuPlayerReplacer
 
             if (_imported)
             {
-                BakeImportedArmPose(bones, boneIndexByName, sources);
+                foreach(var step in BakeImportedArmPoseSteps(bones,boneIndexByName,sources))await YieldBuild(ticket,pv);
             }
 
             // Size the model to the vanilla body: the head is pinned to the
@@ -10290,7 +10747,7 @@ namespace MikuPlayerReplacer
             // pose gives the suit's true rest dimensions) and multiplied on top
             // of the Scale config.
             _scaleFit = MeasureScaleFit(sources, bones, boneIndexByName);
-            _container.localScale = Vector3.one * (_scale.Value * _scaleFit);
+            _container.localScale = MmsVector.Mul(Vector3.one ,(_scale.Value * _scaleFit));
             Logger.LogInfo("Body fit: scale=" + _scale.Value.ToString("F3")
                 + " fit=" + _scaleFit.ToString("F3")
                 + " effective=" + (_scale.Value * _scaleFit).ToString("F3"));
@@ -10303,11 +10760,46 @@ namespace MikuPlayerReplacer
             int neckIndex;
             _neckBone = boneIndexByName.TryGetValue("neck", out neckIndex) ? bones[neckIndex] : null;
 
+            // Hair bones that lost their parent while the skeleton was rebuilt keep
+            // their bind position relative to the model root, so their strands hang in
+            // the air instead of following the head. Attach those to the head bone.
+            if(_headBone!=null)
+            {
+                for(int i=0;i<bones.Length;i++)
+                {
+                    BoneData bd=_data.Bones[i];
+                    if(bd==null || bones[i]==null || bones[i]==_headBone) continue;
+                    if(bd.Parent>=0 && bd.Parent<bones.Length && bones[bd.Parent]!=null) continue;
+                    if(!PmxConverter.IsSecondaryHair(bd)) continue;
+                    bones[i].SetParent(_headBone,true);
+                    if(_verbose.Value) Logger.LogInfo("Reattached orphan hair bone to head: "+bd.Name);
+                }
+            }
+
             if(_headBone!=null)_modelHeadRestLocal=_headBone.localPosition;
+            // Both PMX and VRM use the same joint-pivot first-person look now.
+            _neckPivotHeadLook = true;
             _hasModelEyeAnchor=_headBone!=null && _data.HasEyeAnchor;
             if(_hasModelEyeAnchor)
                 _modelEyeHeadLocal=_headBone.InverseTransformPoint(_armature.TransformPoint(_data.EyePosition));
-            Logger.LogInfo("Eye anchor: valid="+_hasModelEyeAnchor+" local="+_modelEyeHeadLocal.ToString("F4"));
+            if(_data.NativeVrm!=null)
+            {
+                // Native VRM stores the eye landmark in head space. Resolve the
+                // authored left/right eye nodes on the cloned hierarchy instead;
+                // feeding the head-local point through the armature transform
+                // puts the whole model about 1.5 m above the camera.
+                NativeVrmAsset asset=_data.NativeVrm;
+                int leftEye=asset.LeftEyeIndex,rightEye=asset.RightEyeIndex;
+                _hasModelEyeAnchor=_headBone!=null && leftEye>=0 && rightEye>=0
+                    && leftEye<bones.Length && rightEye<bones.Length
+                    && bones[leftEye]!=null && bones[rightEye]!=null;
+                if(_hasModelEyeAnchor)
+                    _modelEyeHeadLocal=_headBone.InverseTransformPoint(
+                        MmsVector.Mul(                        (MmsVector.Add(bones[leftEye].position,bones[rightEye].position)),.5f));
+            }
+            Logger.LogInfo("Eye anchor: valid="+_hasModelEyeAnchor
+                +" native="+(_data.NativeVrm!=null)
+                +" local="+_modelEyeHeadLocal.ToString("F4"));
 
             // Extra bones for the simulated cloth (twintails, skirt). They have to exist
             // before the bind poses are built, because the cloth vertices are re-weighted
@@ -10318,14 +10810,15 @@ namespace MikuPlayerReplacer
             // out, turning physics on needed a full model reload.
             if (_imported && _data.NativeVrm==null)
             {
-                // Long shells use the reference bundle solver. Native short hair
-                // and fringes retain their existing constrained motion.
-                // Models that ship their own hair bones (every VRM does, and most
-                // modern PMX files too) must not lose them to the mesh-derived
-                // "standard long hair" plan: that plan claims the bones and leaves
-                // the rest rigid, which is why a VRM only simulated one strand.
-                if(!HasExplicitHairBones())PrepareStandardLongHair(headIndex);
-                else{_standardHairPlan=null;_standardHairBones=null;}
+                // All PMX long-hair shells use the same geometric grouping.
+                // Prepared vertices are reweighted exclusively to generated
+                // chains; the imported pass handles only the remaining pieces.
+                _standardHairPlan=null;_standardHairBones=null;
+                await YieldBuild(ticket,pv);
+                _useGameNativePmxHair=CanUseGameNativeHair();
+                if(!_useGameNativePmxHair)await PrepareStandardLongHairAsync(headIndex,ticket,pv);else PrepareSparseHairWeights();
+                BuildImportedHairRig(bones);
+                await YieldBuild(ticket,pv);
                 for(int i=0;i<bones.Length;i++)
                 {
                     var settings=_data.Bones[i].SoftMotion;
@@ -10335,15 +10828,17 @@ namespace MikuPlayerReplacer
                     _softBones.Add(new SoftBoneMotion(bones[i],settings,_data.Bones[i].Tail,depth));
                 }
                 Logger.LogInfo("Authored PMX soft motion: "+_softBones.Count+" breast/ear bones");
-                BuildImportedHairRig(bones);
             }
-            else { _standardHairPlan=null; _standardHairBones=null; }
-            // Hair that is rigidly skinned to the head (no bones of its own, as
-            // in the shipped Miku's twintails) still gets a chain built from the
-            // mesh geometry.
-            if (_data.NativeVrm==null && (_importedHairStrands==0 || _importedLongHairStrands==0))
+            else { _useGameNativePmxHair=false;_standardHairPlan=null; _standardHairBones=null;_authoredLooseHair=false; }
+            // BuildHairRig also computes the first-person long-hair visibility
+            // mask. It must run for every PMX, otherwise rigid back hair stays on
+            // the head renderer and disappears with the head in first person.
+            // Its authored-chain/native-physics guard still skips the synthetic
+            // bundles after building that mask.
+            if (_data.NativeVrm==null)
             {
-                BuildHairRig(clothBones, _headBone, headIndex);
+                foreach(var step in BuildHairRigSteps(clothBones,_headBone,headIndex))await YieldBuild(ticket,pv);
+                await YieldBuild(ticket,pv);
             }
             int runtimeHairChains=0;
             foreach(var strand in _clothChains)if(strand.Hair)runtimeHairChains++;
@@ -10354,21 +10849,12 @@ namespace MikuPlayerReplacer
             }
 
             BuildHairLinks(bones);
-            if(_data.MmdHair!=null)
-            {
-                try
-                {
-                    _mmdHair=new AuthoredHairCollision(_data.MmdHair,bones,_armature);
-                    if(_mmdHair.Count==0)_mmdHair=null;
-                    else Logger.LogInfo("PMX authored hair obstacles: "+_mmdHair.Count+"; fitted body contacts bypassed");
-                }
-                catch(Exception error){Logger.LogError("Authored hair collision unavailable: "+error);if(_mmdHair!=null)_mmdHair.Dispose();_mmdHair=null;}
-            }
+            BuildAuthoredHairContacts(bones);
 
             // Align the model's head bone with the game's bind-pose head bone.
             Vector3 modelHeadLocal = _headBone != null
                 ? _armature.InverseTransformPoint(_headBone.position)
-                : new Vector3(0f, 1.4157f, 0.0095f);
+                : MmsVector.Create(0f, 1.4157f, 0.0095f);
 
             Vector3 sourceHeadWorld;
             if (sources.Head != null)
@@ -10385,10 +10871,9 @@ namespace MikuPlayerReplacer
             }
 
             Vector3 sourceHeadLocal = pv.InverseTransformPoint(sourceHeadWorld);
-            Vector3 scaledModelHead = _container.localRotation
-                * (modelHeadLocal * (_scale.Value * _scaleFit));
-            _baseLocalPos = sourceHeadLocal - scaledModelHead +
-                            new Vector3(_offsetX.Value, _offsetY.Value, _offsetZ.Value);
+            Vector3 scaledModelHead = MmsRotation.Mul(_container.localRotation
+,(MmsVector.Mul(modelHeadLocal ,(_scale.Value * _scaleFit))));
+            _baseLocalPos = MmsVector.Add(MmsVector.Sub(sourceHeadLocal ,scaledModelHead ) ,                            MmsVector.Create(_offsetX.Value, _offsetY.Value, _offsetZ.Value));
             _container.localPosition = _baseLocalPos;
 
             if (_verbose.Value)
@@ -10414,11 +10899,11 @@ namespace MikuPlayerReplacer
 
             // Capture the model's rest rotations in container-local space.
             Quaternion containerRestRot = _container.rotation;
-            Quaternion containerRestInv = Quaternion.Inverse(containerRestRot);
+            Quaternion containerRestInv = MmsRotation.Inverse(containerRestRot);
             Quaternion[] targetRest = new Quaternion[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
-                targetRest[i] = containerRestInv * bones[i].rotation;
+                targetRest[i] = MmsRotation.Mul(containerRestInv ,bones[i].rotation);
             }
 
             // Arm bind frames for the IK. Captured here, after the imported arm
@@ -10445,14 +10930,14 @@ namespace MikuPlayerReplacer
                 ArmRest rest = new ArmRest();
                 rest.UpperLocal = targetRest[ui];
                 rest.MidLocal = targetRest[mi];
-                Vector3 upperDir = containerRestInv * (bones[mi].position - bones[ui].position);
-                Vector3 midDir = containerRestInv * (bones[ei].position - bones[mi].position);
-                if (upperDir.sqrMagnitude < 1e-8f || midDir.sqrMagnitude < 1e-8f)
+                Vector3 upperDir = MmsRotation.Mul(containerRestInv ,(MmsVector.Sub(bones[mi].position ,bones[ui].position)));
+                Vector3 midDir = MmsRotation.Mul(containerRestInv ,(MmsVector.Sub(bones[ei].position ,bones[mi].position)));
+                if (MmsVector.SqrMagnitude(upperDir) < 1e-8f || MmsVector.SqrMagnitude(midDir) < 1e-8f)
                 {
                     continue;
                 }
-                rest.UpperDir = upperDir.normalized;
-                rest.MidDir = midDir.normalized;
+                rest.UpperDir = MmsVector.Normalize(upperDir);
+                rest.MidDir = MmsVector.Normalize(midDir);
 
                 // The hand's rotation relative to the forearm in the bind pose.
                 // The IK pins the hand to the game hand's world rotation, so
@@ -10460,8 +10945,8 @@ namespace MikuPlayerReplacer
                 // the retargeted roll instead left the forearm (and elbow skin)
                 // a quarter turn away from the wrist, and the wrist folded to
                 // keep the palm on the item.
-                rest.WristLocal = Quaternion.Inverse(bones[mi].rotation) * bones[ei].rotation;
-                rest.ElbowLocal = Quaternion.Inverse(bones[ui].rotation) * bones[mi].rotation;
+                rest.WristLocal = MmsRotation.Mul(MmsRotation.Inverse(bones[mi].rotation) ,bones[ei].rotation);
+                rest.ElbowLocal = MmsRotation.Mul(MmsRotation.Inverse(bones[ui].rotation) ,bones[mi].rotation);
                 float wristAngle = Quaternion.Angle(Quaternion.identity, rest.WristLocal);
                 float elbowAngle = Quaternion.Angle(Quaternion.identity, rest.ElbowLocal);
                 // A sane bind pose has the hand bone close to the forearm's
@@ -10475,15 +10960,15 @@ namespace MikuPlayerReplacer
                     sources.Bones.TryGetValue("hand_" + side, out srcHandBone) &&
                     srcUpper.Bone != null && srcElbow.Bone != null && srcHandBone.Bone != null)
                 {
-                    rest.GameWristLocal = Quaternion.Inverse(srcElbow.Bone.rotation)
-                        * srcHandBone.Bone.rotation;
-                    rest.GameElbowLocal = Quaternion.Inverse(srcUpper.Bone.rotation)
-                        * srcElbow.Bone.rotation;
+                    rest.GameWristLocal = MmsRotation.Mul(MmsRotation.Inverse(srcElbow.Bone.rotation)
+,srcHandBone.Bone.rotation);
+                    rest.GameElbowLocal = MmsRotation.Mul(MmsRotation.Inverse(srcUpper.Bone.rotation)
+,srcElbow.Bone.rotation);
                     // RestLocalRot is the bone's bind-pose world rotation, so
                     // their quotient is the game's rest wrist local.
                     rest.GameWristRestLocal =
-                        Quaternion.Inverse(srcElbow.RestLocalRot)
-                        * srcHandBone.RestLocalRot;
+                        MmsRotation.Mul(                        MmsRotation.Inverse(srcElbow.RestLocalRot)
+,srcHandBone.RestLocalRot);
                     rest.HasGameWrist = true;
                     rest.HasGameElbow = true;
                     Logger.LogInfo(string.Format(
@@ -10546,16 +11031,16 @@ namespace MikuPlayerReplacer
                 if (wristTwistIdx >= 0 && wristTwistIdx != mi && wristTwistIdx != ui &&
                     bones[wristTwistIdx].parent == bones[mi])
                 {
-                    Vector3 forearm = bones[ei].position - bones[mi].position;
-                    Vector3 handOffset = bones[ei].position - bones[wristTwistIdx].position;
-                    float forearmLen = forearm.magnitude;
+                    Vector3 forearm = MmsVector.Sub(bones[ei].position ,bones[mi].position);
+                    Vector3 handOffset = MmsVector.Sub(bones[ei].position ,bones[wristTwistIdx].position);
+                    float forearmLen = MmsVector.Magnitude(forearm);
                     // The twist bone may only spin the hand about the forearm
                     // axis. Anything off that line would swing the hand out of
                     // the grip, so the group is only used when the hand sits on
                     // the twist bone's axis (the standard MMD layout).
                     float lever = forearmLen > 1e-6f
-                        ? Vector3.Cross(handOffset, forearm / forearmLen).magnitude : 1f;
-                    if (forearmLen > 1e-6f && handOffset.sqrMagnitude > 1e-10f &&
+                        ? MmsVector.Magnitude(MmsVector.Cross(handOffset, MmsVector.Div(forearm ,forearmLen))) : 1f;
+                    if (forearmLen > 1e-6f && MmsVector.SqrMagnitude(handOffset) > 1e-10f &&
                         lever <= forearmLen * 0.05f)
                     {
                         // Rotation share for the twist bone itself: it sits about
@@ -10564,17 +11049,17 @@ namespace MikuPlayerReplacer
                         // is preserved: the hand keeps world-side rotation and its
                         // local rotation absorbs the remainder.
                         float mid = 0f;
-                        Vector3 elbowToTwist = bones[wristTwistIdx].position - bones[mi].position;
-                        if (elbowToTwist.sqrMagnitude > 1e-10f)
+                        Vector3 elbowToTwist = MmsVector.Sub(bones[wristTwistIdx].position ,bones[mi].position);
+                        if (MmsVector.SqrMagnitude(elbowToTwist) > 1e-10f)
                         {
-                            mid = Mathf.Clamp01(Vector3.Dot(elbowToTwist, forearm)
+                            mid = Mathf.Clamp01(MmsVector.Dot(elbowToTwist, forearm)
                                 / (forearmLen * forearmLen));
                         }
                         rest.WristTwist = bones[wristTwistIdx];
                         rest.WristTwistElbow = bones[mi];
                         rest.WristTwistHand = bones[ei];
                         rest.WristTwistAxis =
-                            (Quaternion.Inverse(bones[mi].rotation) * forearm).normalized;
+                            MmsVector.Normalize(                            (MmsRotation.Mul(MmsRotation.Inverse(bones[mi].rotation) ,forearm)));
                         rest.WristTwistShare = mid > 0.05f ? mid : 0.5f;
                         List<Transform> wHelpers = new List<Transform>();
                         List<float> wRatios = new List<float>();
@@ -10629,11 +11114,11 @@ namespace MikuPlayerReplacer
                         PalmFrame(bones[ei], bones[pi], bones[ti], out modelPalm))
                     {
                         Quaternion gamePalmLocal =
-                            Quaternion.Inverse(srcHand.Bone.rotation) * gamePalm;
+                            MmsRotation.Mul(                            MmsRotation.Inverse(srcHand.Bone.rotation) ,gamePalm);
                         Quaternion modelPalmLocal =
-                            Quaternion.Inverse(bones[ei].rotation) * modelPalm;
+                            MmsRotation.Mul(                            MmsRotation.Inverse(bones[ei].rotation) ,modelPalm);
                         rest.HasPalm = true;
-                        rest.PalmFix = gamePalmLocal * Quaternion.Inverse(modelPalmLocal);
+                        rest.PalmFix = MmsRotation.Mul(gamePalmLocal ,MmsRotation.Inverse(modelPalmLocal));
                         Logger.LogInfo("Grip " + side + ": palm calibration "
                             + Quaternion.Angle(Quaternion.identity, rest.PalmFix)
                                 .ToString("F1") + " deg");
@@ -10654,35 +11139,35 @@ namespace MikuPlayerReplacer
                     boneIndexByName.TryGetValue("hand_" + side + "_pinky_base", out pinkyBase2))
                 {
                     Transform handT = bones[ei];
-                    Quaternion invHand = Quaternion.Inverse(handT.rotation);
-                    Vector3 fingerDir = bones[midlBase].position - handT.position;
-                    Vector3 knuckle = bones[pinkyBase2].position - bones[pointBase].position;
-                    if (fingerDir.sqrMagnitude > 1e-8f
-                        && knuckle.sqrMagnitude > 1e-8f)
+                    Quaternion invHand = MmsRotation.Inverse(handT.rotation);
+                    Vector3 fingerDir = MmsVector.Sub(bones[midlBase].position ,handT.position);
+                    Vector3 knuckle = MmsVector.Sub(bones[pinkyBase2].position ,bones[pointBase].position);
+                    if (MmsVector.SqrMagnitude(fingerDir) > 1e-8f
+                        && MmsVector.SqrMagnitude(knuckle) > 1e-8f)
                     {
-                        float palmLen = fingerDir.magnitude;
+                        float palmLen = MmsVector.Magnitude(fingerDir);
                         fingerDir.Normalize();
-                        Vector3 normal = Vector3.Cross(knuckle.normalized, fingerDir);
-                        if (normal.sqrMagnitude > 1e-8f)
+                        Vector3 normal = MmsVector.Cross(MmsVector.Normalize(knuckle), fingerDir);
+                        if (MmsVector.SqrMagnitude(normal) > 1e-8f)
                         {
                             normal.Normalize();
-                            Vector3 point = (bones[midlBase].position
-                                + bones[midlMid].position) * 0.5f;
+                            Vector3 point = MmsVector.Mul((MmsVector.Add(bones[midlBase].position
+,bones[midlMid].position)) ,0.5f);
                             rest.HasGripFrame = true;
-                            rest.GripPointLocal = invHand * (point - handT.position);
-                            rest.GripAxisLocal = (invHand * knuckle).normalized;
-                            rest.GripNormalLocal = (invHand * normal).normalized;
-                            rest.ForearmDirLocal = (invHand
-                                * (handT.position - bones[mi].position)).normalized;
+                            rest.GripPointLocal = MmsRotation.Mul(invHand ,(MmsVector.Sub(point ,handT.position)));
+                            rest.GripAxisLocal = MmsVector.Normalize((MmsRotation.Mul(invHand ,knuckle)));
+                            rest.GripNormalLocal = MmsVector.Normalize((MmsRotation.Mul(invHand ,normal)));
+                            rest.ForearmDirLocal = MmsVector.Normalize((MmsRotation.Mul(invHand
+,(MmsVector.Sub(handT.position ,bones[mi].position)))));
                             rest.PalmLen = palmLen;
-                            rest.L1 = Vector3.Distance(
+                            rest.L1 = MmsVector.Distance(
                                 bones[ui].position, bones[mi].position);
-                            rest.L2 = Vector3.Distance(
+                            rest.L2 = MmsVector.Distance(
                                 bones[mi].position, bones[ei].position);
                             int clavIdx;
                             if (boneIndexByName.TryGetValue("clav_" + side, out clavIdx))
                             {
-                                rest.ClavLen = Vector3.Distance(
+                                rest.ClavLen = MmsVector.Distance(
                                     bones[clavIdx].position, bones[ui].position);
                             }
                             Logger.LogInfo(string.Format(
@@ -10718,26 +11203,26 @@ namespace MikuPlayerReplacer
                     bool hasC = boneIndexByName.TryGetValue("clav_C_" + side, out cci);
                     int childIndex = hasC ? cci : ui;
                     Vector3 clavDir =
-                        containerRestInv * (bones[childIndex].position - bones[ci].position);
-                    if (clavDir.sqrMagnitude > 1e-8f)
+                        MmsRotation.Mul(                        containerRestInv ,(MmsVector.Sub(bones[childIndex].position ,bones[ci].position)));
+                    if (MmsVector.SqrMagnitude(clavDir) > 1e-8f)
                     {
                         rest.HasClav = true;
                         rest.ClavLocal = targetRest[ci];
                         int cp = _data.Bones[ci].Parent;
                         rest.ClavParentLocal = cp >= 0
                             ? targetRest[cp] : Quaternion.identity;
-                        rest.ClavDir = clavDir.normalized;
+                        rest.ClavDir = MmsVector.Normalize(clavDir);
                         // 肩C's swing carries the game's aim lift (the arm
                         // pitching with the tool); keep its rest direction to
                         // the upper arm so the rebuild preserves that lift.
                         if (hasC && _data.Bones[ui].Parent == cci)
                         {
-                            Vector3 clavCDir = containerRestInv
-                                * (bones[ui].position - bones[cci].position);
-                            if (clavCDir.sqrMagnitude > 1e-8f)
+                            Vector3 clavCDir = MmsRotation.Mul(containerRestInv
+,(MmsVector.Sub(bones[ui].position ,bones[cci].position)));
+                            if (MmsVector.SqrMagnitude(clavCDir) > 1e-8f)
                             {
                                 rest.HasClavC = true;
-                                rest.ClavCDir = clavCDir.normalized;
+                                rest.ClavCDir = MmsVector.Normalize(clavCDir);
                             }
                         }
                     }
@@ -10746,6 +11231,7 @@ namespace MikuPlayerReplacer
                 CalibrateAdaptive(s, bones, boneIndexByName, sources);
             }
 
+            await YieldBuild(ticket,pv);
             // Skinned mesh renderers.
             int rendererLayer = sources.SuitRenderers[0].gameObject.layer;
             if(nativeRoot!=null)
@@ -10789,6 +11275,7 @@ namespace MikuPlayerReplacer
 
             for (int mi = 0; mi < _data.Meshes.Count; mi++)
             {
+                await YieldBuild(ticket,pv);
                 MeshData md = _data.Meshes[mi];
                 GameObject meshGo = new GameObject(md.Name);
                 meshGo.layer = rendererLayer;
@@ -10798,12 +11285,18 @@ namespace MikuPlayerReplacer
 
                 if (md.Name == "Miku_Body")
                 {
-                    MatchDecalWeights(md);
+                    var decalNames=DecalMaterialNames(md);
+                    int decalCount=await MmsWorker.Run(()=>MatchDecalWeightsCore(md,decalNames));
+                    await YieldBuild(ticket,pv);
+                    if(decalCount>0)Logger.LogInfo("Matched "+decalCount+" decal vertices on background worker.");
                 }
                 int[][] allSubIndices = FilterFirstPersonClothing(md);
                 TightenSleeveCuffs(md, bones, boneIndexByName);
-                if(_imported && _data.NativeVrm==null)
+                if(false && _imported && _data.NativeVrm==null)
                 {
+                    // Disabled: it matched any material whose name or texture said
+                    // "sleeve", so a coat sharing that atlas lost a vertex to the
+                    // elbow bone and the whole coat ended up hanging off the hand.
                     int rim=SleeveRimBinding.Apply(md,_data.Materials,bones,boneIndexByName,_armature);
                     if(rim>0)Logger.LogInfo("Sleeve wrist-rim binding: "+md.Name+" vertices="+rim);
                 }
@@ -10872,18 +11365,27 @@ namespace MikuPlayerReplacer
                     subIndices = kept.ToArray();
                 }
 
+                if(_data.Materials.Exists(m=>m.Pbr!=null||PmxSphereRendering.Supported(m)))
+                {
+                    md.Tangents=await MmsWorker.Run(()=>MeshTangents.Calculate(md.Vertices,md.Normals,md.Uvs,allSubIndices));
+                    await YieldBuild(ticket,pv);
+                }
                 Mesh mesh = new Mesh();
                 mesh.name = md.Name;
                 mesh.indexFormat = IndexFormat.UInt32;
                 mesh.vertices = OffsetDecals(md);
+                await YieldBuild(ticket,pv);
                 mesh.normals = md.Normals;
                 mesh.uv = md.Uvs;
                 mesh.boneWeights = md.Weights;
+                if(md.Tangents!=null)mesh.tangents=md.Tangents;
+                await YieldBuild(ticket,pv);
                 mesh.subMeshCount = subIndices.Length;
 
                 for (int s = 0; s < subIndices.Length; s++)
                 {
-                    mesh.SetTriangles(subIndices[s], s);
+                    mesh.SetTriangles(subIndices[s], s,false);
+                    await YieldBuild(ticket,pv);
                 }
 
                 Matrix4x4 smrLocalToWorld = smr.transform.localToWorldMatrix;
@@ -10893,7 +11395,7 @@ namespace MikuPlayerReplacer
                     bindposes[i] = renderBones[i].worldToLocalMatrix * smrLocalToWorld;
                 }
                 mesh.bindposes = bindposes;
-                if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
+
                 mesh.RecalculateBounds();
 
                 Material[] meshMaterials = new Material[subIndices.Length];
@@ -10926,6 +11428,13 @@ namespace MikuPlayerReplacer
                         _hairRenderer = BuildHairRenderer(md, mesh.vertices, bindposes, renderBones,
                             rootBoneIndex, hairGroups.ToArray(), hairMaterials.ToArray(), rendererLayer);
                     }
+                    else if(_hairRootCandidates!=null&&_hairRootMeshData==md)
+                    {
+                        // Keep an empty split available when the entire short
+                        // tail is hidden, so reducing the live slider restores it.
+                        _hairRenderer=BuildHairRenderer(md,mesh.vertices,bindposes,renderBones,
+                            rootBoneIndex,new int[0][],new int[0],rendererLayer);
+                    }
                 }
                 else if (_bodyRenderer == null)
                 {
@@ -10955,7 +11464,7 @@ namespace MikuPlayerReplacer
                 {
                     SkyApplier sky = containerGo.AddComponent<SkyApplier>();
                     sky.renderers = lit;
-                    if(_nativeBinding==null&&_data.Materials.Exists(m=>m.Pbr!=null))
+                    if(_nativeBinding==null&&_data.Materials.Exists(m=>m.Pbr!=null||PmxSphereRendering.Supported(m)))
                     {
                         _pmxPbrLighting=containerGo.AddComponent<NativeVrmLighting>();
                         _pmxPbrLighting.Bind(
@@ -10982,8 +11491,11 @@ namespace MikuPlayerReplacer
                         SkyEnvironmentChanged.Send(containerGo, Player.main.GetSkyEnvironment());
                     }
                     Logger.LogInfo("SkyApplier added for " + lit.Length + " renderer(s).");
+                    if(_data.NativeVrm!=null||_data.Materials.Exists(m=>m.Pbr!=null||PmxSphereRendering.Supported(m)))
+                        containerGo.AddComponent<PbrShadowProbe>().Begin(_currentModelId,message=>Logger.LogInfo(message));
                 }
             }
+            catch (OperationCanceledException){throw;}
             catch (Exception e)
             {
                 Logger.LogWarning("Could not add SkyApplier: " + e.Message);
@@ -11046,7 +11558,6 @@ namespace MikuPlayerReplacer
 
             _headSourceBone = sources.Head != null ? sources.Head.Bone : null;
             _cinematicHeadRig = null;
-            _cinematicBodyHidden = false;
 
             _gameBodyRenderers.Clear();
             _gameBodyRenderers.AddRange(sources.GameBodyRenderers);
@@ -11080,18 +11591,29 @@ namespace MikuPlayerReplacer
             // Both are measured now, while the rig is still in its bind pose.
             try
             {
-                BuildBodySlices();
-                MeasureClothPadding();
+                await YieldBuild(ticket,pv);
+                var fitWatch=System.Diagnostics.Stopwatch.StartNew();
+                foreach(var step in BuildBodySlicesSteps())await YieldBuild(ticket,pv);
+                Logger.LogInfo("Build stage body fit: "+fitWatch.ElapsedMilliseconds+" ms");fitWatch.Restart();
+                foreach(var step in MeasureClothPaddingSteps())await YieldBuild(ticket,pv);
+                Logger.LogInfo("Build stage shell fit: "+fitWatch.ElapsedMilliseconds+" ms");
+                CaptureAuthoredHairRestContacts();
             }
+            catch (OperationCanceledException){throw;}
             catch (Exception e)
             {
                 Logger.LogWarning("Could not build cloth collision geometry: " + e.Message);
             }
 
             try { BuildNeckInterior(); }
+            catch (OperationCanceledException){throw;}
             catch (Exception e) { Logger.LogWarning("Could not seal neck interior: " + e.Message); }
-            try { BuildCinematicArms(); }
-            catch (Exception e) { Logger.LogWarning("Could not build cinematic arm protection: " + e.Message); }
+            await YieldBuild(ticket,pv);
+            BuildGameNativeHair(bones);
+            containerGo.SetActive(true);
+            var emissionLights=containerGo.AddComponent<ModelEmissionLights>();
+            emissionLights.SceneLightEnabled=()=>_emissionSceneLight==null||_emissionSceneLight.Value;
+            _emissionBuildTask=BindEmissionAfterReady(emissionLights,containerGo.GetComponentsInChildren<Renderer>(true),ticket,pv);
             _errorLogged = false;
         }
 
@@ -11110,6 +11632,7 @@ namespace MikuPlayerReplacer
             {
                 return null;
             }
+            if(_hairRootCandidates!=null&&_hairVisibleMask!=null)return _hairVisibleMask;
             // The long-hair set first: it covers every long hair shell, including the
             // ones bound to the model's own hair bones. The chain mask only knows the
             // vertices this plugin re-skinned, so on a model that has both kinds of
@@ -11150,11 +11673,11 @@ namespace MikuPlayerReplacer
         /// the head. Only affects the first-person split (the head renderer), so
         /// the tails look unchanged in every other view.
         /// </summary>
-        private static int HideHairRoots(MeshData md, bool[] visible)
+        private static int HideHairRoots(MeshData md, bool[] visible,float band)
         {
-            // Roughly half a head height along the tail. A fixed length is fine:
-            // every model is scaled to a human body before this runs.
-            const float Band = 0.12f;
+            // A short band at the root only. 0.1.5 hid a much longer 12 cm
+            // section, which left cinematic hair visibly incomplete.
+            float Band=Mathf.Max(0,band);if(Band<=0)return 0;
             float topLeft = float.MinValue;
             float topRight = float.MinValue;
             for (int v = 0; v < visible.Length; v++)
@@ -11194,6 +11717,29 @@ namespace MikuPlayerReplacer
             return hidden;
         }
 
+        internal void RefreshHairRootVisibility()
+        {
+            RestoreCinematicHair();
+            if(_nativeBinding!=null||_hairRootCandidates==null||_hairRootMeshData==null||_headRenderer==null||_hairRenderer==null)return;
+            var md=_hairRootMeshData;var visible=(bool[])_hairRootCandidates.Clone();
+            HideHairRoots(md,visible,_hairRootHideLength.Value);_hairVisibleMask=visible;
+            Mesh head=_headRenderer.sharedMesh,hair=_hairRenderer.sharedMesh;
+            if(head==null||hair==null)return;
+            _meshParts.RemoveAll(part=>part.Mesh==head||part.Mesh==hair);
+            var groups=new List<int[]>();var materials=new List<Material>();var indices=new List<int>();
+            head.subMeshCount=md.Indices.Length;
+            for(int s=0;s<md.Indices.Length;s++)
+            {
+                var headTriangles=new List<int>();var hairTriangles=new List<int>();var triangles=md.Indices[s];
+                for(int k=0;k+2<triangles.Length;k+=3){var target=visible[triangles[k]]&&visible[triangles[k+1]]&&visible[triangles[k+2]]?hairTriangles:headTriangles;target.Add(triangles[k]);target.Add(triangles[k+1]);target.Add(triangles[k+2]);}
+                var kept=headTriangles.ToArray();head.SetTriangles(kept,s);RecordPart(head,s,kept,md.SubMeshMaterials[s]);
+                if(hairTriangles.Count>0){groups.Add(hairTriangles.ToArray());indices.Add(md.SubMeshMaterials[s]);materials.Add(_materials[md.SubMeshMaterials[s]]);}
+            }
+            hair.subMeshCount=groups.Count;
+            for(int s=0;s<groups.Count;s++){hair.SetTriangles(groups[s],s);RecordPart(hair,s,groups[s],indices[s]);}
+            _hairRenderer.sharedMaterials=materials.ToArray();ApplyPartVisibility();
+        }
+
         /// <summary>
         /// Builds two chains of extra bones down the twintails and re-weights the tail
         /// vertices onto them. The chains are laid out from the tail geometry itself:
@@ -11202,12 +11748,38 @@ namespace MikuPlayerReplacer
         /// </summary>
         private LongHairPlan _standardHairPlan;
         private bool[] _standardHairBones;
+        private bool _authoredLooseHair;private float _looseHairTime;private Vector3 _lastHairFlowRoot;private bool _hasHairFlowRoot;
 
+        private bool PreferAuthoredLooseHair(MeshData mesh,LongHairPlan plan)
+        {
+            if(!_data.HasNativeHairPhysics||plan==null||plan.Roots.Length!=1||plan.VertexCount<100)return false;
+            int driven=0;var owners=new HashSet<int>();
+            for(int v=0;v<plan.VertexGroup.Length;v++)if(plan.VertexGroup[v]>=0){var w=mesh.Weights[v];float amount=SupportedHairWeight(w.boneIndex0,w.weight0)+SupportedHairWeight(w.boneIndex1,w.weight1)+SupportedHairWeight(w.boneIndex2,w.weight2)+SupportedHairWeight(w.boneIndex3,w.weight3);if(amount>.5f)driven++;if(SupportedHairWeight(w.boneIndex0,w.weight0)>.05f)owners.Add(w.boneIndex0);if(SupportedHairWeight(w.boneIndex1,w.weight1)>.05f)owners.Add(w.boneIndex1);if(SupportedHairWeight(w.boneIndex2,w.weight2)>.05f)owners.Add(w.boneIndex2);if(SupportedHairWeight(w.boneIndex3,w.weight3)>.05f)owners.Add(w.boneIndex3);}
+            bool supported=owners.Count>=4&&driven>=plan.VertexCount*.55f;
+            Logger.LogInfo("Authored loose-hair support: "+owners.Count+" bones, "+driven+"/"+plan.VertexCount+" vertices; preserve skin="+supported);
+            return supported;
+        }
         private float SupportedHairWeight(int index,float weight)
         {if(index<0||index>=_data.Bones.Count)return 0;var bone=_data.Bones[index];return PmxConverter.IsSecondaryHair(bone)&&!bone.InferredHair&&bone.AuthoredBodyMode>0?weight:0;}
+        private async Task PrepareStandardLongHairAsync(int headIndex,int ticket,Transform view)
+        {
+            _authoredLooseHair=false;
+            var md=_data.Meshes.FirstOrDefault(mesh=>mesh.Role==MeshData.RoleHead);
+            if(md==null||_headBone==null||headIndex<0)return;
+            var data=_data;Vector3 head=_armature.InverseTransformPoint(_headBone.position);
+            var task=MmsWorker.Run(()=>{var mask=LongHairGeometry.HairMask(data,md,null);var plan=LongHairGeometry.Build(md,mask,head);if(plan.VertexCount>0&&plan.Roots.Length<=16){LongHairGeometry.SeparateAttachments(plan,data,md);LongHairGeometry.AttachRemainders(plan,data,md,mask,head);}return plan;});
+            var result=await task;await YieldBuild(ticket,view);
+            if(result.VertexCount==0||result.Roots.Length>16)return;
+            if(PreferAuthoredLooseHair(md,result)){_authoredLooseHair=true;_standardHairPlan=null;_standardHairBones=null;return;}
+            _standardHairPlan=result;_standardHairBones=new bool[data.Bones.Count];
+            for(int v=0;v<result.VertexGroup.Length;v++)if(result.VertexGroup[v]>=0){var w=md.Weights[v];MarkStandardHairBone(w.boneIndex0,w.weight0);MarkStandardHairBone(w.boneIndex1,w.weight1);MarkStandardHairBone(w.boneIndex2,w.weight2);MarkStandardHairBone(w.boneIndex3,w.weight3);md.Weights[v]=MmsBoneWeight.Create(headIndex,0,0,0,1f,0f,0f,0f);}
+            KeepResidualHairBones(md,result);
+            Logger.LogInfo("Background hair geometry: "+result.Roots.Length+" bundles, "+result.VertexCount+" vertices");
+        }
+
         private void PrepareStandardLongHair(int headIndex)
         {
-            _standardHairPlan=null; _standardHairBones=null;
+            _standardHairPlan=null; _standardHairBones=null;_authoredLooseHair=false;
             if(_headBone==null || headIndex<0) return;
             // An authored MMD physics rig (rigid bodies + joints on the hair
             // bones) already moves every strand the artist built. Re-weighting
@@ -11222,6 +11794,14 @@ namespace MikuPlayerReplacer
             bool[] hair=LongHairGeometry.HairMask(_data,md,null);
             LongHairPlan plan=LongHairGeometry.Build(md,hair,_armature.InverseTransformPoint(_headBone.position));
             if(plan.VertexCount==0 || plan.Roots.Length>16) return;
+            int separated=LongHairGeometry.SeparateAttachments(plan,_data,md);
+            if(separated>0)Logger.LogInfo("Hair attachments: separated "+separated+" distinct roots");
+            int joined=LongHairGeometry.AttachRemainders(plan,_data,md,hair,_armature.InverseTransformPoint(_headBone.position));
+            if(PreferAuthoredLooseHair(md,plan)){_authoredLooseHair=true;_standardHairPlan=null;_standardHairBones=null;return;}
+            Logger.LogInfo("Hair remainder ownership: joined="+joined+" total="+plan.VertexCount);
+            // A disconnected lower piece is grouped with its nearby upper
+            // strip by LongHairGeometry. Remaining valid pieces keep their own
+            // authored attachment offset rather than being silently made rigid.
             _standardHairBones=new bool[_data.Bones.Count];
             for(int v=0;v<hair.Length;v++)
             {
@@ -11235,23 +11815,69 @@ namespace MikuPlayerReplacer
                 md.Weights[v]=new BoneWeight { boneIndex0=headIndex,weight0=1f };
 #endif
             }
+            KeepResidualHairBones(md,plan);
             _standardHairPlan=plan;
-            Logger.LogInfo("Geometry hair plan: "+plan.Roots.Length+" bundles, "+plan.VertexCount+" vertices; eight segments per bundle.");
+            Logger.LogInfo("Geometry hair plan: "+plan.Roots.Length+" bundles, "+plan.VertexCount+" vertices; root-dense segments per bundle.");
+            if(_verbose.Value)
+            {
+                for(int r=0;r<plan.Roots.Length;r++)
+                {
+                    int count=0; Vector3 sum=Vector3.zero; Vector3 lo=MmsVector.Create(float.MaxValue,float.MaxValue,float.MaxValue);
+                    Vector3 hi=MmsVector.Create(float.MinValue,float.MinValue,float.MinValue);
+                    for(int v=0;v<hair.Length;v++)
+                    {
+                        if(plan.VertexGroup[v]!=r) continue;
+                        Vector3 p=md.Vertices[v]; sum+=p; count++;
+                        if(p.x<lo.x)lo.x=p.x; if(p.y<lo.y)lo.y=p.y; if(p.z<lo.z)lo.z=p.z;
+                        if(p.x>hi.x)hi.x=p.x; if(p.y>hi.y)hi.y=p.y; if(p.z>hi.z)hi.z=p.z;
+                    }
+                    Logger.LogInfo("Hair bundle probe: bundle=" + r
+                        + " verts=" + count
+                        + " root=" + (r < plan.Roots.Length ? plan.Roots[r].ToString("F3") : "?")
+                        + " centre=" + (count > 0 ? (MmsVector.Div(sum ,count)).ToString("F3") : "?")
+                        + " lo=" + lo.ToString("F3") + " hi=" + hi.ToString("F3"));
+                }
+            }
         }
         private void MarkStandardHairBone(int index,float weight)
         {
             if(weight>.0001f && index>=0 && index<_standardHairBones.Length
                 && PmxConverter.IsSecondaryHair(_data.Bones[index])) _standardHairBones[index]=true;
         }
+        private void KeepResidualHairBones(MeshData plannedMesh,LongHairPlan plan)
+        {
+            // Only fully transferred bones may be omitted from the authored
+            // solver. A bone can also own a bun or upper lock outside the plan.
+            int recovered=0;
+            foreach(var mesh in _data.Meshes)
+                for(int v=0;v<mesh.Weights.Length;v++)
+                {
+                    if(mesh==plannedMesh&&plan.VertexGroup[v]>=0)continue;
+                    BoneWeight w=mesh.Weights[v];
+                    recovered+=KeepResidualHairBone(w.boneIndex0,w.weight0);
+                    recovered+=KeepResidualHairBone(w.boneIndex1,w.weight1);
+                    recovered+=KeepResidualHairBone(w.boneIndex2,w.weight2);
+                    recovered+=KeepResidualHairBone(w.boneIndex3,w.weight3);
+                }
+            Logger.LogInfo("Authored residual hair bones retained: "+recovered);
+        }
+        private int KeepResidualHairBone(int bone,float weight)
+        {
+            if(weight<=.001f||bone<0||bone>=_standardHairBones.Length||!_standardHairBones[bone])return 0;
+            _standardHairBones[bone]=false;return 1;
+        }
 
         private void BuildHairRig(List<Transform> extraBones, Transform headBone, int headIndex)
+        {foreach(var step in BuildHairRigSteps(extraBones,headBone,headIndex)){}}
+        private System.Collections.Generic.IEnumerable<object> BuildHairRigSteps(List<Transform> extraBones, Transform headBone, int headIndex)
         {
+            yield return null;
             // An explicit VRM spring definition (including an empty one) owns
             // physics selection; do not add a second geometry-based solver.
-            if(_data.VrmSource && _data.HasAuthoredSpringDefinition) return;
+            if(_data.VrmSource && _data.HasAuthoredSpringDefinition) yield break;
             if (headBone == null || headIndex < 0)
             {
-                return;
+                yield break;
             }
 
             MeshData md = null;
@@ -11266,7 +11892,7 @@ namespace MikuPlayerReplacer
             }
             if (md == null || md.Vertices == null || md.Weights == null)
             {
-                return;
+                yield break;
             }
 
             bool[] hair = _imported?LongHairGeometry.HairMask(_data,md,null):new bool[md.Vertices.Length];
@@ -11307,7 +11933,7 @@ namespace MikuPlayerReplacer
             }
             bool[] allHair = _imported ? (bool[])hair.Clone() : null;
 
-            if (_imported)
+            if (_imported && _standardHairPlan == null)
             {
                 // Vertices already driven by the model's own hair bones keep that
                 // rig; only hair bound rigidly to the head needs one built here.
@@ -11323,6 +11949,7 @@ namespace MikuPlayerReplacer
                     hairBone[i] = drivenHair.Contains(_data.Bones[i].Name);
                 for (int v = 0; v < hair.Length; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (!hair[v])
                     {
                         continue;
@@ -11377,6 +12004,7 @@ namespace MikuPlayerReplacer
                 int[] counts = new int[vcount];
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (!hair[v])
                     {
                         continue;
@@ -11402,6 +12030,7 @@ namespace MikuPlayerReplacer
                 bool[] longShell = new bool[vcount];
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (!hair[v])
                     {
                         continue;
@@ -11432,6 +12061,7 @@ namespace MikuPlayerReplacer
                 int tailCount = 0;
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (hair[v] && longShell[FindRoot(parent, v)])
                     {
                         longVert[v] = true;
@@ -11454,6 +12084,7 @@ namespace MikuPlayerReplacer
                 int[] aCounts = new int[vcount];
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (!allHair[v])
                     {
                         continue;
@@ -11477,6 +12108,7 @@ namespace MikuPlayerReplacer
                 bool[] longShellAll = new bool[vcount];
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (!allHair[v])
                     {
                         continue;
@@ -11493,6 +12125,7 @@ namespace MikuPlayerReplacer
                 int visibleCount = 0;
                 for (int v = 0; v < vcount; v++)
                 {
+                        if((v&255)==0)yield return null;
                     if (allHair[v] && longShellAll[FindRoot(parent, v)])
                     {
                         visible[v] = true;
@@ -11507,6 +12140,7 @@ namespace MikuPlayerReplacer
                     // hides with the head, so the view stays clear.
                     for (int v = 0; v < vcount; v++)
                     {
+                        if((v&255)==0)yield return null;
                         if (allHair[v] && md.Vertices[v].y < headY - 0.45f)
                         {
                             visible[v] = true;
@@ -11516,18 +12150,10 @@ namespace MikuPlayerReplacer
                     Logger.LogInfo("Hair visibility: no long shell, keeping " +
                         visibleCount + " vertices below the collarbone.");
                 }
-                else
-                {
-                    // The tails themselves are fine; only the handful of vertices
-                    // right at the root are a problem in first person. Trim those
-                    // instead of touching the rest of the shell.
-                    int rootHidden = HideHairRoots(md, visible);
-                    if (rootHidden > 0)
-                    {
-                        Logger.LogInfo("Hair visibility: hid " + rootHidden +
-                            " root vertices at the head for first person.");
-                    }
-                }
+                HairRootVisibility.Complete(_data,md,_standardHairPlan,_standardHairBones,headIndex,visible);
+                _hairRootCandidates=(bool[])visible.Clone();_hairRootMeshData=md;
+                int hiddenRoots=HideHairRoots(md,visible,_hairRootHideLength.Value);
+                Logger.LogInfo("Hair root hide: band="+_hairRootHideLength.Value+" vertices="+hiddenRoots);
                 _hairVisibleMask = visible;
             }
 
@@ -11537,26 +12163,20 @@ namespace MikuPlayerReplacer
             // for models without MMD physics. Running it here re-weighted hair
             // that the native rig drives and then simulated only the shells its
             // scan happened to find, which is what left parts of the hair stiff.
-            if (_imported && _data.HasNativeHairPhysics && _importedLongHairStrands > 0)
+            if (_useGameNativePmxHair || (_imported && _standardHairPlan==null && _data.HasNativeHairPhysics && _importedLongHairStrands > 0))
             {
                 Logger.LogInfo("Hair physics: native PMX rig in use; skipping synthetic bundles.");
-                return;
+                yield break;
             }
 
             // More joints than the old five: the tail needs to bend along its length
             // to look like hair, not swing around its root like a stiff plank.
             if(_standardHairPlan!=null)
                 for(int v=0;v<longVert.Length;v++) longVert[v]=_standardHairPlan.VertexGroup[v]>=0;
-            const int Segments = 8;
-            const int Bins = Segments + 1;
-            // One chain per tail. Three independent ribbon chains used to run down
-            // each tail, but each simulated on its own: whenever the tail pointed up
-            // (diving, or just after the flip) the three chains settled into different
-            // branches and fanned apart by half a metre. The vertices are skinned
-            // across those chains, so the sheet between them was stretched into long
-            // spikes - far worse than moving the tail as one bundle. A static cross
-            // section has no such failure mode.
-            const int Strands = 1;
+            int Segments = _standardHairPlan!=null?(_hairSegments!=null&&_hairSegments.Value>=4?Mathf.Clamp(_hairSegments.Value,4,16):12):8;
+            int Bins = Segments + 1;
+            // Narrow attached tails retain one column. Broad continuous hair
+            // retains the later transverse grid, without merging tied roots.
             int boneBase = _data.Bones.Count;
             int created = 0;
             List<int>[] binVerts = new List<int>[Bins];
@@ -11571,12 +12191,14 @@ namespace MikuPlayerReplacer
             int bundleCount=_standardHairPlan!=null?_standardHairPlan.Roots.Length:2;
             for (int side = 0; side < bundleCount; side++)
             {
+                yield return null;
                 float sign = _standardHairPlan!=null?(_standardHairPlan.Roots[side].x>=0f?1f:-1f):(side == 0 ? 1f : -1f);
                 List<int> tail = new List<int>();
                 float yMin = float.MaxValue;
                 float yMax = float.MinValue;
                 for (int v = 0; v < md.Vertices.Length; v++)
                 {
+                        if((v&255)==0)yield return null;
                     // Imported models: only the long tail shells take part in the
                     // chain. The cap and the fringe lie on the scalp and must keep
                     // following the head exactly; binding them to a swinging chain
@@ -11601,6 +12223,12 @@ namespace MikuPlayerReplacer
                 }
                 float yRange = yMax - yMin;
 
+                float minX=float.MaxValue,maxX=float.MinValue;
+                foreach(int vertex in tail){minX=Mathf.Min(minX,md.Vertices[vertex].x);maxX=Mathf.Max(maxX,md.Vertices[vertex].x);}
+                int upper=0,central=0;float midX=(minX+maxX)*.5f;
+                foreach(int vertex in tail)if(md.Vertices[vertex].y>yMax-Mathf.Min(.12f,yRange*.25f)){upper++;if(Mathf.Abs(md.Vertices[vertex].x-midX)<(maxX-minX)*.12f)central++;}
+                int Strands=_standardHairPlan!=null&&_standardHairPlan.Roots.Length==1&&maxX-minX>.25f&&(maxX-minX)>yRange*.55f&&central>upper*.05f?Mathf.Clamp(Mathf.CeilToInt((maxX-minX)/.07f)|1,5,9):1;
+
                 // Height slices. The centre of the whole tail inside a slice is the
                 // spine that lateral offsets are measured from.
                 Vector3[] spine = new Vector3[Bins];
@@ -11613,7 +12241,8 @@ namespace MikuPlayerReplacer
                 {
                     int v = tail[t];
                     Vector3 p = md.Vertices[v];
-                    int b = Mathf.FloorToInt((yMax - p.y) / yRange * Bins);
+                    float depth=Mathf.Clamp01((yMax-p.y)/yRange);
+                    int b = Mathf.FloorToInt((_standardHairPlan!=null?Mathf.Pow(depth,1f/1.25f):depth)*Bins);
                     b = Mathf.Clamp(b, 0, Bins - 1);
                     binVerts[b].Add(v);
                     spine[b] += p;
@@ -11627,11 +12256,11 @@ namespace MikuPlayerReplacer
                     }
                 }
                 FillEmptySlices(spine, spineHits);
+                if(_standardHairPlan!=null)spine[0]=MmsVector.Create(spine[0].x,yMax,spine[0].z);
 
                 // The chain runs down the centre of the bundle. Splitting each slice
                 // laterally into several strands is still supported by the weighting
-                // below, but one chain per tail is what keeps the flat sheets from
-                // being pulled apart.
+                // below; broad sheets use the existing transverse constraints.
                 Vector3[,] center = new Vector3[Strands, Bins];
                 int[,] centerHits = new int[Strands, Bins];
                 for (int b = 0; b < Bins; b++)
@@ -11658,7 +12287,7 @@ namespace MikuPlayerReplacer
                         }
                         if (a1 > a0)
                         {
-                            center[s, b] = sum / (a1 - a0);
+                            center[s, b] = MmsVector.Div(sum ,(a1 - a0));
                             centerHits[s, b] = a1 - a0;
                         }
                         else
@@ -11681,6 +12310,8 @@ namespace MikuPlayerReplacer
                     {
                         center[s, b] = one[b];
                     }
+                    if(_standardHairPlan!=null)
+                        center[s,0]=MmsVector.Create(center[s,0].x,yMax,center[s,0].z);
                 }
 
                 int sideBase = boneBase + created * Segments;
@@ -11711,13 +12342,14 @@ namespace MikuPlayerReplacer
                     ClothChain chain = new ClothChain();
                     chain.Name = "Hair " + (side == 0 ? "L" : "R") + _hairChainSerial++;
                     chain.Root = headBone;
+                    chain.SurfaceGroup=Strands>1?side+1:0;chain.SurfaceColumn=s;
                     chain.RestRootRot = headBone.rotation;
                     // A different phase per side, so the two tails do not sway in
                     // lockstep.
                     chain.FlowPhase = (side == 0 ? 0.4f : 2.7f) + s * 1.9f;
                     if(_standardHairPlan!=null) chain.FlowPhase=.4f+side*2.3f;
                     chain.FlowScale = 0.92f + 0.06f * s;
-                    chain.StiffnessScale = 1f - 0.08f * Mathf.Abs(s - 1);
+                    chain.StiffnessScale = 1f - 0.08f * Mathf.Abs(s - (Strands-1)*.5f);
                     chain.Bones = chainBones;
                     chain.RestLocal = new Vector3[Bins];
                     chain.RestDirLocal = new Vector3[Segments];
@@ -11737,17 +12369,17 @@ namespace MikuPlayerReplacer
                     float chainLength = 0f;
                     for (int k = 0; k < Segments; k++)
                     {
-                        Vector3 dir = jointWorld[k + 1] - jointWorld[k];
-                        chain.Length[k] = dir.magnitude;
+                        Vector3 dir = MmsVector.Sub(jointWorld[k + 1] ,jointWorld[k]);
+                        chain.Length[k] = MmsVector.Magnitude(dir);
                         chainLength += chain.Length[k];
                         chain.RestDirLocal[k] =
-                            Quaternion.Inverse(chainBones[k].rotation) * dir.normalized;
+                            MmsRotation.Mul(                            MmsRotation.Inverse(chainBones[k].rotation) ,MmsVector.Normalize(dir));
                         // The bind pose, frozen once. The simulated points live in
                         // world space, so the bone must be posed relative to this
                         // fixed reference; anything relative to the *current* head
                         // rotation turns the player's accumulated yaw into a roll
                         // around the tail's own length (the spinning tips).
-                        chain.RestDirWorld[k] = dir.normalized;
+                        chain.RestDirWorld[k] = MmsVector.Normalize(dir);
                         chain.RestRotWorld[k] = chainBones[k].rotation;
                     }
                     BuildRestFrames(chain.RestDirWorld, chain.RestUpWorld);
@@ -11768,6 +12400,7 @@ namespace MikuPlayerReplacer
                     }
                     CaptureRestRot(chain);
                     chain.Hair = true;
+                    chain.AirGravityScale=1.8f;chain.AirDampScale=2.6f;
                     _clothChains.Add(chain);
                     created++;
                 }
@@ -11780,15 +12413,15 @@ namespace MikuPlayerReplacer
                 {
                     int v = tail[t];
                     Vector3 p = md.Vertices[v];
-                    float f = Mathf.Clamp01((yMax - p.y) / yRange);
-                    float pos = f * Segments;
+                    float pos = _standardHairPlan!=null?(Strands>1?LongHairGeometry.SliceCoordinate(p.y,spine):LongHairGeometry.ChainCoordinate(p,spine))
+                        : Mathf.Clamp01((yMax-p.y)/yRange)*Segments;
                     int b0 = Mathf.Clamp(Mathf.FloorToInt(pos), 0, Segments);
                     int b1 = Mathf.Clamp(b0 + 1, 0, Segments);
                     float frac = Mathf.Clamp01(pos - b0);
 
                     // Strand offsets at this vertex's height, interpolated between
                     // the two nearest slices.
-                    float fc = Mathf.Clamp((yMax - p.y) / yRange * Bins - 0.5f, 0f, Bins - 1f);
+                    float fc = _standardHairPlan!=null?Mathf.Clamp(pos,0f,Bins-1f):Mathf.Clamp((yMax - p.y) / yRange * Bins - 0.5f, 0f, Bins - 1f);
                     int i0 = Mathf.FloorToInt(fc);
                     int i1 = Mathf.Min(i0 + 1, Bins - 1);
                     float tf = fc - i0;
@@ -11836,10 +12469,16 @@ namespace MikuPlayerReplacer
                         {
                             continue;
                         }
-                        int bA = b0 == 0 ? headIndex : sideBase + s * Segments + (b0 - 1);
-                        int bB = b1 == 0 ? headIndex : sideBase + s * Segments + (b1 - 1);
-                        AddWeight(boneIdx, boneW, bA, cw[s] * (1f - frac));
-                        AddWeight(boneIdx, boneW, bB, cw[s] * frac);
+                        int bA = _standardHairPlan!=null?sideBase+s*Segments+Mathf.Min(b0,Segments-1)
+                            : b0 == 0 ? headIndex : sideBase + s * Segments + (b0 - 1);
+                        int bB = _standardHairPlan!=null?sideBase+s*Segments+Mathf.Min(b1,Segments-1)
+                            : b1 == 0 ? headIndex : sideBase + s * Segments + (b1 - 1);
+                        // Only points within one centimetre of this strand connection
+                        // blend into the skull; height alone must not pin a side lock.
+                        float anchor=_standardHairPlan!=null?1f-Mathf.Clamp01(MmsVector.Distance(p,center[s,0])/.01f):0f;
+                        AddWeight(boneIdx,boneW,headIndex,cw[s]*anchor);
+                        AddWeight(boneIdx, boneW, bA, cw[s] * (1f - frac)*(1-anchor));
+                        AddWeight(boneIdx, boneW, bB, cw[s] * frac*(1-anchor));
                     }
                     float total = boneW[0] + boneW[1] + boneW[2] + boneW[3];
                     if (total <= 1e-5f)
@@ -11943,7 +12582,7 @@ namespace MikuPlayerReplacer
         /// </summary>
         private static void BuildRestFrames(Vector3[] dir, Vector3[] up)
         {
-            Vector3 reference = Mathf.Abs(Vector3.Dot(dir[0], Vector3.up)) < 0.9f
+            Vector3 reference = Mathf.Abs(MmsVector.Dot(dir[0], Vector3.up)) < 0.9f
                 ? Vector3.up
                 : Vector3.forward;
             Vector3 cur = reference;
@@ -11951,18 +12590,18 @@ namespace MikuPlayerReplacer
             {
                 if (k > 0)
                 {
-                    cur = Quaternion.FromToRotation(dir[k - 1], dir[k]) * cur;
+                    cur = MmsRotation.Mul(Quaternion.FromToRotation(dir[k - 1], dir[k]) ,cur);
                 }
-                Vector3 u = cur - dir[k] * Vector3.Dot(cur, dir[k]);
-                if (u.sqrMagnitude < 1e-6f)
+                Vector3 u = MmsVector.Sub(cur ,MmsVector.Mul(dir[k] ,MmsVector.Dot(cur, dir[k])));
+                if (MmsVector.SqrMagnitude(u) < 1e-6f)
                 {
-                    u = Vector3.Cross(dir[k], Vector3.forward);
-                    if (u.sqrMagnitude < 1e-6f)
+                    u = MmsVector.Cross(dir[k], Vector3.forward);
+                    if (MmsVector.SqrMagnitude(u) < 1e-6f)
                     {
-                        u = Vector3.Cross(dir[k], Vector3.right);
+                        u = MmsVector.Cross(dir[k], Vector3.right);
                     }
                 }
-                cur = u.normalized;
+                cur = MmsVector.Normalize(u);
                 up[k] = cur;
             }
         }
@@ -11999,7 +12638,7 @@ namespace MikuPlayerReplacer
                 }
                 for (int k = filled + 1; k < b; k++)
                 {
-                    joint[k] = Vector3.Lerp(joint[filled], joint[b],
+                    joint[k] = MmsVector.Lerp(joint[filled], joint[b],
                         (float)(k - filled) / (b - filled));
                 }
                 filled = b;
@@ -12174,7 +12813,7 @@ namespace MikuPlayerReplacer
                         }
                         for (int k = filled + 1; k < b; k++)
                         {
-                            joint[sec, k] = Vector3.Lerp(joint[sec, filled], joint[sec, b],
+                            joint[sec, k] = MmsVector.Lerp(joint[sec, filled], joint[sec, b],
                                 (float)(k - filled) / (b - filled));
                         }
                         filled = b;
@@ -12234,11 +12873,11 @@ namespace MikuPlayerReplacer
                 float totalLen = 0f;
                 for (int k = 0; k < Segments; k++)
                 {
-                    Vector3 dir = jointWorld[k + 1] - jointWorld[k];
-                    chain.Length[k] = dir.magnitude;
+                    Vector3 dir = MmsVector.Sub(jointWorld[k + 1] ,jointWorld[k]);
+                    chain.Length[k] = MmsVector.Magnitude(dir);
                     totalLen += chain.Length[k];
-                    chain.RestDirLocal[k] = Quaternion.Inverse(chainBones[k].rotation) * dir.normalized;
-                    chain.RestDirWorld[k] = dir.normalized;
+                    chain.RestDirLocal[k] = MmsRotation.Mul(MmsRotation.Inverse(chainBones[k].rotation) ,MmsVector.Normalize(dir));
+                    chain.RestDirWorld[k] = MmsVector.Normalize(dir);
                     chain.RestRotWorld[k] = chainBones[k].rotation;
                 }
                 // Same leash as the imported skirts: sway freely, but never fold
@@ -12346,7 +12985,7 @@ namespace MikuPlayerReplacer
                 mesh.SetTriangles(triangleGroups[s], s);
             }
             mesh.bindposes = bindposes;
-            if(_data.Materials.Exists(m=>m.Pbr!=null))mesh.RecalculateTangents();
+            if(md.Tangents!=null)mesh.tangents=md.Tangents;
             mesh.RecalculateBounds();
 
             Material[] materials = new Material[triangleGroups.Length];
@@ -12388,11 +13027,15 @@ namespace MikuPlayerReplacer
         /// otherwise leave the mesh exactly where it was).
         /// </summary>
         private void BakeImportedArmPose(Transform[] bones, Dictionary<string, int> index,
-                                         SourceMap sources)
+            SourceMap sources)
+        {foreach(var step in BakeImportedArmPoseSteps(bones,index,sources)){}}
+        private System.Collections.Generic.IEnumerable<object> BakeImportedArmPoseSteps(Transform[] bones, Dictionary<string, int> index,
+            SourceMap sources)
         {
+            yield return null;
             if (sources == null || _armature == null)
             {
-                return;
+                yield break;
             }
 
             for (int pass = 0; pass < 2; pass++)
@@ -12417,11 +13060,10 @@ namespace MikuPlayerReplacer
                 // Take the game's rest pose from the bind matrices, not from the live
                 // bones: the player may already be swimming when the model is built.
                 Vector3 gameDir =
-                    srcElbow.SmrTransform.TransformPoint(srcElbow.RestLocalPos) -
-                    srcShoulder.SmrTransform.TransformPoint(srcShoulder.RestLocalPos);
+                    MmsVector.Sub(                    srcElbow.SmrTransform.TransformPoint(srcElbow.RestLocalPos) ,                    srcShoulder.SmrTransform.TransformPoint(srcShoulder.RestLocalPos));
                 Vector3 pivot = bones[shoulder].position;
-                Vector3 modelDir = bones[elbow].position - pivot;
-                if (gameDir.sqrMagnitude < 1e-8f || modelDir.sqrMagnitude < 1e-8f)
+                Vector3 modelDir = MmsVector.Sub(bones[elbow].position ,pivot);
+                if (MmsVector.SqrMagnitude(gameDir) < 1e-8f || MmsVector.SqrMagnitude(modelDir) < 1e-8f)
                 {
                     continue;
                 }
@@ -12433,7 +13075,7 @@ namespace MikuPlayerReplacer
                     continue;
                 }
 
-                bones[shoulder].rotation = qWorld * bones[shoulder].rotation;
+                bones[shoulder].rotation = MmsRotation.Mul(qWorld ,bones[shoulder].rotation);
 
                 // Original bind poses already skin the mesh through this bone
                 // rotation. Rewriting vertices as well would apply it twice.
@@ -12447,7 +13089,7 @@ namespace MikuPlayerReplacer
                 }
 
                 Quaternion armRot = _armature.rotation;
-                Quaternion qLocal = Quaternion.Inverse(armRot) * qWorld * armRot;
+                Quaternion qLocal = MmsRotation.Mul(MmsRotation.Mul(MmsRotation.Inverse(armRot) ,qWorld ) ,armRot);
                 Vector3 pivotLocal = _armature.InverseTransformPoint(pivot);
 
                 bool[] inArm = new bool[bones.Length];
@@ -12475,6 +13117,7 @@ namespace MikuPlayerReplacer
                     }
                     for (int v = 0; v < md.Vertices.Length; v++)
                     {
+                        if((v&255)==0)yield return null;
                         BoneWeight w = md.Weights[v];
                         float amount = 0f;
                         if (w.weight0 > 0f && inArm[w.boneIndex0]) amount += w.weight0;
@@ -12485,10 +13128,10 @@ namespace MikuPlayerReplacer
                         {
                             continue;
                         }
-                        Vector3 offset = md.Vertices[v] - pivotLocal;
-                        md.Vertices[v] = md.Vertices[v] + amount * (qLocal * offset - offset);
+                        Vector3 offset = MmsVector.Sub(md.Vertices[v] ,pivotLocal);
+                        md.Vertices[v] = MmsVector.Add(md.Vertices[v] ,MmsVector.Mul(amount ,(MmsVector.Sub(MmsRotation.Mul(qLocal ,offset ) ,offset))));
                         Vector3 n = md.Normals[v];
-                        md.Normals[v] = Vector3.Normalize(n + amount * (qLocal * n - n));
+                        md.Normals[v] = Vector3.Normalize(MmsVector.Add(n ,MmsVector.Mul(amount ,(MmsVector.Sub(MmsRotation.Mul(qLocal ,n ) ,n)))));
                     }
                 }
 
@@ -12551,7 +13194,7 @@ namespace MikuPlayerReplacer
                 // fs2_11...), so the name classifier leaves it unsimulated. Its
                 // joint graph does say what it is, so it is taken anyway.
                 bool graphTail = _data.Bones[i].PhysicsDriven && _data.Bones[i].HasGraphTail;
-                if (_data.Bones[i].IkControl || _data.Bones[i].InferredHair || (PmxConverter.IsSecondaryHair(_data.Bones[i]) && (_data.Bones[i].AuthoredBodyMode==0 || _data.Bones[i].AuthoredKinematic)) || _data.Bones[i].SoftMotion!=null
+                if (_data.Bones[i].IkControl || (!_data.PreserveYybHairLayout && _data.Bones[i].InferredHair) || (!_data.PreserveYybHairLayout && PmxConverter.IsSecondaryHair(_data.Bones[i]) && (_data.Bones[i].AuthoredBodyMode==0 || _data.Bones[i].AuthoredKinematic)) || _data.Bones[i].SoftMotion!=null
                     || (PmxConverter.MotionKind(_data.Bones[i]) == 0 && !graphTail)
                     || _standardHairBones!=null && _standardHairBones[i])
                 {
@@ -12707,7 +13350,7 @@ namespace MikuPlayerReplacer
             {
                 Transform current = bones[chain[k]], previous = bones[chain[k - 1]];
                 if (current != null && previous != null
-                    && (current.position - previous.position).sqrMagnitude < 0.000004f)
+                    && MmsVector.SqrMagnitude((MmsVector.Sub(current.position ,previous.position))) < 0.000004f)
                     chain.RemoveAt(k);
             }
             // MMD cloth rigs put one bone - and one rigid body - on each skirt
@@ -12730,9 +13373,30 @@ namespace MikuPlayerReplacer
             }
 
             Transform root = chainBones[0].parent;
-            if (root == null)
+            if (_verbose.Value)
             {
-                return false;
+                Logger.LogInfo("Hair root probe: bone=" + chainBones[0].name
+                    + " parent=" + (chainBones[0].parent != null ? chainBones[0].parent.name : "null")
+                    + " segments=" + chain.Count
+                    + " head=" + chainBones[0].position.ToString("F3")
+                    + " tail=" + chainBones[chain.Count - 1].position.ToString("F3")
+                    + " headBone=" + (_headBone != null ? _headBone.name : "null"));
+            }
+            // A strand whose root lost its parent (the converter folded every
+            // ancestor away) would hang from the model root and stay behind when
+            // the head turns - the one wispy lock that never follows. Re-attach it
+            // to the head bone, keeping its world pose.
+            if (root == null || root == _armature)
+            {
+                if (_headBone != null && chainBones[0] != _headBone)
+                {
+                    chainBones[0].SetParent(_headBone, true);
+                    root = _headBone;
+                }
+                if (root == null)
+                {
+                    return false;
+                }
             }
 
             int bins = segments + 1;
@@ -12754,28 +13418,28 @@ namespace MikuPlayerReplacer
                 Vector3 offset = graphTail
                     ? _data.Bones[chain[0]].GraphTail
                     : _data.Bones[chain[0]].Tail;
-                tail = chainBones[0].TransformPoint(offset) - chainBones[0].position;
-                if(_data.Bones[chain[0]].Spring!=null && tail.sqrMagnitude<1e-8f)
+                tail = MmsVector.Sub(chainBones[0].TransformPoint(offset) ,chainBones[0].position);
+                if(_data.Bones[chain[0]].Spring!=null && MmsVector.SqrMagnitude(tail)<1e-8f)
                 {
-                    Vector3 direction=chainBones[0].position-root.position;
-                    tail=(direction.sqrMagnitude>1e-8f?direction.normalized:root.up)*(.07f*Math.Abs(_container.lossyScale.x));
+                    Vector3 direction=MmsVector.Sub(chainBones[0].position,root.position);
+                    tail=MmsVector.Mul((MmsVector.SqrMagnitude(direction)>1e-8f?MmsVector.Normalize(direction):root.up),(.07f*Math.Abs(_container.lossyScale.x)));
                 }
             }
             else
             {
-                tail = chainBones[segments - 1].position - chainBones[segments - 2].position;
+                tail = MmsVector.Sub(chainBones[segments - 1].position ,chainBones[segments - 2].position);
             }
-            float tailLen = tail.magnitude;
+            float tailLen = MmsVector.Magnitude(tail);
             if (tailLen < 1e-4f)
             {
                 return false;
             }
-            joint[segments] = chainBones[segments - 1].position + tail;
+            joint[segments] = MmsVector.Add(chainBones[segments - 1].position ,tail);
 
             float total = 0f;
             for (int k = 0; k < segments; k++)
             {
-                float len = Vector3.Distance(joint[k], joint[k + 1]);
+                float len = MmsVector.Distance(joint[k], joint[k + 1]);
                 if (len < 0.002f)
                 {
                     return false;
@@ -12791,12 +13455,40 @@ namespace MikuPlayerReplacer
             //    rigid - if it is bound to the solver it crawls over the skull.
             string rootName = _data.Bones[chain[0]].Name;
             bool hair = PmxConverter.IsSecondaryHair(_data.Bones[chain[0]]);
-            bool skirt = PmxConverter.IsSecondarySkirt(_data.Bones[chain[0]]);
+            bool skirt = PmxConverter.IsSecondarySkirt(_data.Bones[chain[0]]) || (!hair && PmxConverter.IsSkirtName(rootName));
+            if(!hair&&!skirt&&(root.name=="hips"||root.name=="lower_body"||root.name=="spine_1")&&joint[segments].y<root.position.y-.08f*Mathf.Abs(_container.lossyScale.x))skirt=true;
             // A lattice link is cloth whether or not its name says so.
             // Checked after the skirt: "petticoat" contains "coat".
             bool clothes = !hair && !skirt
                 && (graphTail || PmxConverter.IsSecondaryClothes(_data.Bones[chain[0]]));
             light = hair && (PmxConverter.MotionKind(_data.Bones[chain[0]]) & PmxConverter.MotionLightHair) != 0;
+            // The classifier stores the motion kind, and the kind that reaches the
+            // solver is a single int: a strand whose name is plain fringe (前髪,
+            // bangs, fringe, ahoge, hair bun) can arrive here without the light bit.
+            // The name is the authority the style rules are written against, so
+            // consult it directly instead of trusting the packed bit alone.
+            if (hair && !light)
+            {
+                light = PmxConverter.IsLightHairName(rootName) || IsHairBunName(rootName);
+            }
+            // A short strand that never leaves the skull is the fringe/bun case even
+            // when the author named it HairA2 / HairD1: bangs, a bun and the
+            // sideburn locks are authored against the scalp, so they are not
+            // collided at all. Their whole freedom is the FringeSway leash, which
+            // is what keeps them from cutting into the face. Long strands keep the
+            // full solver and body contact.
+            // A short PMX sub-chain can be a long strand's tip. Descending from
+            // the head does not make it fringe; use actual scalp proximity below.
+            if(hair&&!light&&_headBone!=null && total<.4f*Mathf.Abs(_container.lossyScale.x))
+            {
+                bool scalp=true;float scale=Mathf.Abs(_container.lossyScale.x);
+                for(int k=0;k<joint.Length;k++)
+                {
+                    Vector3 p=_headBone.InverseTransformPoint(joint[k]);
+                    if(p.y<-.18f||MmsVector.SqrMagnitude(p)>.25f*.25f){scalp=false;break;}
+                }
+                if(scalp)light=true;
+            }
             // MMD itself simulates these bones through rigid bodies. Its own
             // joints and springs are the authority on whether a chain moves, so
             // the geometric filters below must not reject a strand the author
@@ -12833,7 +13525,7 @@ namespace MikuPlayerReplacer
                 bool hugs = true;
                 for (int k = 0; k <= segments; k++)
                 {
-                    if ((joint[k] - _headBone.position).sqrMagnitude > reach * reach)
+                    if (MmsVector.SqrMagnitude((MmsVector.Sub(joint[k] ,_headBone.position))) > reach * reach)
                     {
                         hugs = false;
                         break;
@@ -12849,12 +13541,14 @@ namespace MikuPlayerReplacer
             ch.Name = "Strand " + index + " (" + rootName + ")"
                 + (skirt ? " [skirt]" : light ? " [light]" : hair ? "" : " [accessory]");
             ch.Light = light;
+            ch.Limit = light || IsHairBunName(rootName);
             ch.Skirt = skirt;
+            ch.Cloth = skirt && !PmxConverter.IsSecondarySkirt(_data.Bones[chain[0]]) && !PmxConverter.IsSkirtName(rootName); // Keep existing author-skirt collision sizing; inferred waist garments need the cloth shell.
             ch.Root = root;
             ch.Spring = _data.Bones[chain[0]].Spring;
             if(ch.Spring!=null)
             {
-                if(skirt) ch.SpringSwingLimit=20f*Mathf.Deg2Rad;
+                if(skirt) ch.SpringSwingLimit=20f*MmsMath.Deg2Rad;
                 // Headwear should retain a small secondary sway without turning
                 // inside out during acceleration. Keep hair/cloth unrestricted.
                 foreach(int boneIndex in chain)
@@ -12862,7 +13556,7 @@ namespace MikuPlayerReplacer
                     string name=_data.Bones[boneIndex].Name.ToLowerInvariant();
                     if(name.StartsWith("hat",StringComparison.Ordinal)
                         ||name.Contains("_hat")||name.Contains("helmet")||name.Contains("帽"))
-                        ch.SpringSwingLimit=25f*Mathf.Deg2Rad;
+                        ch.SpringSwingLimit=25f*MmsMath.Deg2Rad;
                 }
                 ch.SpringColliderBones=new Transform[ch.Spring.Colliders.Count];
                 for(int c=0;c<ch.SpringColliderBones.Length;c++)
@@ -12919,13 +13613,14 @@ namespace MikuPlayerReplacer
                 ch.StiffnessScale = 1.8f;
                 ch.GravityScale = 0.55f;
                 ch.DampingScale = 1.2f;
+                ch.AirDampScale = 3f;
                 ch.MaxLag = 0.055f * Mathf.Max(0.5f, _container.lossyScale.x);
             }
             else
             {
                 ch.FlowScale = 0.95f;
                 ch.StiffnessScale = 0.9f;
-                if (hair)
+                if (hair || total >= 0.30f)
                 {
                     // Dry hair has real weight: nearly full gravity instead of the
                     // near-neutral buoyancy it has in water, and enough air drag to
@@ -12934,11 +13629,15 @@ namespace MikuPlayerReplacer
                     // tail swinging top-to-bottom several times before it hung
                     // straight, which read as weightless. These factors only touch
                     // the dry portion, so swimming is unchanged.
+                    // A long hanging accessory (coat tail, sash, strap) is the same
+                    // piece of physics once it is above water: at 1 m it keeps
+                    // swinging for seconds on the plain air damping, so it gets the
+                    // same dry profile. Short accessories and hats keep the old one.
                     ch.AirGravityScale = 1.8f;
                     ch.AirDampScale = 2.6f;
                 }
             }
-            if (single && ch.MaxLag <= 0f)
+            if (single && !hair && ch.MaxLag <= 0f)
             {
                 // A one-segment panel has no bend spring to catch it after a
                 // sudden stop, so it can flip past its authored angle and stay
@@ -12966,10 +13665,10 @@ namespace MikuPlayerReplacer
             }
             for (int k = 0; k < segments; k++)
             {
-                Vector3 dir = joint[k + 1] - joint[k];
-                ch.Length[k] = dir.magnitude;
+                Vector3 dir = MmsVector.Sub(joint[k + 1] ,joint[k]);
+                ch.Length[k] = MmsVector.Magnitude(dir);
                 dir /= ch.Length[k];
-                ch.RestDirLocal[k] = Quaternion.Inverse(chainBones[k].rotation) * dir;
+                ch.RestDirLocal[k] = MmsRotation.Mul(MmsRotation.Inverse(chainBones[k].rotation) ,dir);
                 ch.RestDirWorld[k] = dir;
                 ch.RestRotWorld[k] = chainBones[k].rotation;
             }
@@ -12998,6 +13697,7 @@ namespace MikuPlayerReplacer
                     if(definition.AuthoredBodyMode>0){definitions++;drag+=definition.AuthoredDrag;}
                 }
                 ch.HasAuthoredHairPhysics=definitions>0;
+                if(definitions>0)ch.Limit=true;
                 // Authored static roots stay on the animated skeleton; only the
                 // dynamic continuation enters the solver. No scalp-distance guess.
                 if(definitions>0)ch.DampingScale=Mathf.Lerp(.75f,2f,Mathf.Clamp01(drag/definitions));
@@ -13062,6 +13762,10 @@ namespace MikuPlayerReplacer
             public float Cap;        // vertical falloff length beyond the ends
             public bool Leg;         // thighs/calves/ankles take the skirt clearance
             public bool Arm;         // clavicle/arm/hand; ignored by skirts and clothes
+            // Shoulder/upper-arm stacks also collide with hair. Shoulder-length
+            // hair drapes over them, while the forearm and hand are left out so
+            // a raised hand does not flick the whole strand.
+            public bool Shoulder;
             public bool Limb;        // arm or leg; obeys the LimbCollision switch
             // Extra clearance while the leg is moving fast. A running thigh covers
             // several centimetres between two frames and the cloth lags behind it,
@@ -13085,7 +13789,7 @@ namespace MikuPlayerReplacer
         // replaced, without the simulation running.
         private static void CaptureRestRot(ClothChain ch)
         {
-            ch.RestRootInverse = Quaternion.Inverse(ch.RestRootRot);
+            ch.RestRootInverse = MmsRotation.Inverse(ch.RestRootRot);
             if (ch.Bones == null || ch.Bones.Length == 0)
             {
                 ch.RestLocalRot = null;
@@ -13098,9 +13802,14 @@ namespace MikuPlayerReplacer
                 ch.RestLocalRot[i] = ch.Bones[i] != null
                     ? ch.Bones[i].localRotation
                     : Quaternion.identity;
-                ch.RestAimToBone[i] = Quaternion.Inverse(Quaternion.LookRotation(
-                    ch.RestDirWorld[i], ch.RestUpWorld[i])) * ch.RestRotWorld[i];
+                ch.RestAimToBone[i] = MmsRotation.Mul(MmsRotation.Inverse(Quaternion.LookRotation(
+                    ch.RestDirWorld[i], ch.RestUpWorld[i])) ,ch.RestRotWorld[i]);
             }
+        }
+
+        private static bool RigidLight(ClothChain ch)
+        {
+            return ch.Light&&!ch.ArticulatedLight;
         }
 
         private static void RestPoseChain(ClothChain ch)
@@ -13115,12 +13824,13 @@ namespace MikuPlayerReplacer
                 Transform b = ch.Bones[i];
                 if (b != null)
                 {
-                    b.localRotation = ch.RestLocalRot[i];
+                    if(ch.Hair&&!RigidLight(ch)){b.position=ch.Root.TransformPoint(ch.RestLocal[i]);b.rotation=MmsRotation.Mul(MmsRotation.Mul(ch.Root.rotation,ch.RestRootInverse),ch.RestRotWorld[i]);}
+                    else b.localRotation = ch.RestLocalRot[i];
                 }
             }
             // Re-anchor on the next enabled frame instead of easing from wherever
             // the last simulated pose left the strand.
-            ch.HasLastRoot = false;
+            ch.HasLastRoot = false;ch.ShortSleeping=false;ch.ShortRestTime=0f;ch.ShortRestMin=null;ch.ShortFilteredRotation=null;
             ch.HasSheetFrame = false;
             ch.HasRoll = false;
         }
@@ -13179,11 +13889,14 @@ namespace MikuPlayerReplacer
         // pose. Falls back to the hand-tuned capsules when a model has no usable
         // skin weights.
         private void BuildBodySlices()
+        {foreach(var step in BuildBodySlicesSteps()){}}
+        private System.Collections.Generic.IEnumerable<object> BuildBodySlicesSteps()
         {
+            yield return null;
             _bodySlices.Clear();
             if (_container == null)
             {
-                return;
+                yield break;
             }
 
             List<Vector3>[] points = new List<Vector3>[FittedBodyBones.Length];
@@ -13196,11 +13909,13 @@ namespace MikuPlayerReplacer
             for (int r = 0; r < sources.Length; r++)
             {
                 SkinnedMeshRenderer smr = sources[r];
-                if (smr == null || smr.sharedMesh == null || smr.bones == null)
+                if (smr == null || smr.sharedMesh == null)
                 {
                     continue;
                 }
                 Mesh mesh = smr.sharedMesh;
+                Transform[] meshBones=smr.bones;
+                var boneInverse=new Matrix4x4[meshBones.Length];for(int k=0;k<meshBones.Length;k++)if(meshBones[k]!=null)boneInverse[k]=meshBones[k].worldToLocalMatrix;
                 Vector3[] verts = mesh.vertices;
                 BoneWeight[] weights = mesh.boneWeights;
                 if (verts.Length == 0 || weights == null || weights.Length != verts.Length)
@@ -13209,10 +13924,10 @@ namespace MikuPlayerReplacer
                 }
                 // Bone instance -> index into FittedBodyBones.
                 Dictionary<Transform, int> fitOf =
-                    new Dictionary<Transform, int>(smr.bones.Length);
-                for (int b = 0; b < smr.bones.Length; b++)
+                    new Dictionary<Transform, int>(meshBones.Length);
+                for (int b = 0; b < meshBones.Length; b++)
                 {
-                    Transform bone = smr.bones[b];
+                    Transform bone = meshBones[b];
                     if (bone == null || fitOf.ContainsKey(bone))
                     {
                         continue;
@@ -13232,26 +13947,51 @@ namespace MikuPlayerReplacer
                     continue;
                 }
                 Matrix4x4 meshToWorld = smr.transform.localToWorldMatrix;
+                // Hair sits on top of the skull, so fitting the head stack to every
+                // vertex the head bone drives inflates it by the whole hairstyle: the
+                // strands then start *inside* their own collider, the authored-overlap
+                // allowance cancels the contact, and hair sweeps straight through the
+                // face. Exclude hair-material vertices from the head stack only.
+                bool[] hairVertex = new bool[verts.Length];
+                Material[] sharedMats = smr.sharedMaterials;
+                for (int s = 0; s < mesh.subMeshCount && s < sharedMats.Length; s++)
+                {
+                    Material mat = sharedMats[s];
+                    if (mat == null || !LongHairGeometry.IsHairMaterialName(mat.name))
+                    {
+                        continue;
+                    }
+                    int[] tris = mesh.GetTriangles(s);
+                    for (int t = 0; t < tris.Length; t++)
+                    {
+                        if (tris[t] >= 0 && tris[t] < hairVertex.Length) hairVertex[tris[t]] = true;
+                    }
+                }
                 for (int v = 0; v < verts.Length; v++)
                 {
+                    if((v&255)==0)yield return null;
                     BoneWeight bw = weights[v];
                     int bi = bw.boneIndex0;
                     float best = bw.weight0;
                     if (bw.weight1 > best) { best = bw.weight1; bi = bw.boneIndex1; }
                     if (bw.weight2 > best) { best = bw.weight2; bi = bw.boneIndex2; }
                     if (bw.weight3 > best) { best = bw.weight3; bi = bw.boneIndex3; }
-                    if (best < 0.5f || bi < 0 || bi >= smr.bones.Length)
+                    if (best < 0.5f || bi < 0 || bi >= meshBones.Length)
                     {
                         continue;
                     }
-                    Transform bone = smr.bones[bi];
+                    Transform bone = meshBones[bi];
                     int fit;
                     if (bone == null || !fitOf.TryGetValue(bone, out fit))
                     {
                         continue;
                     }
+                    if (hairVertex[v] && FittedBodyBones[fit] == "head_rig")
+                    {
+                        continue;
+                    }
                     Vector3 world = meshToWorld.MultiplyPoint3x4(verts[v]);
-                    points[fit].Add(bone.InverseTransformPoint(world));
+                    points[fit].Add(boneInverse[bi].MultiplyPoint3x4(world));
                 }
             }
 
@@ -13263,6 +14003,7 @@ namespace MikuPlayerReplacer
             int rings = 0;
             for (int i = 0; i < FittedBodyBones.Length; i++)
             {
+                yield return null;
                 List<Vector3> list = points[i];
                 if (list.Count < 48)
                 {
@@ -13289,6 +14030,7 @@ namespace MikuPlayerReplacer
                 }
                 for (int v = 0; v < list.Count; v++)
                 {
+                    if((v&255)==0)yield return null;
                     Vector3 p = list[v];
                     int k = Mathf.FloorToInt((p.y - lo) / step);
                     if (k < 0 || k >= BodySliceCount)
@@ -13312,6 +14054,7 @@ namespace MikuPlayerReplacer
                     float lz = float.MaxValue, hz = float.MinValue;
                     for (int v = 0; v < slab.Count; v++)
                     {
+                    if((v&255)==0)yield return null;
                         Vector3 p = slab[v];
                         if (p.x < lx) lx = p.x;
                         if (p.x > hx) hx = p.x;
@@ -13332,6 +14075,7 @@ namespace MikuPlayerReplacer
                     float[] us = new float[slab.Count];
                     for (int v = 0; v < slab.Count; v++)
                     {
+                    if((v&255)==0)yield return null;
                         float dx = (slab[v].x - cx) / rx;
                         float dz = (slab[v].z - cz) / rz;
                         us[v] = Mathf.Sqrt(dx * dx + dz * dz);
@@ -13347,7 +14091,7 @@ namespace MikuPlayerReplacer
                         sane = false;
                         break;
                     }
-                    frames[k] = new Vector3(cx, lo + (k + 0.5f) * step, cz);
+                    frames[k] = MmsVector.Create(cx, lo + (k + 0.5f) * step, cz);
                     radii[k] = new Vector2(rx, rz);
                     filled[k] = true;
                 }
@@ -13385,7 +14129,7 @@ namespace MikuPlayerReplacer
                     int src = j >= 0
                         ? (m < BodySliceCount && (m - k) < (k - j) ? m : j)
                         : m;
-                    frames[k] = new Vector3(frames[src].x, lo + (k + 0.5f) * step,
+                    frames[k] = MmsVector.Create(frames[src].x, lo + (k + 0.5f) * step,
                         frames[src].z);
                     radii[k] = radii[src];
                 }
@@ -13403,7 +14147,7 @@ namespace MikuPlayerReplacer
                 {
                     Vector3 f = frames[k];
                     float r = Mathf.Max(radii[k].x, radii[k].y);
-                    bound = Mathf.Max(bound, new Vector3(f.x, f.y, f.z).magnitude + r);
+                    bound = Mathf.Max(bound, MmsVector.Magnitude(MmsVector.Create(f.x, f.y, f.z)) + r);
                 }
                 // The stack is expressed in bone space and the rejection test runs
                 // in world space, so the bound has to carry the bone's world scale
@@ -13417,6 +14161,9 @@ namespace MikuPlayerReplacer
                 string name = FittedBodyBones[i];
                 slices.Leg = IsLegBone(name);
                 slices.Arm = IsArmBone(name);
+                slices.Shoulder = name.StartsWith("clav", StringComparison.Ordinal)
+                    || name.StartsWith("shoulder", StringComparison.Ordinal)
+                    || name.StartsWith("arm_twist", StringComparison.Ordinal);
                 slices.Limb = slices.Leg || slices.Arm;
                 _bodySlices.Add(slices);
                 rings += BodySliceCount;
@@ -13457,7 +14204,10 @@ namespace MikuPlayerReplacer
         // the bare joint, so a tie is not shoved off the chest and a twintail is
         // not half buried while its bone is exactly on the skin.
         private void MeasureClothPadding()
+        {foreach(var step in MeasureClothPaddingSteps()){}}
+        private System.Collections.Generic.IEnumerable<object> MeasureClothPaddingSteps()
         {
+            yield return null;
             for (int c = 0; c < _clothChains.Count; c++)
             {
                 _clothChains[c].Padding = null;
@@ -13465,29 +14215,31 @@ namespace MikuPlayerReplacer
             }
             if (_clothChains.Count == 0)
             {
-                return;
+                yield break;
             }
 
             int chains = _clothChains.Count;
             Dictionary<Transform, List<KeyValuePair<int, int>>> owner =
                 new Dictionary<Transform, List<KeyValuePair<int, int>>>();
             Vector3[][] rest = new Vector3[chains][];
+            Quaternion[][] inverseRot=new Quaternion[chains][];
             List<Vector3>[][] joint = new List<Vector3>[chains][];
             for (int c = 0; c < chains; c++)
             {
                 ClothChain ch = _clothChains[c];
                 if (ch.Bones == null || ch.Bones.Length == 0)
                 {
-                    rest[c] = new Vector3[0];
+                    rest[c] = new Vector3[0];inverseRot[c]=new Quaternion[0];
                     joint[c] = new List<Vector3>[0];
                     continue;
                 }
-                rest[c] = new Vector3[ch.Bones.Length];
+                rest[c] = new Vector3[ch.Bones.Length];inverseRot[c]=new Quaternion[ch.Bones.Length];
                 joint[c] = new List<Vector3>[ch.Bones.Length];
                 for (int j = 0; j < ch.Bones.Length; j++)
                 {
                     Transform b = ch.Bones[j];
                     rest[c][j] = b != null ? b.position : Vector3.zero;
+                    inverseRot[c][j]=b!=null?MmsRotation.Inverse(b.rotation):Quaternion.identity;
                     joint[c][j] = new List<Vector3>(16);
                     // The first joint is usually a shared body bone (the hips for
                     // the skirt, the head for the tails), so it dominates a huge
@@ -13508,18 +14260,19 @@ namespace MikuPlayerReplacer
             }
             if (owner.Count == 0)
             {
-                return;
+                yield break;
             }
 
             SkinnedMeshRenderer[] sources = { _bodyRenderer, _headRenderer, _hairRenderer };
             for (int r = 0; r < sources.Length; r++)
             {
                 SkinnedMeshRenderer smr = sources[r];
-                if (smr == null || smr.sharedMesh == null || smr.bones == null)
+                if (smr == null || smr.sharedMesh == null)
                 {
                     continue;
                 }
                 Mesh mesh = smr.sharedMesh;
+                Transform[] meshBones=smr.bones;
                 Vector3[] verts = mesh.vertices;
                 BoneWeight[] weights = mesh.boneWeights;
                 if (verts.Length == 0 || weights == null || weights.Length != verts.Length)
@@ -13529,17 +14282,18 @@ namespace MikuPlayerReplacer
                 Matrix4x4 meshToWorld = smr.transform.localToWorldMatrix;
                 for (int v = 0; v < verts.Length; v++)
                 {
+                    if((v&255)==0)yield return null;
                     BoneWeight bw = weights[v];
                     int bi = bw.boneIndex0;
                     float best = bw.weight0;
                     if (bw.weight1 > best) { best = bw.weight1; bi = bw.boneIndex1; }
                     if (bw.weight2 > best) { best = bw.weight2; bi = bw.boneIndex2; }
                     if (bw.weight3 > best) { best = bw.weight3; bi = bw.boneIndex3; }
-                    if (best < 0.5f || bi < 0 || bi >= smr.bones.Length)
+                    if (best < 0.5f || bi < 0 || bi >= meshBones.Length)
                     {
                         continue;
                     }
-                    Transform bone = smr.bones[bi];
+                    Transform bone = meshBones[bi];
                     List<KeyValuePair<int, int>> owned;
                     if (bone == null || !owner.TryGetValue(bone, out owned))
                     {
@@ -13559,8 +14313,9 @@ namespace MikuPlayerReplacer
                             // chain instead of following the frozen bind pose.
                             Transform jb = _clothChains[c].Bones[nearest];
                             s.Add(jb != null
-                                ? Quaternion.Inverse(jb.rotation) * (world - closest)
-                                : world - closest);
+                                ? MmsRotation.Mul(inverseRot[c][nearest] ,(MmsVector.Sub(world ,closest))
+)
+                                : MmsVector.Sub(world ,closest));
                         }
                     }
                 }
@@ -13597,7 +14352,7 @@ namespace MikuPlayerReplacer
                     float spread = 0f;
                     for (int k = 0; k < samples.Count; k++)
                     {
-                        spread += (samples[k] - mean).magnitude;
+                        spread += MmsVector.Magnitude((MmsVector.Sub(samples[k] ,mean)));
                     }
                     spread /= samples.Count;
                     shell[j] = mean;
@@ -13638,19 +14393,19 @@ namespace MikuPlayerReplacer
             if (pts.Length == 1)
             {
                 closest = pts[0];
-                return Vector3.Distance(pts[0], p);
+                return MmsVector.Distance(pts[0], p);
             }
             float best = float.MaxValue;
             for (int k = 0; k + 1 < pts.Length; k++)
             {
                 Vector3 a = pts[k];
-                Vector3 ab = pts[k + 1] - a;
-                float len2 = ab.sqrMagnitude;
+                Vector3 ab = MmsVector.Sub(pts[k + 1] ,a);
+                float len2 = MmsVector.SqrMagnitude(ab);
                 float t = len2 > 1e-10f
-                    ? Mathf.Clamp01(Vector3.Dot(p - a, ab) / len2)
+                    ? Mathf.Clamp01(MmsVector.Dot(MmsVector.Sub(p ,a), ab) / len2)
                     : 0f;
-                Vector3 q = a + ab * t;
-                float d = (p - q).sqrMagnitude;
+                Vector3 q = MmsVector.Add(a ,MmsVector.Mul(ab ,t));
+                float d = MmsVector.SqrMagnitude((MmsVector.Sub(p ,q)));
                 if (d < best)
                 {
                     best = d;
@@ -13681,7 +14436,7 @@ namespace MikuPlayerReplacer
                     s.MotionPad = 0f;
                     continue;
                 }
-                float moved = (p - s.LastPos).magnitude;
+                float moved = MmsVector.Magnitude((MmsVector.Sub(p ,s.LastPos)));
                 s.LastPos = p;
                 float target = Mathf.Clamp(moved * 0.6f, 0f, 0.04f);
                 // Fast attack, slower release: a leg that stops should not pop the
@@ -13760,7 +14515,7 @@ namespace MikuPlayerReplacer
                 // The head bone sits at the neck joint; the skull's centre is a
                 // little above it. The radius is deliberately inside the face, so
                 // the fringe rests on the forehead instead of being ejected.
-                Vector3 skull = head.position + head.up * (0.085f * s);
+                Vector3 skull = MmsVector.Add(head.position ,MmsVector.Mul(head.up ,(0.085f * s)));
                 _colliders.Add(Collider(skull, skull, 0.09f * s));
                 if (chest != null)
                 {
@@ -13840,46 +14595,75 @@ namespace MikuPlayerReplacer
             return c;
         }
 
+        private bool ResolveFinalHairContact(ClothChain ch)
+        {
+            if(_mmdHair==null||!ch.Hair||RigidLight(ch))return false;
+            bool changed=false;
+            Quaternion restFrame=MmsRotation.Mul(ch.Root.rotation,ch.RestRootInverse);
+            for(int i=1;i<ch.Points.Length;i++)
+            {
+                int a=Math.Min(i-1,ch.Bones.Length-1),b=Math.Min(i,ch.Bones.Length-1);
+                Vector3 rest0=ch.Root.TransformPoint(ch.RestLocal[i-1]),rest1=ch.Root.TransformPoint(ch.RestLocal[i]);
+                Vector3 shell0=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(restFrame,ch.RestRotWorld[a]),ch.Shell[a]):Vector3.zero;
+                Vector3 shell1=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(restFrame,ch.RestRotWorld[b]),ch.Shell[b]):Vector3.zero;
+                Vector3 previous=ch.Points[i];
+                Vector3 origin=ch.Points[i-1];
+                Vector3 currentShell0=ShellOffset(ch,a),currentShell1=ShellOffset(ch,b);
+                float length=ch.Length[i-1],padding=JointPad(ch,i,b);
+                ch.Points[i]=ch.Light
+                    ? _mmdHair.ResolveHeadSurface(ch.Bones[a],origin,previous,length,rest0,rest1,currentShell0,currentShell1,padding,shell0,shell1,true)
+                    : _mmdHair.ResolveRestShellSurface(ch.Bones[a],origin,previous,length,rest0,rest1,currentShell0,currentShell1,padding,shell0,shell1);
+                if(MmsVector.SqrMagnitude((MmsVector.Sub(ch.Points[i],previous)))>1e-8f)changed=true;
+            }
+            return changed;
+        }
+
         private void ResolveClothCollision(ClothChain ch)
         {
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            try {ResolveClothCollisionCore(ch);}
+            finally {long elapsed=System.Diagnostics.Stopwatch.GetTimestamp()-started;if(ch.Hair){_hairContactTicks+=elapsed;_hairContactCalls++;}else{_clothContactTicks+=elapsed;_clothContactCalls++;}}
+        }
+        private void ResolveClothCollisionCore(ClothChain ch)
+        {
             int joints = ch.Points.Length;
-            if(ch.Hair && _mmdHair!=null)
+            // The root transform is constant for the whole solve; cache its matrix
+            // instead of calling TransformPoint for every rest sample.
+            Matrix4x4 rootMatrix = ch.Root.localToWorldMatrix;
+            Quaternion restFrame = MmsRotation.Mul(ch.Root.rotation ,ch.RestRootInverse);
+            if(_mmdHair!=null&&(ch.Hair||ch.AuthoredClothCollision))
             {
-                for(int i=ch.ScalpSegments+1;i<joints;i++)
+                for(int i=1;i<joints;i++)
                 {
-                    int bone=Mathf.Min(i-1,ch.Bones.Length-1);
-                    ch.Points[i]=_mmdHair.ResolveSurface(ch.Bones[bone],ch.Points[i-1],ch.Points[i],ch.Length[i-1],
-                        ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized,
-                        ShellOffset(ch,bone),ShellOffset(ch,Mathf.Min(i,ch.Bones.Length-1)),0f);
+                    int b0=Mathf.Min(i-1,ch.Bones.Length-1),b1=Mathf.Min(i,ch.Bones.Length-1);
+                    Vector3 origin=ch.Points[i-1],rest0=rootMatrix.MultiplyPoint3x4(ch.RestLocal[i-1]),rest1=rootMatrix.MultiplyPoint3x4(ch.RestLocal[i]);
+                    Vector3 restShell0=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(restFrame,ch.RestRotWorld[b0]),ch.Shell[b0]):Vector3.zero;
+                    Vector3 restShell1=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(restFrame,ch.RestRotWorld[b1]),ch.Shell[b1]):Vector3.zero;
+                    if(!ch.Light)
+                    {
+                        Vector3 point=ch.Points[i];
+                        _mmdHair.ResolveDistributed(ch.Bones[b0],ref origin,ref point,i==1,rest0,rest1,
+                            ShellOffset(ch,b0),ShellOffset(ch,b1),JointPad(ch,i,b1),restShell0,restShell1,ch.Hair&&_hairContactSamples!=null?_hairContactSamples.Value:4);
+                        ch.Points[i-1]=origin;ch.Points[i]=point;
+                    }
+                    else ch.Points[i]=_mmdHair.ResolveRestShellSurface(ch.Bones[b0],origin,ch.Points[i],ch.Length[i-1],rest0,rest1,
+                        ShellOffset(ch,b0),ShellOffset(ch,b1),JointPad(ch,i,b1),restShell0,restShell1);
                 }
                 return;
             }
+            // 0.1.5 hair used the same fitted body stacks and capsules as cloth.
+            // The later MMD-obstacle/ellipse paths changed the look, so they are
+            // gone; every chain goes through PushSampleOutOfBody below.
             SelectSlicesFor(ch);
-            if(ch.Hair)
+            ch.DebugSlices = _activeSlices.Count;
+            ch.DebugHeadSlice = false;
+            for (int s = 0; s < _activeSlices.Count; s++)
             {
-                for(int i=ch.ScalpSegments+1;i<joints;i++)
+                if (_headBone != null && _activeSlices[s].Bone == _headBone)
                 {
-                    Vector3 origin=ch.Points[i-1],point=ch.Points[i];
-                    Vector3 rest=ch.Root.TransformVector(ch.RestLocal[i]-ch.RestLocal[i-1]).normalized;
-                    int b0=Mathf.Min(i-1,ch.Bones.Length-1),b1=Mathf.Min(i,ch.Bones.Length-1);
-                    Vector3 shell0=ShellOffset(ch,b0),shell1=ShellOffset(ch,b1);
-                    foreach(var body in _activeSlices)
-                    {
-                        if(body.Arm || body.Bone==_headBone || body.Bone==_neckBone)continue;
-                        point=HairSliceContact.Resolve(origin,point,shell0,shell1,ch.Length[i-1],rest,body.Pose,body.Frames,body.Radii,body.Y0,body.Step,body.Cap,JointPad(ch,i,b1));
-                    }
-                    int count=_hairBodyCapsules.Count>0?_hairBodyCapsules.Count:ch.ActiveCapCount;
-                    for(int c=0;c<count;c++)
-                    {
-                        var capsule=_hairBodyCapsules.Count>0?_hairBodyCapsules[c]:_colliders[ch.ActiveCaps[c]];
-                        Vector3 center=(origin+point)*.5f;
-                        if(!CapsuleReaches(capsule,center.x,center.y,center.z,ch.Length[i-1]*.5f+.06f))continue;
-                        float pad=JointPad(ch,i,b1);
-                        point=HairCapsuleContact.Resolve(origin,point,shell0,shell1,capsule.A,capsule.B,ch.Length[i-1],capsule.Radius+pad,rest);
-                    }
-                    ch.Points[i]=point;
+                    ch.DebugHeadSlice = true;
+                    break;
                 }
-                return;
             }
             for (int i = 1; i < joints; i++)
             {
@@ -13892,18 +14676,43 @@ namespace MikuPlayerReplacer
                 // bones hang inside the chest while the ribbon itself lies on it.
                 Vector3 shell = ShellOffset(ch, boneIndex);
                 float pad = JointPad(ch, i, boneIndex);
-                Vector3 sample = PushSampleOutOfBody(ch, i, boneIndex, pad,
-                    ch.Points[i] + shell);
-                if(ch.Hair)
+                Vector3 current = MmsVector.Add(ch.Points[i] ,shell);
+                Vector3 sample = PushSampleOutOfBody(ch, i, boneIndex, pad, current);
+                if (ch.Hair)
                 {
-                    Vector3 rest=ch.Root.TransformPoint(ch.RestLocal[i]);
-                    if(ch.Shell!=null && boneIndex<ch.Shell.Length)
-                        rest+=(ch.Root.rotation*ch.RestRootInverse*ch.RestRotWorld[boneIndex])*ch.Shell[boneIndex];
-                    Vector3 allowance=PushSampleOutOfBody(ch,i,boneIndex,pad,rest)-rest;
-                    float scalp=Mathf.Clamp01(1f-Vector3.Distance(ch.Points[0],rest)/.16f);
-                    sample=HairMotion.Contact(ch.Points[i]+shell,sample,allowance*scalp);
+                    // Preserve the authored overlap: hair pivots sit inside the
+                    // approximate head/back stacks at rest, and pushing that overlap
+                    // out every frame is what makes a strand buzz against the body.
+                    // Only penetration beyond the rest pose is resolved, so hair
+                    // that swings into the skull (backing up) is still stopped.
+                    Vector3 rest = MmsVector.Add(rootMatrix.MultiplyPoint3x4(ch.RestLocal[i]) ,shell);
+                    Vector3 allowance = MmsVector.Sub(PushSampleOutOfBody(ch, i, boneIndex, pad, rest) ,rest);
+                    // The fitted head stack is a few centimetres larger than the
+                    // skull, so the authored rest pose can sit 3-5 cm inside it. An
+                    // uncapped allowance forgave exactly that much, which let the
+                    // hair sweep through the face. Preserve only the thin authored
+                    // skin overlap; anything deeper is a real penetration.
+                    float allowLength = MmsVector.Magnitude(allowance);
+                    if (allowLength > 0.015f)
+                    {
+                        allowance *= 0.015f / allowLength;
+                    }
+                    float raw = MmsVector.Magnitude((MmsVector.Sub(sample ,current)));
+                    if (raw > ch.DebugRaw) ch.DebugRaw = raw;
+                    float allow = MmsVector.Magnitude(allowance);
+                    if (allow > ch.DebugAllow) ch.DebugAllow = allow;
+                    sample = HairMotion.Contact(current, sample, allowance);
                 }
-                ch.Points[i] = sample - shell;
+                float push = MmsVector.Magnitude((MmsVector.Sub(sample ,current)));
+                if (push > 0.0005f)
+                {
+                    ch.DebugInside = true;
+                    if (push > ch.DebugPush)
+                    {
+                        ch.DebugPush = push;
+                    }
+                }
+                ch.Points[i] = MmsVector.Sub(sample ,shell);
             }
 
             // The points above are the simulated joints, but the visible cloth is
@@ -13925,32 +14734,34 @@ namespace MikuPlayerReplacer
                 Vector3 shell1 = ShellOffset(ch, b1);
                 float pad0 = JointPad(ch, i, b0);
                 float pad1 = JointPad(ch, i + 1, b1);
-                for (int k = 1; k <= 2; k++)
+                int samples=ch.Hair?3+ch.ActiveCapCount:2;
+                for (int k = 1; k <= samples; k++)
                 {
-                    float f = k / 3f;
-                    Vector3 line = Vector3.Lerp(ch.Points[i], ch.Points[i + 1], f);
-                    Vector3 shell = Vector3.Lerp(shell0, shell1, f);
+                    float f=ch.Hair?(k<=3?k/4f:ClosestHairSample(MmsVector.Add(ch.Points[i],shell0),MmsVector.Add(ch.Points[i+1],shell1),_colliders[ch.ActiveCaps[k-4]].A,_colliders[ch.ActiveCaps[k-4]].B)):k/3f;
+                    f=Mathf.Clamp(f,.15f,.85f);
+                    Vector3 line = MmsVector.Lerp(ch.Points[i], ch.Points[i + 1], f);
+                    Vector3 shell = MmsVector.Lerp(shell0, shell1, f);
                     float pad = Mathf.Lerp(pad0, pad1, f);
                     int near = f < 0.5f ? i : i + 1;
                     int nearBone = f < 0.5f ? b0 : b1;
                     Vector3 pushed = PushSampleOutOfBody(ch, near, nearBone, pad,
-                        line + shell);
+                        MmsVector.Add(                        line ,shell));
                     if(ch.Hair)
                     {
-                        Vector3 rest=ch.Root.TransformPoint(Vector3.Lerp(ch.RestLocal[i],ch.RestLocal[i+1],f));
+                        Vector3 rest=rootMatrix.MultiplyPoint3x4(MmsVector.Lerp(ch.RestLocal[i],ch.RestLocal[i+1],f));
                         Vector3 originalShell=Vector3.zero;
                         if(ch.Shell!=null && b1<ch.Shell.Length)
                         {
-                            Quaternion frame=ch.Root.rotation*ch.RestRootInverse;
-                            originalShell=Vector3.Lerp(frame*ch.RestRotWorld[b0]*ch.Shell[b0],frame*ch.RestRotWorld[b1]*ch.Shell[b1],f);
+                            Quaternion frame=restFrame;
+                            originalShell=MmsVector.Lerp(MmsRotation.Mul(MmsRotation.Mul(frame,ch.RestRotWorld[b0]),ch.Shell[b0]),MmsRotation.Mul(MmsRotation.Mul(frame,ch.RestRotWorld[b1]),ch.Shell[b1]),f);
                         }
                         rest+=originalShell;
-                        Vector3 allowance=PushSampleOutOfBody(ch,near,nearBone,pad,rest)-rest;
-                        float scalp=Mathf.Clamp01(1f-Vector3.Distance(ch.Points[0],rest)/.16f);
-                        pushed=HairMotion.Contact(line+shell,pushed,allowance*scalp);
+                        Vector3 allowance=MmsVector.ClampMagnitude(MmsVector.Sub(PushSampleOutOfBody(ch,near,nearBone,pad,rest),rest),.015f);
+                        float scalp=Mathf.Clamp01(1f-MmsVector.Distance(ch.Points[0],rest)/.16f);
+                        pushed=HairMotion.Contact(MmsVector.Add(line,shell),pushed,MmsVector.Mul(allowance,scalp));
                     }
-                    Vector3 delta = pushed - (line + shell);
-                    if (delta.sqrMagnitude <= 1e-12f)
+                    Vector3 delta = MmsVector.Sub(pushed ,(MmsVector.Add(line ,shell)));
+                    if (MmsVector.SqrMagnitude(delta) <= 1e-12f)
                     {
                         continue;
                     }
@@ -13959,10 +14770,19 @@ namespace MikuPlayerReplacer
                     // two ends move as little as possible.
                     float left=i==0?0f:1f;
                     float denom = left*(1f - f) * (1f - f) + f * f;
-                    ch.Points[i] += delta * (left*(1f - f) / denom);
-                    ch.Points[i + 1] += delta * (f / denom);
+                    ch.Points[i] += MmsVector.Mul(delta ,(left*(1f - f) / denom));
+                    ch.Points[i + 1] += MmsVector.Mul(delta ,(f / denom));
                 }
             }
+        }
+
+        private static float ClosestHairSample(Vector3 a,Vector3 b,Vector3 c,Vector3 d)
+        {
+            Vector3 u=MmsVector.Sub(b,a),v=MmsVector.Sub(d,c),w=MmsVector.Sub(a,c);float aa=MmsVector.Dot(u,u),bb=MmsVector.Dot(u,v),cc=MmsVector.Dot(v,v),dd=MmsVector.Dot(u,w),ee=MmsVector.Dot(v,w);
+            if(aa<1e-10f)return .5f;
+            if(cc<1e-10f)return Mathf.Clamp01(-dd/aa);
+            float denom=aa*cc-bb*bb;float s=denom>1e-10f?Mathf.Clamp01((bb*ee-cc*dd)/denom):0;
+            float t=Mathf.Clamp01((bb*s+ee)/cc);return Mathf.Clamp01((bb*t-dd)/aa);
         }
 
         // Body volume whose geometry this strand can reach this pass, in one
@@ -13981,10 +14801,11 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            float minX = ch.Points[1].x, maxX = minX;
-            float minY = ch.Points[1].y, maxY = minY;
-            float minZ = ch.Points[1].z, maxZ = minZ;
-            for (int i = 2; i < joints; i++)
+            int first=ch.Hair?0:1;
+            float minX = ch.Points[first].x, maxX = minX;
+            float minY = ch.Points[first].y, maxY = minY;
+            float minZ = ch.Points[first].z, maxZ = minZ;
+            for (int i = first+1; i < joints; i++)
             {
                 Vector3 p = ch.Points[i];
                 if (p.x < minX) minX = p.x; else if (p.x > maxX) maxX = p.x;
@@ -13998,7 +14819,7 @@ namespace MikuPlayerReplacer
             // Half the box diagonal, plus room for the shell offsets, the pad and
             // one frame of motion, so the filter can only ever be generous.
             float radius = Mathf.Sqrt(hx * hx + hy * hy + hz * hz) * 0.5f + 0.25f;
-            ch.SphereCentre = new Vector3(cx, cy, cz);
+            ch.SphereCentre = MmsVector.Create(cx, cy, cz);
             ch.SphereRadius = radius;
 
             // Capsules. All of them are fitted to the same body, but a skirt only
@@ -14036,6 +14857,15 @@ namespace MikuPlayerReplacer
                     continue;
                 }
                 if (el.Arm && ch.Cloth)
+                {
+                    continue;
+                }
+                // The head stack stays in the list: hair that swings forward (the
+                // player backing up) has to be stopped by the skull. Chatter is
+                // handled by the authored-overlap allowance below instead of by
+                // dropping the collider.
+                if (false && _headBone != null && el.Bone == _headBone && ch.Root != null
+                    && (ch.Root == _headBone || ch.Root.IsChildOf(_headBone)))
                 {
                     continue;
                 }
@@ -14087,7 +14917,7 @@ namespace MikuPlayerReplacer
             for (int i = 0; i < count; i++)
             {
                 Transform bone = ch.Bones != null && i < ch.Bones.Length ? ch.Bones[i] : null;
-                ch.ShellWorld[i] = bone != null ? bone.rotation * ch.Shell[i] : ch.Shell[i];
+                ch.ShellWorld[i] = bone != null ? MmsRotation.Mul(bone.rotation ,ch.Shell[i] ) : ch.Shell[i];
             }
         }
 
@@ -14172,11 +15002,11 @@ namespace MikuPlayerReplacer
                     float nx = col.A.x + ax * t;
                     float ny = col.A.y + ay * t;
                     float nz = col.A.z + az * t;
-                    Vector3 push = ch.Root.TransformPoint(ch.RestLocal[pointIndex])
-                        - new Vector3(nx, ny, nz);
-                    if (push.sqrMagnitude > 1e-8f)
+                    Vector3 push = MmsVector.Sub(ch.Root.TransformPoint(ch.RestLocal[pointIndex])
+,MmsVector.Create(nx, ny, nz));
+                    if (MmsVector.SqrMagnitude(push) > 1e-8f)
                     {
-                        push = push.normalized;
+                        push = MmsVector.Normalize(push);
                     }
                     else
                     {
@@ -14202,11 +15032,11 @@ namespace MikuPlayerReplacer
                 {
                     continue;
                 }
-                sample = new Vector3(sx, sy, sz);
+                sample = MmsVector.Create(sx, sy, sz);
                 PushOutOfSlices(ch, pointIndex, el, pad, ref sample);
                 sx = sample.x; sy = sample.y; sz = sample.z;
             }
-            return new Vector3(sx, sy, sz);
+            return MmsVector.Create(sx, sy, sz);
         }
 
         // Push one cloth shell sample out of a body ring stack. Everything is in
@@ -14328,7 +15158,8 @@ namespace MikuPlayerReplacer
                 // the outside of the body.
                 Vector3 rest = ch.RestLocal != null && i < ch.RestLocal.Length
                     && ch.Root != null
-                    ? ch.Root.TransformPoint(ch.RestLocal[i]) - sample
+                    ? MmsVector.Sub(ch.Root.TransformPoint(ch.RestLocal[i]) ,sample
+)
                     : Vector3.zero;
                 Vector3 ld = el.Pose.DirectionToLocal(rest);
                 float lu = Mathf.Sqrt((ld.x / rx) * (ld.x / rx)
@@ -14346,7 +15177,7 @@ namespace MikuPlayerReplacer
             }
             float wx = cx + nx * rx;
             float wz = cz + nz * rz;
-            sample = new Vector3(
+            sample = MmsVector.Create(
                 el.Pose.L00 * wx + el.Pose.L01 * ly + el.Pose.L02 * wz + el.Pose.L03,
                 el.Pose.L10 * wx + el.Pose.L11 * ly + el.Pose.L12 * wz + el.Pose.L13,
                 el.Pose.L20 * wx + el.Pose.L21 * ly + el.Pose.L22 * wz + el.Pose.L23);
@@ -14430,7 +15261,7 @@ namespace MikuPlayerReplacer
                         ax += dx * k;
                         ay += dy * k;
                         az += dz * k;
-                        pts[i] = new Vector3(ax, ay, az);
+                        pts[i] = MmsVector.Create(ax, ay, az);
                     }
                     else
                     {
@@ -14440,6 +15271,8 @@ namespace MikuPlayerReplacer
                     }
                 }
             }
+            if(ch.CuffPoint>=1&&ch.CuffHand!=null&&ch.CuffForearm!=null)
+                CuffConstraint.Solve(pts,lengths,ch.CuffPoint,MmsVector.Add(ch.CuffHand.position,ch.CuffForearm.TransformVector(ch.CuffOffset)));
         }
 
         /// <summary>
@@ -14450,7 +15283,7 @@ namespace MikuPlayerReplacer
             float tx = 2f * (q.y * vz - q.z * vy);
             float ty = 2f * (q.z * vx - q.x * vz);
             float tz = 2f * (q.x * vy - q.y * vx);
-            return new Vector3(
+            return MmsVector.Create(
                 vx + q.w * tx + (q.y * tz - q.z * ty),
                 vy + q.w * ty + (q.z * tx - q.x * tz),
                 vz + q.w * tz + (q.x * ty - q.y * tx));
@@ -14460,20 +15293,20 @@ namespace MikuPlayerReplacer
         {
             NativeSpring settings=ch.Spring;
             Vector3 root=ch.Root.position;
-            bool reset=!ch.HasLastRoot || (root-ch.LastRoot).sqrMagnitude>1f;
-            Quaternion rotation=ch.Root.rotation*ch.RestRootInverse;
+            bool reset=!ch.HasLastRoot || MmsVector.SqrMagnitude((MmsVector.Sub(root,ch.LastRoot)))>1f;
+            Quaternion rotation=MmsRotation.Mul(ch.Root.rotation,ch.RestRootInverse);
             if(reset) for(int i=0;i<ch.Points.Length;i++)
                 ch.Points[i]=ch.Prev[i]=ch.Root.TransformPoint(ch.RestLocal[i]);
             if(!reset && ch.Skirt)
             {
                 // Transport position and history together. Translation retains a
                 // small inertial lag; root rotation cannot pull adjacent panels apart.
-                Quaternion turn=ch.Root.rotation*Quaternion.Inverse(ch.LastRootRotation);
-                Vector3 lag=(root-ch.LastRoot)*.15f;
+                Quaternion turn=MmsRotation.Mul(ch.Root.rotation,MmsRotation.Inverse(ch.LastRootRotation));
+                Vector3 lag=MmsVector.Mul((MmsVector.Sub(root,ch.LastRoot)),.15f);
                 for(int i=0;i<ch.Points.Length;i++)
                 {
-                    ch.Points[i]=root+turn*(ch.Points[i]-ch.LastRoot)-lag;
-                    ch.Prev[i]=root+turn*(ch.Prev[i]-ch.LastRoot)-lag;
+                    ch.Points[i]=MmsVector.Sub(MmsVector.Add(root,MmsRotation.Mul(turn,(MmsVector.Sub(ch.Points[i],ch.LastRoot)))),lag);
+                    ch.Prev[i]=MmsVector.Sub(MmsVector.Add(root,MmsRotation.Mul(turn,(MmsVector.Sub(ch.Prev[i],ch.LastRoot)))),lag);
                 }
             }
             int steps=Math.Max(1,(int)Math.Ceiling(dt*60f));
@@ -14485,14 +15318,16 @@ namespace MikuPlayerReplacer
                 for(int i=1;i<ch.Points.Length;i++)
                 {
                     Vector3 current=ch.Points[i];
-                    Vector3 velocity=(current-ch.Prev[i])*(ch.SpringStep>0?step/ch.SpringStep:1f)*drag;
-                    Vector3 rest=(ch.Root.TransformPoint(ch.RestLocal[i])-ch.Root.TransformPoint(ch.RestLocal[i-1])).normalized;
-                    Vector3 point=current+velocity+rest*(settings.Stiffness*step)
-                        +settings.GravityDirection*(settings.Gravity*step*step);
+                    Vector3 velocity=MmsVector.Mul(MmsVector.Mul((MmsVector.Sub(current,ch.Prev[i])),(ch.SpringStep>0?step/ch.SpringStep:1f)),drag);
+                    Vector3 rest=MmsVector.Normalize((MmsVector.Sub(ch.Root.TransformPoint(ch.RestLocal[i]),ch.Root.TransformPoint(ch.RestLocal[i-1]))));
+                    Vector3 point=MmsVector.Add(MmsVector.Add(MmsVector.Add(current,velocity),MmsVector.Mul(rest,(settings.Stiffness*step)
+)
+)
+,MmsVector.Mul(settings.GravityDirection,(settings.Gravity*step*step)));
                     Vector3 origin=ch.Points[i-1];
-                    Vector3 direction=point-origin;
-                    point=origin+(direction.sqrMagnitude>1e-12f?direction.normalized:rest)*ch.Length[i-1];
-                    velocity=point-current;
+                    Vector3 direction=MmsVector.Sub(point,origin);
+                    point=MmsVector.Add(origin,MmsVector.Mul((MmsVector.SqrMagnitude(direction)>1e-12f?MmsVector.Normalize(direction):rest),ch.Length[i-1]));
+                    velocity=MmsVector.Sub(point,current);
                     for(int c=0;c<settings.Colliders.Count;c++)
                     {
                         Transform bone=ch.SpringColliderBones[c];if(bone==null)continue;
@@ -14507,46 +15342,51 @@ namespace MikuPlayerReplacer
                     }
                     if(ch.SpringSwingLimit>0f)
                     {
-                        direction=(point-origin).normalized;
-                        if(Vector3.Dot(rest,direction)<Mathf.Cos(ch.SpringSwingLimit))
+                        direction=MmsVector.Normalize((MmsVector.Sub(point,origin)));
+                        if(MmsVector.Dot(rest,direction)<Mathf.Cos(ch.SpringSwingLimit))
                         {
                             direction=Vector3.RotateTowards(rest,direction,ch.SpringSwingLimit,0f);
-                            point=origin+direction*ch.Length[i-1];
+                            point=MmsVector.Add(origin,MmsVector.Mul(direction,ch.Length[i-1]));
                             velocity=Vector3.zero;
                         }
                     }
                     ch.Points[i]=point;
-                    ch.Prev[i]=point-velocity;
+                    ch.Prev[i]=MmsVector.Sub(point,velocity);
                 }
                 ch.SpringStep=step;
             }
             for(int i=0;i<ch.Bones.Length;i++)
             {
-                Vector3 direction=ch.Points[i+1]-ch.Points[i];
-                if(direction.sqrMagnitude<1e-12f)continue;
-                ch.Bones[i].rotation=Quaternion.FromToRotation(rotation*ch.RestDirWorld[i],direction)
-                    *rotation*ch.RestRotWorld[i];
+                Vector3 direction=MmsVector.Sub(ch.Points[i+1],ch.Points[i]);
+                if(MmsVector.SqrMagnitude(direction)<1e-12f)continue;
+                ch.Bones[i].rotation=MmsRotation.Mul(MmsRotation.Mul(Quaternion.FromToRotation(MmsRotation.Mul(rotation,ch.RestDirWorld[i]),direction)
+,rotation),ch.RestRotWorld[i]);
             }
             ch.LastRoot=root;ch.LastRootRotation=ch.Root.rotation;ch.HasLastRoot=true;
         }
 
 
 
-        private void SimulateCloth(float dt)
+        private void SimulateLegacyCloth(float dt)
         {
             if(_data!=null && _data.NativeVrm!=null)
             {
                 if(_nativeBinding!=null)_nativeBinding.Simulate(dt);
                 return;
             }
-            foreach(var soft in _softBones)soft.Step(dt,_accessoryPhysics==null || _accessoryPhysics.Value);
+            foreach(var soft in _softBones)if(_gameNativeHair==null||!_gameNativeHair.Owns(soft.Bone))soft.Step(dt,_accessoryPhysics==null || _accessoryPhysics.Value);
             if (_clothChains.Count == 0 || dt <= 0f)
             {
                 return;
             }
 
             dt = Mathf.Clamp(dt, 0.001f, 0.05f);
-            float t = Time.time;
+            long physicsStart=System.Diagnostics.Stopwatch.GetTimestamp(),clothTicks=0;
+            _hairContactTicks=_clothContactTicks=_secondaryPoseTicks=0;_hairContactCalls=_clothContactCalls=0;
+            float t=Time.time,hairTime=(_looseHairTime+=dt);
+            Vector3 flowRoot=_headBone!=null?_headBone.position:_container!=null?_container.position:Vector3.zero;
+            float hairFlowSpeed=_hasHairFlowRoot?MmsVector.Distance(flowRoot,_lastHairFlowRoot)/dt:0f;
+            _lastHairFlowRoot=flowRoot;_hasHairFlowRoot=true;
             bool hairOn = _hairPhysics == null || _hairPhysics.Value;
             bool cinematic = CinematicActive();
             bool skirtOn = _skirtPhysics == null || _skirtPhysics.Value;
@@ -14560,7 +15400,7 @@ namespace MikuPlayerReplacer
             }
             // No enabled collision path consumes these body transforms when
             // both hair/accessory collision and skirt simulation are off.
-            if(_mmdHair!=null)_mmdHair.Refresh();
+            if(_mmdHair!=null&&(_gameNativeHair==null||_legacyNeedsAuthoredHair||_dbgAuthored))_mmdHair.Refresh();
             if (hairCollide || skirtOn) GatherClothColliders();
             // Waterline for the surface/dry split. NaN means no ocean is loaded
             // (main menu), in which case the old all-water behaviour applies.
@@ -14569,16 +15409,29 @@ namespace MikuPlayerReplacer
                 && !float.IsNaN(waterLevel);
             float waterY = surfaceOn ? waterLevel : 0f;
             bool dryAll = surfaceOn && PlayerInDryAir();
+            unchecked{_shortHairSettings=_hairStiffness.Value.GetHashCode();
+                _shortHairSettings=_shortHairSettings*31+_fringeSway.Value.GetHashCode();_shortHairSettings=_shortHairSettings*31+_hairGravity.Value.GetHashCode();
+                _shortHairSettings=_shortHairSettings*31+_airGravity.Value.GetHashCode();_shortHairSettings=_shortHairSettings*31+_hairDamping.Value.GetHashCode();
+                _shortHairSettings=_shortHairSettings*31+_airDamping.Value.GetHashCode();_shortHairSettings=_shortHairSettings*31+_hairFlow.Value.GetHashCode();
+                _shortHairSettings=_shortHairSettings*31+_hairTwistFollow.Value.GetHashCode();_shortHairSettings=_shortHairSettings*31+dryAll.GetHashCode();
+                _shortHairSettings=_shortHairSettings*31+waterLevel.GetHashCode();_shortHairSettings=_shortHairSettings*31+surfaceOn.GetHashCode();}
             float waterDamp = Mathf.Max(0f, _hairDamping.Value);
-            float airDamp = _airDamping != null ? Mathf.Max(0f, _airDamping.Value) : waterDamp;
+            float airDamp = (_airDamping != null ? Mathf.Max(0f, _airDamping.Value) : waterDamp);
             float waterGravity = Mathf.Max(0f, _hairGravity.Value);
             float airGravity = _airGravity != null ? Mathf.Max(0f, _airGravity.Value) : waterGravity;
 
+            _physicsSetupMs=(System.Diagnostics.Stopwatch.GetTimestamp()-physicsStart)*1000.0/System.Diagnostics.Stopwatch.Frequency;
             _hairPoseQueue.Clear();
             _activeHairChains.Clear();
             for (int c = 0; c < _clothChains.Count; c++)
             {
                 ClothChain ch = _clothChains[c];
+                if(OwnsGameHairChain(ch))continue;
+                // In first person the body and garment renderers are off; the cloth is
+                // not visible, so solving it only burns CPU. Hair stays live because the
+                // twintails can remain visible in first person.
+                if(!ch.Hair && _skipClothFirstPerson != null && _skipClothFirstPerson.Value && _viewMode == 0) continue;
+                long strandStart=System.Diagnostics.Stopwatch.GetTimestamp();
                 if (ch.Root == null)
                 {
                     continue;
@@ -14592,10 +15445,12 @@ namespace MikuPlayerReplacer
                     continue;
                 }
                 if(ch.Spring!=null) { SimulateNativeSpring(ch,dt); continue; }
+                if(ch.Light&&ch.Hair&&TryRestShortHair(ch,dt,hairCollide))
+                { _activeHairChains.Add(ch);continue; }
                 // Fringe and sideburns are on a leash, and the in-game slider scales
                 // the whole tier: leash, idle current and gravity together. Zero
                 // welds them to the head, 1 is the authored drift.
-                float sway = ch.Light ? Mathf.Clamp(_fringeSway.Value, 0f, 2f) : 1f;
+                float sway = RigidLight(ch) ? Mathf.Clamp(_fringeSway.Value, 0f, 2f) : ch.Light?Mathf.Clamp(_fringeSway.Value/.15f,0f,4f):1f;
                 int joints = ch.Points.Length;
                 if (ch.Vel == null || ch.Vel.Length != joints)
                 {
@@ -14605,21 +15460,30 @@ namespace MikuPlayerReplacer
                 // jump of a whole metre in a single frame counts: swimming covers a few
                 // centimetres per frame, but has to keep simulating, not reset.
                 Vector3 rootNow = ch.Root.position;
-                bool snapped = !ch.HasLastRoot || (rootNow - ch.LastRoot).sqrMagnitude > 1f;
+                float attachmentSpeed=ch.HasLastRoot?MmsVector.Magnitude((MmsVector.Sub(rootNow,ch.LastRoot)))/Mathf.Max(dt,.001f):0f;
+                bool snapped = !ch.HasLastRoot || MmsVector.SqrMagnitude((MmsVector.Sub(rootNow ,ch.LastRoot))) > 1f;
                 if (!snapped && cinematic && ch.Hair)
                 {
                     // Scripted head roll is attachment motion, not a water
                     // impulse. Carry both Verlet states through the same rigid
                     // transform so the hair follows without injected velocity.
-                    Quaternion turn = ch.Root.rotation * Quaternion.Inverse(ch.LastRootRotation);
+                    Quaternion turn = MmsRotation.Mul(ch.Root.rotation ,MmsRotation.Inverse(ch.LastRootRotation));
                     for (int i = 0; i < joints; i++)
                     {
-                        ch.Points[i] = rootNow + turn * (ch.Points[i] - ch.LastRoot);
-                        ch.Prev[i] = rootNow + turn * (ch.Prev[i] - ch.LastRoot);
-                        ch.Vel[i] = turn * ch.Vel[i];
+                        ch.Points[i] = MmsVector.Add(rootNow ,MmsRotation.Mul(turn ,(MmsVector.Sub(ch.Points[i] ,ch.LastRoot))));
+                        ch.Prev[i] = MmsVector.Add(rootNow ,MmsRotation.Mul(turn ,(MmsVector.Sub(ch.Prev[i] ,ch.LastRoot))));
+                        ch.Vel[i] = MmsRotation.Mul(turn ,ch.Vel[i]);
                     }
-                    ch.SheetFrame = turn * ch.SheetFrame;
-                    ch.Swing = turn * ch.Swing * Quaternion.Inverse(turn);
+                    ch.SheetFrame = MmsRotation.Mul(turn ,ch.SheetFrame);
+                    ch.Swing = MmsRotation.Mul(MmsRotation.Mul(turn ,ch.Swing ) ,MmsRotation.Inverse(turn));
+                }
+                if(!snapped&&!cinematic&&ch.Hair&&_authoredLooseHair&&!ch.Light){
+                    Quaternion turn=MmsRotation.Mul(ch.Root.rotation,MmsRotation.Inverse(ch.LastRootRotation));
+                    float angle=Quaternion.Angle(Quaternion.identity,turn);
+                    // Leave normal inertial lag free; propagate only a sudden
+                    // attachment rotation, carrying position and history together.
+                    float share=Mathf.SmoothStep(0f,.85f,Mathf.InverseLerp(8f,35f,angle));
+                    if(share>0f){turn=Quaternion.Slerp(Quaternion.identity,turn,share);for(int k=0;k<joints;k++){ch.Points[k]=MmsVector.Add(rootNow,MmsRotation.Mul(turn,(MmsVector.Sub(ch.Points[k],ch.LastRoot))));ch.Prev[k]=MmsVector.Add(rootNow,MmsRotation.Mul(turn,(MmsVector.Sub(ch.Prev[k],ch.LastRoot))));}}
                 }
                 ch.LastRoot = rootNow;
                 ch.LastRootRotation = ch.Root.rotation;
@@ -14636,7 +15500,7 @@ namespace MikuPlayerReplacer
                     _clothResets++;
                     // The roll reference is meaningless after a teleport: re-seed
                     // it from the body frame instead of easing from the old world.
-                    ch.HasRoll = false;
+                    ch.HasRoll = false;ch.ShortFilteredRotation=null;
                 }
 
                 // Roll reference: the head rotation, but lagging. The simulated points
@@ -14685,9 +15549,16 @@ namespace MikuPlayerReplacer
                 // per-chain factors are hoisted so the config entries are read once
                 // per strand instead of once per joint.
                 float flowBase = _hairFlow.Value * ch.FlowScale * sway * dt;
+                // For loose hair the water setting is a target flow velocity.
+                // Blend toward it through drag; adding it as displacement every
+                // frame accelerates indefinitely and changes force with frame rate.
+                if(ch.Hair)flowBase*=ch.Light?0f:Mathf.Clamp01(hairFlowSpeed/.5f);
                 float gravityBase = ch.GravityScale * sway * dt * dt;
                 float dampScale = ch.DampingScale * dt;
                 float phase = ch.FlowPhase;
+                ch.Vel[0]=snapped?Vector3.zero:MmsVector.Sub(ch.Root.TransformPoint(ch.RestLocal[0]),ch.Points[0]);
+                float historyScale=ch.IntegrationStep>0f?Mathf.Clamp(dt/ch.IntegrationStep,.25f,4f):1f;
+                ch.IntegrationStep=dt;
                 for (int i = 1; i < joints; i++)
                 {
                     float w = (float)i / (joints - 1);
@@ -14741,48 +15612,39 @@ namespace MikuPlayerReplacer
                     }
 
                     Vector3 prev = ch.Prev[i];
-                    float vx = px - prev.x;
-                    float vy = py - prev.y;
-                    float vz = pz - prev.z;
-                    float along = vx * dx + vy * dy + vz * dz;
-                    // Along-strand motion keeps more of the frame than the sideways
-                    // part, which is what makes hair slip through the water.
-                    float stepX = dx * (along * dampAlong) + (vx - dx * along) * damp;
-                    float stepY = dy * (along * dampAlong) + (vy - dy * along) * damp - g;
-                    float stepZ = dz * (along * dampAlong) + (vz - dz * along) * damp;
-                    ch.Prev[i] = p;
-
-                    // A slow travelling wave down the strand. Each joint is pushed a
-                    // little later than the one above it, so the tail ripples instead
-                    // of swinging as a single piece; the w^1.5 ramp keeps the scalp end
-                    // still. Still water is never quite still, which is why the hair
-                    // keeps drifting while the player floats.
-                    float flowAmp = flowBase * flowShare * ((float)Math.Sqrt(w) * w);
-                    if (flowAmp != 0f)
-                    {
-                        stepX += (float)Math.Sin(t * 1.1f + phase - i * 0.55f) * flowAmp;
-                        stepY += 0.5f * (float)Math.Sin(
-                            t * 0.83f + phase * 1.7f - i * 0.41f) * flowAmp;
-                        stepZ += 0.7f * (float)Math.Cos(
-                            t * 0.95f + phase * 1.3f - i * 0.63f) * flowAmp;
-                    }
-
+                    float vx = (px - prev.x)*historyScale;
+                    float vy = (py - prev.y)*historyScale;
+                    float vz = (pz - prev.z)*historyScale;
+                    float flowAmp=flowBase*flowShare*((float)Math.Sqrt(w)*w),waveTime=ch.Hair?hairTime:t;
+                    float fx=0,fy=0,fz=0;
+                    if(flowAmp!=0){fx=(float)Math.Sin(waveTime*1.1f+phase-i*.55f)*flowAmp;fy=.5f*(float)Math.Sin(waveTime*.83f+phase*1.7f-i*.41f)*flowAmp;fz=.7f*(float)Math.Cos(waveTime*.95f+phase*1.3f-i*.63f)*flowAmp;}
+                    float along=vx*dx+vy*dy+vz*dz;
+                    float stepX=dx*(along*dampAlong)+(vx-dx*along)*damp;
+                    float stepY=dy*(along*dampAlong)+(vy-dy*along)*damp-g;
+                    float stepZ=dz*(along*dampAlong)+(vz-dz*along)*damp;
+                    // Exponential drag follows a water velocity; it must not add
+                    // the entire target flow displacement again every step.
+                    Vector3 flowStep=ch.Hair?HairMediumDynamics.FollowFlow(MmsVector.Create(fx,fy,fz),MmsVector.Create(dx,dy,dz),dampAlong,damp):MmsVector.Create(fx,fy,fz);
+                    stepX+=flowStep.x;stepY+=flowStep.y;stepZ+=flowStep.z;
+                    ch.Prev[i]=p;
                     // Safety net for hard turns and the first frames after a scene
                     // load: the constraint passes feed corrections back as velocity,
                     // and an uncapped whip can fling a joint across the screen. 12 cm
                     // per frame is over 7 m/s at 60 fps, far beyond any swim motion.
                     float stepLen2 = stepX * stepX + stepY * stepY + stepZ * stepZ;
-                    if (stepLen2 > 0.0144f)
+                    float speedLimit=ch.Hair&&_authoredLooseHair?3f*dt:.12f;
+                    if (stepLen2 > speedLimit*speedLimit)
                     {
-                        float k = 0.12f / (float)Math.Sqrt(stepLen2);
+                        float k = speedLimit / (float)Math.Sqrt(stepLen2);
                         stepX *= k;
                         stepY *= k;
                         stepZ *= k;
                     }
-                    ch.Vel[i] = new Vector3(stepX, stepY, stepZ);
-                    ch.Points[i] = new Vector3(px + stepX, py + stepY, pz + stepZ);
+                    ch.Points[i]=MmsVector.Create(px+stepX,py+stepY,pz+stepZ);
+                    ch.Vel[i]=MmsVector.Create(stepX,stepY,stepZ);
                 }
                 ch.Points[0] = ch.Root.TransformPoint(ch.RestLocal[0]);
+                if(ch.Hair){if(ch.ContactIncoming==null||ch.ContactIncoming.Length!=joints){ch.ContactIncoming=new Vector3[joints];ch.ContactPredicted=new Vector3[joints];}Array.Copy(ch.Vel,ch.ContactIncoming,joints);Array.Copy(ch.Points,ch.ContactPredicted,joints);}
 
                 // Per-joint bending stiffness. Each segment is turned back towards the
                 // rest turn relative to the segment above it, measured in the head's
@@ -14791,19 +15653,29 @@ namespace MikuPlayerReplacer
                 // but the curvature is spread along its length, so drag accumulates
                 // towards the tip instead of rotating one stiff silhouette. The roots
                 // keep the model's curve, the ends straighten out in the current.
+                if(ch.Hair&&ch.SurfaceGroup>0&&!ch.HasAuthoredHairPhysics&&!RigidLight(ch)&&bendK>0f&&joints>1)
+                {
+                    // Broad loose-hair sheets retain an elastic attachment direction
+                    // to support their authored volume. Tied tails keep free hinges;
+                    // this spring would hold their upper hair against gravity.
+                    Vector3 restAim=MmsRotation.Mul(MmsRotation.Mul(sheetFrame,ch.RestRootInverse),ch.RestDirWorld[0]);
+                    Vector3 direction=MmsVector.Sub(ch.Points[1],ch.Points[0]);
+                    if(MmsVector.SqrMagnitude(direction)>1e-12f)
+                        ch.Points[1]=MmsVector.Add(ch.Points[0],MmsVector.Mul(Vector3.Slerp(MmsVector.Normalize(direction),MmsVector.Normalize(restAim),1f-Mathf.Exp(-bendK*dt)),ch.Length[0]));
+                }
                 if (bendK > 0f && ch.RestBend != null)
                 {
                     Quaternion rootRot = sheetFrame;
-                    Quaternion invRootRot = Quaternion.Inverse(rootRot);
+                    Quaternion invRootRot = MmsRotation.Inverse(rootRot);
                     for (int i = 1; i < joints - 1; i++)
                     {
-                        Vector3 a = ch.Points[i] - ch.Points[i - 1];
-                        Vector3 b = ch.Points[i + 1] - ch.Points[i];
-                        if (a.sqrMagnitude < 1e-10f || b.sqrMagnitude < 1e-10f)
+                        Vector3 a = MmsVector.Sub(ch.Points[i] ,ch.Points[i - 1]);
+                        Vector3 b = MmsVector.Sub(ch.Points[i + 1] ,ch.Points[i]);
+                        if (MmsVector.SqrMagnitude(a) < 1e-10f || MmsVector.SqrMagnitude(b) < 1e-10f)
                         {
                             continue;
                         }
-                        Vector3 along = a.normalized;
+                        Vector3 along = MmsVector.Normalize(a);
                         // Hair loosens towards the tip: the model's tails flare
                         // outwards and holding that flare rigidly while swimming
                         // turns the ribbon into a stiff fan. A skirt panel is the
@@ -14812,22 +15684,34 @@ namespace MikuPlayerReplacer
                         // and the correction gets stronger at the hem rather than
                         // softer.
                         float w = (float)i / (joints - 1);
-                        float retain = ch.Cloth ? 1f - 0.10f * w : 1f - 0.45f * w;
-                        Vector3 want = (rootRot * ch.RestBend[i - 1] * invRootRot) * along;
+                        float retain = ch.Cloth ? 1f - 0.10f * w : 1f;
+                        Vector3 want;
+                        if(ch.Hair&&ch.HasAuthoredHairPhysics){
+                            // RestDirLocal belongs to a different bone frame at
+                            // each joint. Comparing those vectors erases authored
+                            // curls and can create an artificial kink in flat cards.
+                            Quaternion rootDelta=MmsRotation.Mul(sheetFrame,ch.RestRootInverse);
+                            Vector3 restAlong=MmsRotation.Mul(rootDelta,ch.RestDirWorld[i-1]);
+                            Vector3 restUp=MmsRotation.Mul(rootDelta,ch.RestUpWorld[i-1]);
+                            Vector3 carried=LongHairGeometry.TransportUp(restAlong,restUp,along);
+                            Vector3 localBend=MmsRotation.Mul(MmsRotation.Inverse(Quaternion.LookRotation(ch.RestDirWorld[i-1],ch.RestUpWorld[i-1])),ch.RestDirWorld[i]);
+                            want=MmsRotation.Mul(Quaternion.LookRotation(along,carried),localBend);
+                        }else want = MmsRotation.Mul((MmsRotation.Mul(MmsRotation.Mul(rootRot ,ch.RestBend[i - 1] ) ,invRootRot)) ,along);
                         want = Vector3.Slerp(along, want, retain);
                         // The tip also responds more softly than the root: a stiff
                         // correction on a light end makes it ring at the frame rate.
                         float strength = ch.Cloth ? 1f + 0.35f * w : 1f - 0.4f * w;
                         float bend = 1f - Mathf.Exp(-bendK * strength * dt);
-                        Quaternion turn = Quaternion.FromToRotation(b.normalized, want);
+                        Quaternion turn = Quaternion.FromToRotation(MmsVector.Normalize(b), want);
                         turn = Quaternion.Slerp(Quaternion.identity, turn, bend);
                         // Rotating about the joint above keeps the segment length.
-                        ch.Points[i + 1] = ch.Points[i] + turn * b;
+                        ch.Points[i + 1] = MmsVector.Add(ch.Points[i] ,MmsRotation.Mul(turn ,b));
                     }
                 }
 
+
                 int tip = joints - 1;
-                float swing = Vector3.Distance(ch.Points[tip],
+                float swing = MmsVector.Distance(ch.Points[tip],
                     ch.Root.TransformPoint(ch.RestLocal[tip]));
                 if (swing > ch.MaxSwing)
                 {
@@ -14836,8 +15720,8 @@ namespace MikuPlayerReplacer
 
                 // Keep the segments rigid. Three passes: with eight joints per tail,
                 // two leave visible kinks when the soft tip is pushed around.
-                if(ch.Hair && !ch.Light && !ch.HasAuthoredHairPhysics)
-                    ch.ScalpSegments=HairScalpAttachment.Pin(ch.Points,ch.Prev,ch.Vel,ch.RestLocal,ch.Length,ch.Root);
+                if(ch.Hair && !RigidLight(ch) && !ch.HasAuthoredHairPhysics)
+                    ch.ScalpSegments=0; // Only the connection point is fixed, not the first 10 cm.
                 ConstrainLengths(ch, 3);
 
                 // Fringe and sideburns only get a short leash: anything that has
@@ -14866,13 +15750,13 @@ namespace MikuPlayerReplacer
                 // Both leash branches need every rest joint in world space. The
                 // root matrix is read once and the transform is inlined: a
                 // TransformPoint call per joint is a marshalled call per joint.
-                Matrix4x4 rootM = ch.Light || ch.MaxLag > 0f
+                Matrix4x4 rootM = RigidLight(ch) || ch.MaxLag > 0f
                     ? ch.Root.localToWorldMatrix
                     : new Matrix4x4();
                 float m00 = rootM.m00, m01 = rootM.m01, m02 = rootM.m02, m03 = rootM.m03;
                 float m10 = rootM.m10, m11 = rootM.m11, m12 = rootM.m12, m13 = rootM.m13;
                 float m20 = rootM.m20, m21 = rootM.m21, m22 = rootM.m22, m23 = rootM.m23;
-                if (ch.Light)
+                if (RigidLight(ch))
                 {
                     // A light strand is not bent at all: the clamped offset of its
                     // tip is turned into one small rotation of the whole strand
@@ -14911,8 +15795,8 @@ namespace MikuPlayerReplacer
                         float fi = 1f / (float)Math.Sqrt(fromLen2);
                         float ti = 1f / (float)Math.Sqrt(toLen2);
                         ch.Swing = Quaternion.FromToRotation(
-                            new Vector3(fx * fi, fy * fi, fz * fi),
-                            new Vector3(tx * ti, ty * ti, tz * ti));
+                            MmsVector.Create(fx * fi, fy * fi, fz * fi),
+                            MmsVector.Create(tx * ti, ty * ti, tz * ti));
                     }
                     else
                     {
@@ -14929,7 +15813,7 @@ namespace MikuPlayerReplacer
                         float gy = m10 * rest.x + m11 * rest.y + m12 * rest.z + m13 - py0;
                         float gz = m20 * rest.x + m21 * rest.y + m22 * rest.z + m23 - pz0;
                         Vector3 turned = QuatRotate(swingRot, gx, gy, gz);
-                        ch.Points[i] = new Vector3(px0 + turned.x, py0 + turned.y,
+                        ch.Points[i] = MmsVector.Create(px0 + turned.x, py0 + turned.y,
                             pz0 + turned.z);
                     }
                 }
@@ -14949,7 +15833,7 @@ namespace MikuPlayerReplacer
                         if (mag2 > maxLag * maxLag)
                         {
                             float k = maxLag / (float)Math.Sqrt(mag2);
-                            ch.Points[i] = new Vector3(rx + dx * k, ry + dy * k, rz + dz * k);
+                            ch.Points[i] = MmsVector.Create(rx + dx * k, ry + dy * k, rz + dz * k);
                         }
                     }
                 }
@@ -14957,13 +15841,15 @@ namespace MikuPlayerReplacer
                 // Collision with the body. The solver only knows the root, so
                 // without this the tails cut through the back and the necktie
                 // through the chest whenever the player turns quickly.
-                // Fringe chains are exempt: their bones sit inside the skull by
-                // design, so the head capsule would shove every bang outward and
-                // leave the fringe permanently splayed away from the authored pose.
+                // Fringe chains only collide with the head: their bones sit
+                // inside the skull by design, and the full body pass would shove
+                // every bang outward. The head-only guard below keeps them from
+                // sinking into the face without splaying them away from the
+                // authored pose.
                 // Skirts obey the SkirtPhysics switch here, hair and accessories the
                 // HairCollision one, so switching one off does not silently disable
                 // collision for the other.
-                bool collide = !ch.Light && (ch.Skirt ? skirtOn : hairCollide);
+                bool collide = !RigidLight(ch) && (ch.Skirt ? skirtOn : hairCollide);
                 if (collide && (_mmdHair!=null || _colliders.Count > 0 || _bodySlices.Count > 0))
                 {
 #if ANDROID_PORT
@@ -14984,7 +15870,7 @@ namespace MikuPlayerReplacer
                     // third: their segment midpoints also push both ends, so the
                     // per-round correction is larger and needs a little more time to
                     // settle when a running knee sweeps through the hem.
-                    int rounds = ch.Cloth ? 3 : 2;
+                    int rounds = (ch.Hair||ch.AuthoredClothCollision)&&_mmdHair!=null?1:ch.Cloth?2:2;
                     for (int round = 0; round < rounds; round++)
                     {
 #if ANDROID_PORT
@@ -14997,7 +15883,7 @@ namespace MikuPlayerReplacer
 #endif
                         ConstrainLengths(ch, 1);
                     }
-                    if (ch.Cloth || ch.Hair)
+                    if ((ch.Cloth || ch.Hair) && !((ch.Hair||ch.AuthoredClothCollision)&&_mmdHair!=null))
                     {
                         // The last length pass is free to pull a panel back into the
                         // thigh - the running knee is the worst case, because the
@@ -15017,6 +15903,8 @@ namespace MikuPlayerReplacer
                     }
                 }
 
+                if(ch.CuffPoint>=1)ConstrainLengths(ch,2);
+
                 // The bending and length passes move the joints directly. Feeding
                 // that correction back as velocity re-excites the light tip, which
                 // then rings at close to the frame rate instead of drifting like hair.
@@ -15032,26 +15920,26 @@ namespace MikuPlayerReplacer
                     float cx = p.x - (prev.x + v.x);
                     float cy = p.y - (prev.y + v.y);
                     float cz = p.z - (prev.z + v.z);
-                    if (_data.VrmSource || ch.Hair)
+                    if (_data.VrmSource || ch.Hair || ch.AuthoredClothCollision)
                     {
                         // Collision/length projection is positional correction,
                         // not spring energy. Do not feed it back into VRM chains.
                         keep = 0f;
-                        Vector3 correction = new Vector3(cx, cy, cz);
-                        float length2 = correction.sqrMagnitude;
+                        Vector3 correction = MmsVector.Create(cx, cy, cz);
+                        float length2 = MmsVector.SqrMagnitude(correction);
                         if (length2 > 1e-10f)
                         {
-                            float inward = Vector3.Dot(v, correction);
-                            if (inward < 0f) v -= correction * (inward / length2);
+                            float inward = MmsVector.Dot(v, correction);
+                            if (inward < 0f) v -= MmsVector.Mul(correction ,(inward / length2));
                         }
                     }
-                    if(ch.Hair && _mmdHair!=null && hairCollide)
-                        v=_mmdHair.FilterContactVelocity(ch.Bones[Mathf.Min(i-1,ch.Bones.Length-1)],v,ch.Vel[i]);
-                    ch.Prev[i] = new Vector3(p.x - (v.x + cx * keep),
+
+                    ch.Vel[i]=v;
+                    ch.Prev[i] = MmsVector.Create(p.x - (v.x + cx * keep),
                         p.y - (v.y + cy * keep), p.z - (v.z + cz * keep));
                 }
 
-                if(ch.Hair && ch.Light && _mmdHair!=null)
+                if(ch.Hair && RigidLight(ch) && _mmdHair!=null)
                 {
                     ch.Swing=_mmdHair.BoundSwing(ch.Bones[0],ch.Swing);
                     for(int attempt=0;attempt<8;attempt++)
@@ -15061,7 +15949,7 @@ namespace MikuPlayerReplacer
                         {
                             Vector3 origin=ch.Root.TransformPoint(ch.RestLocal[0]);
                             Vector3 rest=ch.Root.TransformPoint(ch.RestLocal[i+1]);
-                            Vector3 candidate=origin+ch.Swing*(rest-origin);
+                            Vector3 candidate=MmsVector.Add(origin,MmsRotation.Mul(ch.Swing,(MmsVector.Sub(rest,origin))));
                             if(_mmdHair.DeeperSegment(ch.Bones[i],origin,candidate,rest)){blocked=true;break;}
                         }
                         if(!blocked)break;
@@ -15070,30 +15958,138 @@ namespace MikuPlayerReplacer
                     Vector3 acceptedRoot=ch.Root.TransformPoint(ch.RestLocal[0]);
                     for(int point=1;point<ch.Points.Length;point++)
                     {
-                        Vector3 accepted=acceptedRoot+ch.Swing*(ch.Root.TransformPoint(ch.RestLocal[point])-acceptedRoot);
-                        ch.Prev[point]+=accepted-ch.Points[point];ch.Points[point]=accepted;
+                        Vector3 accepted=MmsVector.Add(acceptedRoot,MmsRotation.Mul(ch.Swing,(MmsVector.Sub(ch.Root.TransformPoint(ch.RestLocal[point]),acceptedRoot))));
+                        ch.Prev[point]+=MmsVector.Sub(accepted,ch.Points[point]);ch.Points[point]=accepted;
                     }
                 }
                 if(ch.Hair) { _hairPoseQueue.Add(ch); _activeHairChains.Add(ch); }
-                else PoseClothChain(ch,dt);
+                else {PoseClothChain(ch,dt);clothTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-strandStart;}
             }
 
-            if(_mmdHair==null) SolveHairLinks(hairCollide);
-            foreach(var hair in _hairPoseQueue) PoseClothChain(hair,dt);
+            SolveHairLinks(hairCollide);
+            SolveLooseHairVolume(dt,hairCollide);
+            foreach(var hair in _hairPoseQueue)
+            {
+                SynchronizeHairAnchor(hair);
+                ProjectHairJointLimits(hair,dt);
+                if(!RigidLight(hair))
+                {
+                    // The final longitudinal pass owns segment lengths. Grid
+                    // coupling may not leave stretched segments for the skin.
+                    for(int i=1;i<hair.Points.Length;i++)hair.Vel[i]=MmsVector.Sub(hair.Points[i],hair.Prev[i]);
+                    ConstrainLengths(hair,3);
+                    if(hairCollide)ResolveClothCollision(hair);
+                    ConstrainLengths(hair,1);
+                    HairVelocityConstraint.DampBends(hair.Points,hair.Vel,1f-Mathf.Exp(-2f*Mathf.Sqrt(Mathf.Max(0f,_hairStiffness.Value*hair.StiffnessScale))*dt));
+                    HairVelocityConstraint.Project(hair.Points,hair.Vel,2);
+                    for(int i=1;i<hair.Points.Length;i++)
+                    {
+                        Vector3 v=hair.Vel[i];
 
+                        hair.Vel[i]=v;hair.Prev[i]=MmsVector.Sub(hair.Points[i],v);
+                    }
+                }
+                PoseClothChain(hair,dt);
+                if(!RigidLight(hair))
+                {
+                    // The length pass and final skin rotation can move the shell
+                    // into the shoulder or torso again. Recheck the posed shell
+                    // with a projection that preserves the rod length.
+                    if(hairCollide&&_mmdHair!=null)
+                    {
+                        for(int contactPass=0;contactPass<3;contactPass++)
+                        {
+                            PrepareShellOffsets(hair);
+                            if(!ResolveFinalHairContact(hair))break;
+                            PoseClothChain(hair,dt);
+                        }
+                    }
+                    // Include the final grid and angular projection. The integrated
+                    // incoming motion still carries the impact impulse for friction;
+                    // the constrained motion alone has already lost its normal part.
+                    for(int i=1;i<hair.Points.Length;i++)
+                    {
+                        Vector3 v=hair.Vel[i],correction=MmsVector.Sub(hair.Points[i],hair.ContactPredicted[i]);
+                        float squared=MmsVector.SqrMagnitude(correction);
+                        if(squared>1e-12f)
+                        {
+                            float inward=MmsVector.Dot(v,correction);
+                            if(inward<0)v-=MmsVector.Mul(correction,(inward/squared));
+                        }
+                        if(hairCollide&&_mmdHair!=null)
+                            v=_mmdHair.FilterContactVelocity(hair.Bones[Mathf.Min(i-1,hair.Bones.Length-1)],v,hair.ContactIncoming[i]);
+                        // Forces and collision remain active. Only tiny accepted
+                        // motion sheds stale history; moving contact wakes it.
+                        if(hair.AcceptedHistory==null||hair.AcceptedHistory.Length!=hair.Points.Length)
+                        {hair.AcceptedHistory=(Vector3[])hair.Points.Clone();hair.SettlingAnchor=(Vector3[])hair.Points.Clone();hair.Settling=new float[hair.Points.Length];}
+                        // A bounded sub-pixel contact oscillation is numerical rest,
+                        // even if alternating frame durations inflate its derivative.
+                        // Real movement leaves the window and wakes immediately.
+                        if(MmsVector.SqrMagnitude((MmsVector.Sub(hair.Points[i],hair.SettlingAnchor[i])))>6.25e-8f)
+                        {hair.SettlingAnchor[i]=hair.Points[i];hair.Settling[i]=0f;}
+                        else hair.Settling[i]+=dt;
+                        if(hair.Settling[i]>.35f)v=Vector3.zero;
+                        hair.AcceptedHistory[i]=hair.Points[i];
+                        hair.Vel[i]=v;hair.Prev[i]=MmsVector.Sub(hair.Points[i],v);
+                    }
+                }
+            }
+
+            foreach(var chain in _clothChains)if(chain.Hair&&chain.ShortSleeping&&SynchronizeHairAnchor(chain)){chain.ShortSleeping=false;chain.ShortRestTime=0;PoseClothChain(chain,0f);}
+            _physicsTotalMs=(System.Diagnostics.Stopwatch.GetTimestamp()-physicsStart)*1000.0/System.Diagnostics.Stopwatch.Frequency;
+            _clothSolveMs=clothTicks*1000.0/System.Diagnostics.Stopwatch.Frequency;_hairSolveMs=_physicsTotalMs-_clothSolveMs;
             if (_verbose.Value && Time.unscaledTime >= _nextHairLog)
             {
                 _nextHairLog = Time.unscaledTime + 2f;
+                Logger.LogInfo("Physics CPU total="+_physicsTotalMs.ToString("F2")+"ms hair+setup="+_hairSolveMs.ToString("F2")+"ms cloth="+_clothSolveMs.ToString("F2")+"ms dt="+dt.ToString("F4")+" frame="+Time.frameCount);
+                double milliseconds=1000.0/System.Diagnostics.Stopwatch.Frequency;
+                Logger.LogInfo("Physics stages model="+_currentModelId+" setup="+_physicsSetupMs.ToString("F2")+"ms hairContact="+(_hairContactTicks*milliseconds).ToString("F2")+"ms clothContact="+(_clothContactTicks*milliseconds).ToString("F2")+"ms pose="+(_secondaryPoseTicks*milliseconds).ToString("F2")+"ms hairCalls="+_hairContactCalls+" clothCalls="+_clothContactCalls+" chains="+_clothChains.Count+" frameInterval="+(Time.unscaledDeltaTime*1000).ToString("F2")+"ms");
+                // Why a strand does not collide with the head is invisible from the
+                // outside: the head stack may be missing from the fitted volumes, it
+                // may be filtered out of this strand's reach test, or the contact may
+                // be resolving to nothing. Report all three for every hair chain.
+                int headStacks = 0;
+                float headRadius = 0f;
+                for (int s = 0; s < _bodySlices.Count; s++)
+                {
+                    if (_headBone == null || _bodySlices[s].Bone != _headBone) continue;
+                    headStacks++;
+                    for (int k = 0; k < _bodySlices[s].Radii.Length; k++)
+                    {
+                        headRadius = Mathf.Max(headRadius,
+                            Mathf.Max(_bodySlices[s].Radii[k].x, _bodySlices[s].Radii[k].y));
+                    }
+                }
+                Logger.LogInfo("Collision state: slices=" + _bodySlices.Count
+                    + " caps=" + _colliders.Count
+                    + " bodySlicesCut=" + (_bodySlices.Count > 0 ? "n" : "y")
+                    + " headStacks=" + headStacks
+                    + " headRadius=" + headRadius.ToString("F3")
+                    + " limb=" + (_limbCollisionActive ? 1 : 0)
+                    + " hairCollide=" + (_hairCollision == null || _hairCollision.Value ? 1 : 0));
                 for (int c = 0; c < _clothChains.Count; c++)
                 {
                     ClothChain ch = _clothChains[c];
+                if(OwnsGameHairChain(ch))continue;
                     int last = ch.Points.Length - 1;
                     Vector3 rigid = ch.Root.TransformPoint(ch.RestLocal[last]);
                     Logger.LogInfo("Cloth " + ch.Name
                         + ": tipLocal=" + ch.Root.InverseTransformPoint(ch.Points[last])
-                        + " swing=" + Vector3.Distance(ch.Points[last], rigid).ToString("F3")
-                        + " peak=" + ch.MaxSwing.ToString("F3"));
+                        + " swing=" + MmsVector.Distance(ch.Points[last], rigid).ToString("F3")
+                        + " peak=" + ch.MaxSwing.ToString("F3")
+                        + " v=" + (MmsVector.Magnitude(ch.Vel[last]) / Mathf.Max(0.0001f, dt)).ToString("F3")
+                        + " dry=" + ch.AirDampScale.ToString("F2")
+                        + " push=" + ch.DebugPush.ToString("F3")
+                        + " raw=" + ch.DebugRaw.ToString("F3")
+                        + " allow=" + ch.DebugAllow.ToString("F3")
+                        + " hit=" + (ch.DebugInside ? 1 : 0)
+                        + " headSlice=" + (ch.DebugHeadSlice ? 1 : 0)
+                        + " slices=" + ch.DebugSlices);
                     ch.MaxSwing = 0f;
+                    ch.DebugPush = 0f;
+                    ch.DebugRaw = 0f;
+                    ch.DebugAllow = 0f;
+                    ch.DebugInside = false;
                 }
                 Logger.LogInfo("Cloth resets in last interval: " + _clothResets);
                 _clothResets = 0;
@@ -15102,6 +16098,14 @@ namespace MikuPlayerReplacer
 
         private void PoseClothChain(ClothChain ch,float dt)
         {
+            if(OwnsGameHairChain(ch))return;
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            try {PoseClothChainCore(ch,dt);}
+            finally {_secondaryPoseTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-started;}
+        }
+        private void PoseClothChainCore(ClothChain ch,float dt)
+        {
+                if(ch.Light&&(ch.ShortFilteredRotation==null||ch.ShortFilteredRotation.Length!=ch.Bones.Length))ch.ShortFilteredRotation=new Quaternion[ch.Bones.Length];
                 // Point the bones along the simulated segments, relative to the pose the
                 // mesh was bound in. The particle chain lives in world space: it does
                 // not rotate just because the player turned. Posing the bone as
@@ -15130,11 +16134,12 @@ namespace MikuPlayerReplacer
                 // aim when the body yaws, so its whole rotation comes from the up
                 // reference. The accessories below use this delta as the target
                 // frame they lag behind, not as an immediate replacement.
-                Quaternion rootDelta = ch.Root.rotation * ch.RestRootInverse;
-                Quaternion lightDelta = ch.Light
-                    ? ch.Swing * rootDelta
+                Quaternion rootDelta = MmsRotation.Mul(ch.Root.rotation ,ch.RestRootInverse);
+                Quaternion lightDelta = RigidLight(ch)
+                    ? MmsRotation.Mul(ch.Swing ,rootDelta
+)
                     : Quaternion.identity;
-                if (ch.Accessory)
+                if (ch.Accessory || (ch.Hair&&!RigidLight(ch)))
                 {
                     if (ch.RollUp == null || ch.RollUp.Length != ch.Bones.Length)
                     {
@@ -15148,12 +16153,14 @@ namespace MikuPlayerReplacer
                         // does not read as a full turn of the tie.
                         for (int k = 0; k < ch.Bones.Length; k++)
                         {
-                            ch.RollUp[k] = rootDelta * ch.RestUpWorld[k];
-                            ch.RollAim[k] = rootDelta * ch.RestDirWorld[k];
+                            ch.RollUp[k] = MmsRotation.Mul(rootDelta ,ch.RestUpWorld[k]);
+                            ch.RollAim[k] = MmsRotation.Mul(rootDelta ,ch.RestDirWorld[k]);
                         }
                         ch.HasRoll = true;
+                        ch.PoseRootRotation=ch.Root.rotation;
                     }
                 }
+                Quaternion poseRootDelta=MmsRotation.Mul(ch.Root.rotation,MmsRotation.Inverse(ch.PoseRootRotation));
 #if ANDROID_PORT
                 long stampPose = PerformanceProbe.Stamp();
 #endif
@@ -15162,20 +16169,26 @@ namespace MikuPlayerReplacer
                     Transform b = ch.Bones[i];
                     // Reconstructed strands must use the accepted joint positions,
                     // not a second accumulated transform hierarchy.
-                    if(ch.Hair && !ch.HasAuthoredHairPhysics && !ch.Light)b.position=ch.Points[i];
-                    if (ch.Light)
+                    // Authored chains need this too: their bones are placed by the
+                    // parent hierarchy, so collision corrections applied to the
+                    // simulated points never reached the mesh - the strand could
+                    // overlap the head and nothing moved. The synthetic YYB bundles
+                    // always took their positions from the chain, which is exactly
+                    // why that model never clipped through the skull.
+                    if((ch.Hair&&!RigidLight(ch))||ch.CuffPoint>=1)b.position=ch.Points[i];
+                    if (RigidLight(ch))
                     {
-                        b.rotation = ConstrainHairPose(ch,i,lightDelta * ch.RestRotWorld[i]);
+                        b.rotation = ConstrainHairPose(ch,i,MmsRotation.Mul(lightDelta ,ch.RestRotWorld[i]));
                         continue;
                     }
-                    Vector3 aim = ch.Points[i + 1] - ch.Points[i];
-                    float mag = aim.magnitude;
+                    Vector3 aim = MmsVector.Sub(ch.Points[i + 1] ,ch.Points[i]);
+                    float mag = MmsVector.Magnitude(aim);
                     if (mag < 1e-4f)
                     {
                         continue;
                     }
                     aim /= mag;
-                    if (i == 0 && (!ch.Hair || !ch.HasAuthoredHairPhysics))
+                    if (i == 0 && !ch.Hair && ch.CuffPoint<1)
                     {
                         // Anchor the first segment to the body. Posing it fully from
                         // the simulated points peels the strip out of the scalp (or
@@ -15183,10 +16196,10 @@ namespace MikuPlayerReplacer
                         // seam at the root - the root edge of the hair cards on some
                         // models. Keeping half of the bind direction there while the
                         // rest of the strand still swings hides it.
-                        Vector3 restAim = rootDelta * ch.RestDirWorld[0];
-                        if (restAim.sqrMagnitude > 1e-8f)
+                        Vector3 restAim = MmsRotation.Mul(rootDelta ,ch.RestDirWorld[0]);
+                        if (MmsVector.SqrMagnitude(restAim) > 1e-8f)
                         {
-                            aim = Vector3.Slerp(restAim.normalized, aim, 0.5f);
+                            aim=Vector3.Slerp(MmsVector.Normalize(restAim),aim,.5f);
                             aim.Normalize();
                         }
                     }
@@ -15200,28 +16213,35 @@ namespace MikuPlayerReplacer
                         // turn and each segment below is dragged after it, instead
                         // of the whole flat blade snapping round with the body like
                         // a hair card (which read as the tie leading the turn).
-                        Vector3 bodyUp = rootDelta * ch.RestUpWorld[i];
-                        Vector3 carried = ch.RollAim[i].sqrMagnitude > 1e-8f
-                            ? Quaternion.FromToRotation(ch.RollAim[i], aim) * ch.RollUp[i]
+                        Vector3 bodyUp = MmsRotation.Mul(rootDelta ,ch.RestUpWorld[i]);
+                        Vector3 carried = MmsVector.SqrMagnitude(ch.RollAim[i]) > 1e-8f
+                            ? MmsRotation.Mul(Quaternion.FromToRotation(ch.RollAim[i], aim) ,ch.RollUp[i]
+)
                             : bodyUp;
                         float w = ch.Bones.Length > 1
                             ? (float)i / (ch.Bones.Length - 1) : 0f;
                         float rate = Mathf.Max(0.05f, _hairTwistFollow.Value)
                             * Mathf.Lerp(3.2f, 1.0f, w);
-                        up = Vector3.Slerp(carried.normalized, bodyUp.normalized,
+                        up = Vector3.Slerp(MmsVector.Normalize(carried), MmsVector.Normalize(bodyUp),
                             1f - Mathf.Exp(-rate * dt));
                     }
-                    else if(ch.Hair && ch.HasAuthoredHairPhysics)
+                    else if(ch.Hair)
                     {
-                        up=Quaternion.FromToRotation(rootDelta*ch.RestDirWorld[i],aim)*(rootDelta*ch.RestUpWorld[i]);
+                        // Temporal frame transport uses only this frame's head
+                        // motion. A full rest-to-current swing has an antipodal
+                        // ambiguity after a large nod/turn even if 90 degrees works.
+                        up=i==0?LongHairGeometry.TransportUp(MmsRotation.Mul(poseRootDelta,ch.RollAim[0]),MmsRotation.Mul(poseRootDelta,ch.RollUp[0]),aim)
+                            :LongHairGeometry.TransportUp(prevAim,up,aim);
+                        if(ch.VolumeFrame!=null){Quaternion frame=ch.VolumeFrame[i];if(frame.x!=0||frame.y!=0||frame.z!=0||frame.w!=0){Vector3 shapeUp=MmsVector.ProjectOnPlane(MmsRotation.Mul(frame,ch.RestUpWorld[i]),aim);if(MmsVector.SqrMagnitude(shapeUp)>1e-10f)up=Vector3.Slerp(MmsVector.Normalize(up),MmsVector.Normalize(shapeUp),1f-Mathf.Exp(-Mathf.Max(0f,_hairTwistFollow.Value)*6f*dt));}}
+
                     }
                     else if (i == 0)
                     {
                         // Carried by the root, not left in world space: this is
                         // what makes the strand's twist follow the body.
-                        up = rootDelta * ch.RestUpWorld[0];
+                        up = MmsRotation.Mul(rootDelta ,ch.RestUpWorld[0]);
                     }
-                    else if (Vector3.Dot(prevAim, aim) < -0.9999f)
+                    else if (MmsVector.Dot(prevAim, aim) < -0.9999f)
                     {
                         // A hairpin between two segments: transporting through it is
                         // undefined. Keep the previous reference; the next step
@@ -15229,49 +16249,195 @@ namespace MikuPlayerReplacer
                     }
                     else
                     {
-                        up = Quaternion.FromToRotation(prevAim, aim) * up;
+                        up = MmsRotation.Mul(Quaternion.FromToRotation(prevAim, aim) ,up);
                     }
-                    Vector3 u = up - aim * Vector3.Dot(up, aim);
-                    if (u.sqrMagnitude < 1e-6f)
+                    Vector3 u = MmsVector.Sub(up ,MmsVector.Mul(aim ,MmsVector.Dot(up, aim)));
+                    if (MmsVector.SqrMagnitude(u) < 1e-6f)
                     {
-                        u = Vector3.Cross(aim, Vector3.forward);
-                        if (u.sqrMagnitude < 1e-6f)
+                        u = MmsVector.Cross(aim, Vector3.forward);
+                        if (MmsVector.SqrMagnitude(u) < 1e-6f)
                         {
-                            u = Vector3.Cross(aim, Vector3.right);
+                            u = MmsVector.Cross(aim, Vector3.right);
                         }
                     }
                     u.Normalize();
                     up = u;
-                    if (ch.Accessory)
+                    if (ch.Accessory || ch.Hair)
                     {
                         ch.RollUp[i] = u;
                         ch.RollAim[i] = aim;
                     }
 
                     Quaternion target = Quaternion.LookRotation(aim, u);
-                    b.rotation = ConstrainHairPose(ch,i,target * ch.RestAimToBone[i]);
+                    Quaternion proposed=MmsRotation.Mul(target,ch.RestAimToBone[i]);
+                    if(ch.Light&&_projectHairJointLimits)
+                    {
+                        if(ch.ShortFilteredRotation==null)ch.ShortFilteredRotation=new Quaternion[ch.Bones.Length];
+                        Quaternion previous=ch.ShortFilteredRotation[i];
+                        if(previous.x!=0f||previous.y!=0f||previous.z!=0f||previous.w!=0f)
+                        {
+                            proposed=Quaternion.Slerp(MmsRotation.Mul(poseRootDelta,previous),proposed,1f-Mathf.Exp(-12f*dt));
+                        }
+                    }
+                    b.rotation=ConstrainHairPose(ch,i,proposed);
+                    if(ch.Light)ch.ShortFilteredRotation[i]=b.rotation;
                     prevAim = aim;
                 }
+                // Posing is a read-only consumer of generated hair particles.
+                // Writing a head-biased rendered pose back here creates an
+                // artificial restoring force that defeats gravity each frame.
+                ch.PoseRootRotation=ch.Root.rotation;
 #if ANDROID_PORT
                 PerformanceProbe.Add(PerformanceProbe.Pose,
                     PerformanceProbe.Since(stampPose));
 #endif
         }
 
+        private bool SynchronizeHairAnchor(ClothChain chain)
+        {
+            if(chain.Root==null||chain.Points==null||chain.Points.Length==0)return false;
+            Vector3 delta=MmsVector.Sub(chain.Root.TransformPoint(chain.RestLocal[0]),chain.Points[0]);
+            if(MmsVector.SqrMagnitude(delta)<1e-12f)return false;
+            for(int i=0;i<chain.Points.Length;i++){chain.Points[i]+=delta;chain.Prev[i]+=delta;if(chain.ContactPredicted!=null)chain.ContactPredicted[i]+=delta;if(chain.AcceptedHistory!=null)chain.AcceptedHistory[i]+=delta;if(chain.SettlingAnchor!=null)chain.SettlingAnchor[i]+=delta;}
+            chain.LastRoot=chain.Root.position;chain.LastRootRotation=chain.Root.rotation;
+            return true;
+        }
+        private static void ResetShortRestWindow(ClothChain ch)
+        {
+            if(ch.ShortRestMin==null||ch.ShortRestMin.Length!=ch.Points.Length){ch.ShortRestMin=new Vector3[ch.Points.Length];ch.ShortRestMax=new Vector3[ch.Points.Length];}
+            Array.Copy(ch.Points,ch.ShortRestMin,ch.Points.Length);Array.Copy(ch.Points,ch.ShortRestMax,ch.Points.Length);
+        }
+        private bool TryRestShortHair(ClothChain ch,float dt,bool collision)
+        {
+            int settings=unchecked(_shortHairSettings*31+(collision?1:0));
+            bool moving=MmsVector.SqrMagnitude((MmsVector.Sub(ch.Root.position,ch.ShortRestRoot)))>2.5e-9f
+                ||Quaternion.Angle(ch.Root.rotation,ch.ShortRestRotation)>.01f
+                ||(_mmdHair!=null&&_mmdHair.NearbyMoving(ch.Bones,ch.Points))||settings!=ch.ShortRestSettings;
+            if(moving||ch.ShortRestMin==null)
+            {
+                ch.ShortSleeping=false;ch.ShortRestTime=0f;ch.ShortRestRoot=ch.Root.position;ch.ShortRestRotation=ch.Root.rotation;ch.ShortRestSettings=settings;
+                ResetShortRestWindow(ch);return false;
+            }
+            if(ch.ShortSleeping)
+            {
+                // Keep the last collision-valid pose. Wake on attachment motion,
+                // nearby authored obstacle movement or a live physics setting change.
+                for(int i=0;i<ch.Bones.Length;i++){ch.Bones[i].position=ch.ShortBonePosition[i];ch.Bones[i].rotation=ch.ShortBoneRotation[i];}
+                return true;
+            }
+            float reachFromRoot=0f;
+            for(int i=1;i<ch.Points.Length;i++)
+            {
+                reachFromRoot+=ch.Length[i-1];
+                ch.ShortRestMin[i]=Vector3.Min(ch.ShortRestMin[i],ch.Points[i]);ch.ShortRestMax[i]=Vector3.Max(ch.ShortRestMax[i],ch.Points[i]);
+                float radius=Mathf.Max(.0005f,reachFromRoot*.075f);
+                if(MmsVector.SqrMagnitude((MmsVector.Sub(ch.ShortRestMax[i],ch.ShortRestMin[i])))>radius*radius)
+                {ch.ShortRestTime=0f;ResetShortRestWindow(ch);return false;}
+            }
+            ch.ShortRestTime+=dt;
+            if(ch.ShortRestTime<.75f)return false;
+            PoseClothChain(ch,dt);ch.ShortSleeping=true;if(ch.ShortBonePosition==null||ch.ShortBonePosition.Length!=ch.Bones.Length){ch.ShortBonePosition=new Vector3[ch.Bones.Length];ch.ShortBoneRotation=new Quaternion[ch.Bones.Length];}
+            for(int i=0;i<ch.Bones.Length;i++){ch.ShortBonePosition[i]=ch.Bones[i].position;ch.ShortBoneRotation[i]=ch.Bones[i].rotation;}
+            for(int i=0;i<ch.Points.Length;i++){ch.Prev[i]=ch.Points[i];if(ch.Vel!=null)ch.Vel[i]=Vector3.zero;}
+            return true;
+        }
+
+        private int _shortHairSettings;
+        private bool _projectHairJointLimits;
+        private void ProjectHairJointLimits(ClothChain chain,float dt)
+        {
+            if(!chain.HasAuthoredHairPhysics||_mmdHair==null||RigidLight(chain))return;
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            _projectHairJointLimits=true;
+            try{
+                Quaternion rootTurn=MmsRotation.Mul(chain.Root.rotation,MmsRotation.Inverse(chain.PoseRootRotation));
+                if(chain.Light&&(chain.ShortFilteredRotation==null||chain.ShortFilteredRotation.Length!=chain.Bones.Length))chain.ShortFilteredRotation=new Quaternion[chain.Bones.Length];
+                for(int i=0;i<chain.Bones.Length;i++){
+                    var bone=chain.Bones[i];bone.position=chain.Points[i];Vector3 aim=MmsVector.Sub(chain.Points[i+1],chain.Points[i]);if(MmsVector.SqrMagnitude(aim)<1e-10f)continue;
+                    Quaternion previous=bone.rotation;Quaternion proposed=MmsRotation.Mul(Quaternion.FromToRotation(MmsRotation.Mul(previous,chain.RestDirLocal[i]),aim),previous);
+                    if(chain.Light){Quaternion filtered=chain.ShortFilteredRotation[i];if(filtered.x!=0||filtered.y!=0||filtered.z!=0||filtered.w!=0)proposed=Quaternion.Slerp(MmsRotation.Mul(rootTurn,filtered),proposed,1f-Mathf.Exp(-12f*dt));}
+                    bone.rotation=ConstrainHairPose(chain,i,proposed);if(chain.Light)chain.ShortFilteredRotation[i]=bone.rotation;
+                }
+            }finally{_projectHairJointLimits=false;_secondaryPoseTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-started;}
+        }
         private Quaternion ConstrainHairPose(ClothChain ch,int i,Quaternion proposed)
         {
-            if(!ch.Hair || _mmdHair==null || !ch.HasAuthoredHairPhysics)return proposed;
+            if(!ch.Hair || _mmdHair==null || !ch.HasAuthoredHairPhysics||(!RigidLight(ch)&&!_projectHairJointLimits))return proposed;
             Transform bone=ch.Bones[i];
-            Vector3 direction=Quaternion.Inverse(ch.RestRotWorld[i])*ch.RestDirWorld[i];
-            Quaternion accepted=_mmdHair.ConstrainPose(bone,proposed,direction,ch.Length[i]);
+            Vector3 direction=ch.RestDirLocal[i];
+            Quaternion accepted=!ch.Limit?proposed:RigidLight(ch)?_mmdHair.ConstrainPose(bone,proposed,direction,ch.Length[i]):_mmdHair.ConstrainJoint(bone,proposed);
             // Feed accepted joint positions back into the particle history. A
             // limited rendered pose must not fight an unconstrained prediction.
-            Vector3 origin=bone.position,endpoint=origin+accepted*direction*ch.Length[i];
-            ch.Prev[i]+=origin-ch.Points[i];ch.Points[i]=origin;
-            ch.Prev[i+1]+=endpoint-ch.Points[i+1];ch.Points[i+1]=endpoint;
+            Vector3 origin=bone.position,endpoint=MmsVector.Add(origin,MmsVector.Mul(MmsRotation.Mul(accepted,direction),ch.Length[i]));
+            ch.Prev[i]+=MmsVector.Sub(origin,ch.Points[i]);ch.Points[i]=origin;
+            Vector3 v=MmsVector.Sub(ch.Points[i+1],ch.Prev[i+1]),correction=MmsVector.Sub(endpoint,ch.Points[i+1]);
+            float n=MmsVector.SqrMagnitude(correction);if(n>1e-12f){float blocked=MmsVector.Dot(v,correction);if(blocked<0)v-=MmsVector.Mul(correction,(blocked/n));}
+            ch.Points[i+1]=endpoint;ch.Prev[i+1]=MmsVector.Sub(endpoint,v);
+            if(ch.Vel!=null)ch.Vel[i+1]=v;
             return accepted;
         }
 
+        private Task _emissionBuildTask;
+        private async Task BindEmissionAfterReady(ModelEmissionLights lights,Renderer[] renderers,int ticket,Transform view)
+        {
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                await lights.BindAsync(renderers,EmissionLightColor,()=>{if(ticket!=_buildTicket||view==null||lights==null)throw new OperationCanceledException();},MaterialGlowLightColor);
+                Logger.LogInfo("Build stage emission (after model ready): "+watch.ElapsedMilliseconds+" ms");
+            }
+            catch(OperationCanceledException){}
+            catch(Exception error){Logger.LogWarning("Emission light preparation failed: "+error);}
+        }
+        private void BuildAuthoredHairContacts(Transform[] bones)
+        {
+            DisposeGameNativeHair();
+            if(_mmdHair!=null){_mmdHair.Dispose();_mmdHair=null;}
+            if(_data==null||_data.MmdHair==null)return;
+            _mmdHair=new AuthoredHairCollision(_data.MmdHair,bones,_armature);
+            if(_mmdHair.Count==0){_mmdHair.Dispose();_mmdHair=null;return;}
+            ConfigureCuffAnchors(bones);
+            int authoredCloth=0;
+            // Keep garments and hanging accessories on their original fitted-body
+            // contact path. Some ties are classified as clothes by atlas/anchor
+            // structure but their author masks exclude the chest they must touch.
+            foreach(var chain in _clothChains)chain.AuthoredClothCollision=false;
+            Logger.LogInfo("PMX authored cloth contacts: "+authoredCloth+" chains");
+            int freeAttachments=0;
+            foreach(var chain in _clothChains)if(chain.Light&&chain.HasAuthoredHairPhysics)
+            {
+                chain.ArticulatedLight=true;
+                // Authored joints define this strand's freedom. The generic
+                // 5.5-cm head-space leash additionally blocked upward inertia.
+                chain.MaxLag=0f;
+                bool tight=_mmdHair.HasTightAttachment(chain.Bones);
+                if(tight)chain.MaxLag=0f;
+                // Compact rear attachments used to move with a flexible hinge.
+                // Treating those as facial fringe with a tiny angular stop made
+                // ribbons/bows appear welded. Use geometry and authored joint
+                // structure, not model/bone names, to distinguish this case.
+                Vector3 attachment=_headBone!=null?_headBone.InverseTransformPoint(chain.Bones[0].position):Vector3.zero;
+                if(tight&&_headBone!=null&&attachment.z<-.01f&&MmsVector.SqrMagnitude(attachment)>.0025f)
+                {
+                    chain.Limit=false;
+                    chain.MaxLag=0f;
+                    freeAttachments++;
+                }
+            }
+            Logger.LogInfo("Flexible rear head attachments: "+freeAttachments);
+            Logger.LogInfo("PMX authored hair obstacles: "+_mmdHair.Count+"; authored segment contacts active");
+        }
+        private void CaptureAuthoredHairRestContacts()
+        {
+            if(_mmdHair==null)return;_mmdHair.Refresh();
+            foreach(var ch in _clothChains)if((ch.Hair&&!RigidLight(ch))||ch.AuthoredClothCollision)
+                for(int i=1;i<ch.Points.Length;i++)
+                {
+                    int a=Mathf.Min(i-1,ch.Bones.Length-1),b=Mathf.Min(i,ch.Bones.Length-1);Quaternion frame=MmsRotation.Mul(ch.Root.rotation,ch.RestRootInverse);
+                    Vector3 shell0=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(frame,ch.RestRotWorld[a]),ch.Shell[a]):Vector3.zero,shell1=ch.Shell!=null?MmsRotation.Mul(MmsRotation.Mul(frame,ch.RestRotWorld[b]),ch.Shell[b]):Vector3.zero;
+                    _mmdHair.CaptureRestSurface(ch.Bones[a],ch.Root.TransformPoint(ch.RestLocal[i-1]),ch.Root.TransformPoint(ch.RestLocal[i]),shell0,shell1,JointPad(ch,i,b));
+                }
+        }
         private AuthoredHairCollision _mmdHair;
 
         private sealed class HairLinkPoint
@@ -15282,12 +16448,13 @@ namespace MikuPlayerReplacer
             public void Shift(Vector3 d)
             {
                 if(Chain==null || Index==0)return;
+                if(MmsVector.SqrMagnitude(d)>1e-10f)Chain.LinkAdjusted=true;
                 Chain.Points[Index]+=d; Chain.Prev[Index]+=d;
             }
         }
         private sealed class HairRigLink
         {
-            public HairLinkPoint A,B; public float Length;
+            public HairLinkPoint A,B; public float Length; public bool Surface;
         }
         private readonly List<HairRigLink> _hairRigLinks=new List<HairRigLink>();
         private readonly List<ClothChain> _hairPoseQueue=new List<ClothChain>();
@@ -15316,33 +16483,91 @@ namespace MikuPlayerReplacer
                 // Inverse mass shares corrections without moving animated anchors.
                 if(pa.Weight>0)pa.Weight=1f/Mathf.Max(.001f,_data.Bones[a].AuthoredMass);
                 if(pb.Weight>0)pb.Weight=1f/Mathf.Max(.001f,_data.Bones[b].AuthoredMass);
-                _hairRigLinks.Add(new HairRigLink{A=pa,B=pb,Length=Vector3.Distance(pa.Position,pb.Position)});
+                _hairRigLinks.Add(new HairRigLink{A=pa,B=pb,Length=MmsVector.Distance(pa.Position,pb.Position)});
             }
+            // Distance + diagonal connections make a deformable sheet, rather
+            // than three independent columns which can fan apart or shear.
+            foreach(var left in _clothChains)if(left.SurfaceGroup>0)
+                foreach(var right in _clothChains)
+                    if(right.SurfaceGroup==left.SurfaceGroup&&right.SurfaceColumn==left.SurfaceColumn+1)
+                        for(int i=0;i<Math.Min(left.Points.Length,right.Points.Length);i++)
+                        {
+                            AddSurfaceLink(left,i,right,i);
+                            if(i+1<left.Points.Length&&i+1<right.Points.Length){AddSurfaceLink(left,i,right,i+1);AddSurfaceLink(left,i+1,right,i);}
+                        }
+            BuildLooseHairVolume();
             Logger.LogInfo("Authored hair graph: "+_hairRigLinks.Count+" cross-strand connections");
+        }
+        private void AddSurfaceLink(ClothChain a,int i,ClothChain b,int j)
+        {
+            var pa=new HairLinkPoint{Chain=a,Index=i,Weight=i==0?0:1};
+            var pb=new HairLinkPoint{Chain=b,Index=j,Weight=j==0?0:1};
+            if(pa.Weight+pb.Weight==0)return;
+            _hairRigLinks.Add(new HairRigLink{A=pa,B=pb,Length=MmsVector.Distance(pa.Position,pb.Position),Surface=true});
+        }
+        private Vector3 SafeHairLinkShift(HairLinkPoint point,Vector3 shift)
+        {
+            if(point.Chain==null||point.Index==0||MmsVector.SqrMagnitude(shift)<1e-10f)return shift;
+            var chain=point.Chain;int index=Math.Min(point.Index-1,chain.Bones.Length-1);
+            Vector3 current=MmsVector.Add(point.Position,ShellOffset(chain,index));
+            return _mmdHair.SafeDisplacement(chain.Bones[index],current,shift);
         }
         private void SolveHairLinks(bool collision)
         {
             if(_hairPoseQueue.Count==0 || _hairRigLinks.Count==0)return;
+            foreach(var chain in _hairPoseQueue)chain.LinkAdjusted=false;
             for(int iteration=0;iteration<3;iteration++)
             {
                 foreach(var link in _hairRigLinks)
                 {
+                    if(!link.Surface&&_mmdHair!=null)continue;
                     // Disabled or separately simulated strands must never be dragged.
                     if((link.A.Chain!=null && !_activeHairChains.Contains(link.A.Chain)) ||
                        (link.B.Chain!=null && !_activeHairChains.Contains(link.B.Chain)))continue;
+                    // Loose hair can gather and slide over a shoulder. A rigid
+                    // rest-width grid expands compressed hair and fights contact.
+                    float allowedLength=link.Surface?link.Length*1.05f:link.Length;
+                    float compliance=link.Surface?.15f:1f;
+                    if(link.Surface&&MmsVector.SqrMagnitude((MmsVector.Sub(link.A.Position,link.B.Position)))<=allowedLength*allowedLength)
+                    {
+                        // Preserve loose-hair volume with a weak compression spring.
+                        // Release it at body contact so it cannot inflate hair against
+                        // a shoulder or fight the authored collision response.
+                        allowedLength=link.Length*.85f;
+                        if(MmsVector.SqrMagnitude((MmsVector.Sub(link.A.Position,link.B.Position)))>=allowedLength*allowedLength)continue;
+                        if(_mmdHair!=null&&(_mmdHair.HasContact(link.A.Chain.Bones[Math.Min(link.A.Index,link.A.Chain.Bones.Length-1)])||_mmdHair.HasContact(link.B.Chain.Bones[Math.Min(link.B.Index,link.B.Chain.Bones.Length-1)])))continue;
+                        compliance=.03f;
+                    }
                     Vector3 da,db;
-                    HairLinkConstraint.Corrections(link.A.Position,link.B.Position,link.Length,
+                    HairLinkConstraint.Corrections(link.A.Position,link.B.Position,allowedLength,
                         link.A.Weight,link.B.Weight,out da,out db);
+                    da*=compliance;db*=compliance;
+                    if(collision&&_mmdHair!=null&&link.Surface)
+                    {
+                        da=SafeHairLinkShift(link.A,da);db=SafeHairLinkShift(link.B,db);
+                    }
                     link.A.Shift(da);link.B.Shift(db);
+                    if(link.Surface&&collision)
+                    {
+                        if(_mmdHair!=null)continue;
+                        var chain=link.A.Chain;SelectSlicesFor(chain);
+                        Vector3 sample=MmsVector.Mul((MmsVector.Add(link.A.Position,link.B.Position)),.5f);
+                        Vector3 pushed=PushSampleOutOfBody(chain,link.A.Index,Mathf.Min(link.A.Index,chain.Bones.Length-1),0,sample);
+                        Vector3 rest=MmsVector.Mul((MmsVector.Add(chain.Root.TransformPoint(chain.RestLocal[link.A.Index]),link.B.Chain.Root.TransformPoint(link.B.Chain.RestLocal[link.B.Index]))),.5f);
+                        Vector3 allowance=MmsVector.ClampMagnitude(MmsVector.Sub(PushSampleOutOfBody(chain,link.A.Index,Mathf.Min(link.A.Index,chain.Bones.Length-1),0,rest),rest),.015f);
+                        Vector3 correction=MmsVector.Sub(HairMotion.Contact(sample,pushed,allowance),sample);float total=link.A.Weight+link.B.Weight;
+                        if(total>0){link.A.Shift(MmsVector.Mul(correction,(2*link.A.Weight/total)));link.B.Shift(MmsVector.Mul(correction,(2*link.B.Weight/total)));}
+                    }
                 }
                 foreach(var ch in _hairPoseQueue)
                 {
+                    if(_mmdHair!=null&&ch.SurfaceGroup==0)continue;
                     // Contact corrections and graph corrections are positional;
                     // carry the history by the same amount to avoid adding energy.
-                    for(int i=0;i<ch.Points.Length;i++)ch.Vel[i]=ch.Points[i]-ch.Prev[i];
+                    for(int i=1;i<ch.Points.Length;i++)ch.Vel[i]=MmsVector.Sub(ch.Points[i],ch.Prev[i]);
                     ConstrainLengths(ch,3);
-                    if(collision) ResolveClothCollision(ch);
-                    for(int i=0;i<ch.Points.Length;i++)ch.Prev[i]=ch.Points[i]-ch.Vel[i];
+                    if(collision&&_mmdHair==null){PrepareShellOffsets(ch);ResolveClothCollision(ch);}
+                    for(int i=1;i<ch.Points.Length;i++)ch.Prev[i]=MmsVector.Sub(ch.Points[i],ch.Vel[i]);
                 }
             }
         }
@@ -15436,14 +16661,14 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            Vector3 wantDir = child.position - root.position;
-            if (wantDir.sqrMagnitude > 1e-8f)
+            Vector3 wantDir = MmsVector.Sub(child.position ,root.position);
+            if (MmsVector.SqrMagnitude(wantDir) > 1e-8f)
             {
-                Quaternion clavParentSwing = root.parent.rotation
-                    * Quaternion.Inverse(containerRot * rest.ClavParentLocal);
-                Quaternion refClav = clavParentSwing * (containerRot * rest.ClavLocal);
-                Vector3 refClavDir = clavParentSwing * (containerRot * rest.ClavDir);
-                root.rotation = Quaternion.FromToRotation(refClavDir, wantDir) * refClav;
+                Quaternion clavParentSwing = MmsRotation.Mul(root.parent.rotation
+,MmsRotation.Inverse(MmsRotation.Mul(containerRot ,rest.ClavParentLocal)));
+                Quaternion refClav = MmsRotation.Mul(clavParentSwing ,(MmsRotation.Mul(containerRot ,rest.ClavLocal)));
+                Vector3 refClavDir = MmsRotation.Mul(clavParentSwing ,(MmsRotation.Mul(containerRot ,rest.ClavDir)));
+                root.rotation = MmsRotation.Mul(Quaternion.FromToRotation(refClavDir, wantDir) ,refClav);
 
                 // 肩C sits at the shoulder joint; its rotation carries the
                 // shoulder skin, the upper arm's inherited swing and the game's
@@ -15455,19 +16680,19 @@ namespace MikuPlayerReplacer
                 // point - the lift is kept, the bind-frame roll is dropped.
                 if (clavC != null && upper != null && upper.parent == clavC)
                 {
-                    Quaternion clavSwing = root.rotation
-                        * Quaternion.Inverse(containerRot * rest.ClavLocal);
-                    Quaternion refClavC = clavSwing * (containerRot * rest.ParentLocal);
+                    Quaternion clavSwing = MmsRotation.Mul(root.rotation
+,MmsRotation.Inverse(MmsRotation.Mul(containerRot ,rest.ClavLocal)));
+                    Quaternion refClavC = MmsRotation.Mul(clavSwing ,(MmsRotation.Mul(containerRot ,rest.ParentLocal)));
                     clavC.rotation = refClavC;
                     if (rest.HasClavC)
                     {
-                        Vector3 refCDir = clavSwing * (containerRot * rest.ClavCDir);
-                        Vector3 wantCDir = upper.position - clavC.position;
-                        if (refCDir.sqrMagnitude > 1e-8f
-                            && wantCDir.sqrMagnitude > 1e-8f)
+                        Vector3 refCDir = MmsRotation.Mul(clavSwing ,(MmsRotation.Mul(containerRot ,rest.ClavCDir)));
+                        Vector3 wantCDir = MmsVector.Sub(upper.position ,clavC.position);
+                        if (MmsVector.SqrMagnitude(refCDir) > 1e-8f
+                            && MmsVector.SqrMagnitude(wantCDir) > 1e-8f)
                         {
-                            clavC.rotation = Quaternion.FromToRotation(refCDir, wantCDir)
-                                * refClavC;
+                            clavC.rotation = MmsRotation.Mul(Quaternion.FromToRotation(refCDir, wantCDir)
+,refClavC);
                         }
                     }
                 }
@@ -15545,31 +16770,31 @@ namespace MikuPlayerReplacer
         {
             if (rest != null)
             {
-                Vector3 naturalFore = handWorld * rest.MidDir;
-                Vector3 ideal = target - naturalFore * l2 - a;
-                ideal -= Vector3.Dot(ideal, tDir) * tDir;
-                if (ideal.sqrMagnitude > 1e-4f)
+                Vector3 naturalFore = MmsRotation.Mul(handWorld ,rest.MidDir);
+                Vector3 ideal = MmsVector.Sub(MmsVector.Sub(target ,MmsVector.Mul(naturalFore ,l2 ) ) ,a);
+                ideal -= MmsVector.Mul(MmsVector.Dot(ideal, tDir) ,tDir);
+                if (MmsVector.SqrMagnitude(ideal) > 1e-4f)
                 {
-                    return ideal.normalized;
+                    return MmsVector.Normalize(ideal);
                 }
             }
-            Vector3 raw = elbow - a;
-            raw -= Vector3.Dot(raw, tDir) * tDir;
-            if (raw.sqrMagnitude > 0.05f * 0.05f)
+            Vector3 raw = MmsVector.Sub(elbow ,a);
+            raw -= MmsVector.Mul(MmsVector.Dot(raw, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(raw) > 0.05f * 0.05f)
             {
-                return raw.normalized;
+                return MmsVector.Normalize(raw);
             }
             Vector3 down = _container != null ? -_container.up : Vector3.down;
             Vector3 outDir = _container != null ? _container.right : Vector3.right;
-            Vector3 desired = down + outDir * (side == "L" ? -0.3f : 0.3f);
-            desired -= Vector3.Dot(desired, tDir) * tDir;
-            if (desired.sqrMagnitude < 1e-6f)
+            Vector3 desired = MmsVector.Add(down ,MmsVector.Mul(outDir ,(side == "L" ? -0.3f : 0.3f)));
+            desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(desired) < 1e-6f)
             {
                 Vector3 fwd = _container != null ? _container.forward : Vector3.forward;
-                desired = Vector3.Cross(tDir, fwd);
-                desired -= Vector3.Dot(desired, tDir) * tDir;
+                desired = MmsVector.Cross(tDir, fwd);
+                desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
             }
-            return desired.sqrMagnitude > 1e-8f ? desired.normalized : Vector3.up;
+            return MmsVector.SqrMagnitude(desired) > 1e-8f ? MmsVector.Normalize(desired) : Vector3.up;
         }
 
         private void AimArmAt(string side, Vector3 targetPos, float weight,
@@ -15605,8 +16830,8 @@ namespace MikuPlayerReplacer
             ArmRest rest = _armRest[side == "L" ? 0 : 1];
 
             // Bone lengths are invariant; the solve only rotates and slides.
-            float l1 = Vector3.Distance(upper.position, mid.position);
-            float l2 = Vector3.Distance(mid.position, end.position);
+            float l1 = MmsVector.Distance(upper.position, mid.position);
+            float l2 = MmsVector.Distance(mid.position, end.position);
             float armLen = l1 + l2;
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
@@ -15616,13 +16841,13 @@ namespace MikuPlayerReplacer
             Vector3 t = targetPos;
             Vector3 a = upper.position;
             Vector3 b = mid.position;
-            Vector3 want = t - a;
-            if (want.sqrMagnitude < 1e-8f)
+            Vector3 want = MmsVector.Sub(t ,a);
+            if (MmsVector.SqrMagnitude(want) < 1e-8f)
             {
                 return;
             }
 
-            Vector3 tDir = want.normalized;
+            Vector3 tDir = MmsVector.Normalize(want);
             // First approximation of the bend plane, for the clavicle share
             // below; it is recomputed after the root moves. The support solve
             // uses the retargeted elbow (StablePole) instead of the held-item
@@ -15634,12 +16859,12 @@ namespace MikuPlayerReplacer
             // How much the upper arm would have to swing with the clavicle left
             // alone. Only its angle is used, for the shoulder share below.
             float reach = armLen - 0.002f;
-            float dd0 = Mathf.Clamp(want.magnitude,
+            float dd0 = Mathf.Clamp(MmsVector.Magnitude(want),
                 Mathf.Abs(l1 - l2) + 0.002f, reach);
             float ang0 = Mathf.Acos(Mathf.Clamp(
                 (l1 * l1 + dd0 * dd0 - l2 * l2) / (2f * l1 * dd0), -1f, 1f));
-            Vector3 elbowNeed = a + (tDir * Mathf.Cos(ang0) + pole * Mathf.Sin(ang0)) * l1;
-            Quaternion swingNeed = Quaternion.FromToRotation(b - a, elbowNeed - a);
+            Vector3 elbowNeed = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(ang0) ) ,MmsVector.Mul(pole ,Mathf.Sin(ang0)))) ,l1));
+            Quaternion swingNeed = Quaternion.FromToRotation(MmsVector.Sub(b ,a), MmsVector.Sub(elbowNeed ,a));
             float needAngle = Quaternion.Angle(Quaternion.identity, swingNeed);
 
             // Give the clavicle a capped share of that swing before the shoulder
@@ -15651,19 +16876,19 @@ namespace MikuPlayerReplacer
             if (root != null && needAngle > 0.01f)
             {
                 clavAngle = Mathf.Min(needAngle * ClavAimShare, 25f) * w;
-                root.rotation = Quaternion.Slerp(Quaternion.identity, swingNeed,
-                    clavAngle / needAngle) * root.rotation;
+                root.rotation = MmsRotation.Mul(Quaternion.Slerp(Quaternion.identity, swingNeed,
+                    clavAngle / needAngle) ,root.rotation);
             }
 
             a = upper.position;
             b = mid.position;
-            want = t - a;
-            float dist = want.magnitude;
+            want = MmsVector.Sub(t ,a);
+            float dist = MmsVector.Magnitude(want);
             if (dist < 1e-5f)
             {
                 return;
             }
-            tDir = want / dist;
+            tDir = MmsVector.Div(want ,dist);
             // The clavicle swing moved the shoulder and tilted the aim plane;
             // recompute the bend plane from the new geometry.
             pole = supportPole
@@ -15679,15 +16904,15 @@ namespace MikuPlayerReplacer
                 slide = Mathf.Min(dist - reach, 0.2f * armLen) * w;
                 if (slide > 0.0005f)
                 {
-                    (root != null ? root : upper).position += tDir * slide;
+                    (root != null ? root : upper).position += MmsVector.Mul(tDir ,slide);
                     a = upper.position;
-                    want = t - a;
-                    dist = want.magnitude;
+                    want = MmsVector.Sub(t ,a);
+                    dist = MmsVector.Magnitude(want);
                     if (dist < 1e-5f)
                     {
                         return;
                     }
-                    tDir = want / dist;
+                    tDir = MmsVector.Div(want ,dist);
                     pole = supportPole
                         ? StablePole(side, a, b, tDir)
                         : HoldPole(side, rest, a, b, tDir, handWorld, t, l2);
@@ -15699,28 +16924,28 @@ namespace MikuPlayerReplacer
             float dd = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, reach);
             float ang = Mathf.Acos(Mathf.Clamp(
                 (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd), -1f, 1f));
-            Vector3 newB = a + (tDir * Mathf.Cos(ang) + pole * Mathf.Sin(ang)) * l1;
+            Vector3 newB = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(ang) ) ,MmsVector.Mul(pole ,Mathf.Sin(ang)))) ,l1));
 
             // Upper arm: minimal arc onto the solved elbow. A minimal arc adds
             // no roll, so the sleeve twist stays exactly as retargeted.
-            Vector3 upperNow = mid.position - a;
+            Vector3 upperNow = MmsVector.Sub(mid.position ,a);
             Quaternion upperRot = Quaternion.identity;
-            if (upperNow.sqrMagnitude > 1e-8f && (newB - a).sqrMagnitude > 1e-8f)
+            if (MmsVector.SqrMagnitude(upperNow) > 1e-8f && MmsVector.SqrMagnitude((MmsVector.Sub(newB ,a))) > 1e-8f)
             {
                 upperRot = Quaternion.Slerp(Quaternion.identity,
-                    Quaternion.FromToRotation(upperNow, newB - a), w);
-                upper.rotation = upperRot * upper.rotation;
+                    Quaternion.FromToRotation(upperNow, MmsVector.Sub(newB ,a)), w);
+                upper.rotation = MmsRotation.Mul(upperRot ,upper.rotation);
             }
 
             // Forearm: minimal arc onto the hand target. With the elbow on the
             // solve circle this puts the hand exactly on the vanilla hand.
             Vector3 b2 = mid.position;
-            Vector3 aim = t - b2;
-            Vector3 foreNow = end.position - b2;
-            if (aim.sqrMagnitude > 1e-8f && foreNow.sqrMagnitude > 1e-8f)
+            Vector3 aim = MmsVector.Sub(t ,b2);
+            Vector3 foreNow = MmsVector.Sub(end.position ,b2);
+            if (MmsVector.SqrMagnitude(aim) > 1e-8f && MmsVector.SqrMagnitude(foreNow) > 1e-8f)
             {
-                mid.rotation = Quaternion.Slerp(Quaternion.identity,
-                    Quaternion.FromToRotation(foreNow, aim), w) * mid.rotation;
+                mid.rotation = MmsRotation.Mul(Quaternion.Slerp(Quaternion.identity,
+                    Quaternion.FromToRotation(foreNow, aim), w) ,mid.rotation);
             }
 
             // Put the hand back to the orientation the retarget gave it (see
@@ -15749,16 +16974,16 @@ namespace MikuPlayerReplacer
                 Logger.LogInfo("Aim " + side + ": swing="
                     + Quaternion.Angle(Quaternion.identity, upperRot).ToString("F0")
                     + " clav=" + clavAngle.ToString("F0")
-                    + " bend=" + Vector3.Angle(a - mid.position,
-                        end.position - mid.position).ToString("F0")
+                    + " bend=" + Vector3.Angle(MmsVector.Sub(a ,mid.position),
+                        MmsVector.Sub(                        end.position ,mid.position)).ToString("F0")
                     + " gap=" + gap.ToString("F3")
                     + " slide=" + slide.ToString("F3")
-                    + " handErr=" + Vector3.Distance(end.position, t).ToString("F3")
+                    + " handErr=" + MmsVector.Distance(end.position, t).ToString("F3")
                     + " armLen=" + armLen.ToString("F3")
                     + " wrist0=" + wrist0.ToString("F0")
                     + " wrist=" + wristAngle.ToString("F0")
-                    + " poleDown=" + Vector3.Dot(pole, down).ToString("F2")
-                    + " poleOut=" + Vector3.Dot(pole, outDir).ToString("F2")
+                    + " poleDown=" + MmsVector.Dot(pole, down).ToString("F2")
+                    + " poleOut=" + MmsVector.Dot(pole, outDir).ToString("F2")
                     // How far the vanilla arms-rig hand's frame is from the body
                     // suit hand's: zero means only the hand's position needs the
                     // solve, and its rotation must be left alone.
@@ -15807,8 +17032,8 @@ namespace MikuPlayerReplacer
 
             // Proportions. Bone offsets are fixed in the model's rest skeleton,
             // so these are the YYB arm dimensions regardless of the current pose.
-            float l1 = Vector3.Distance(upper.position, mid.position);
-            float l2 = Vector3.Distance(mid.position, end.position);
+            float l1 = MmsVector.Distance(upper.position, mid.position);
+            float l2 = MmsVector.Distance(mid.position, end.position);
             float reach = l1 + l2;
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
@@ -15839,11 +17064,11 @@ namespace MikuPlayerReplacer
             float palmLength = 0f;
             if (modelKnuckle != null && gameKnuckle != null)
             {
-                Vector3 palm = modelKnuckle.position - c;
-                Vector3 gameHandDir = gameKnuckle.position - target.position;
-                palmLength = palm.magnitude;
+                Vector3 palm = MmsVector.Sub(modelKnuckle.position ,c);
+                Vector3 gameHandDir = MmsVector.Sub(gameKnuckle.position ,target.position);
+                palmLength = MmsVector.Magnitude(palm);
                 if (palmLength > 0.02f * reach && palmLength < 0.5f * l1
-                    && gameHandDir.sqrMagnitude > 1e-8f)
+                    && MmsVector.SqrMagnitude(gameHandDir) > 1e-8f)
                 {
                     // The rebuilt wrist points the model's knuckle along the
                     // suit's wrist-to-knuckle direction, so the knuckle ends up
@@ -15851,17 +17076,17 @@ namespace MikuPlayerReplacer
                     // Put the wrist where that lands on the game's knuckle. If
                     // that lies more than a fifth of a forearm away from the
                     // game wrist, the palm calibration is not trustworthy.
-                    Vector3 grip = gameKnuckle.position
-                        - gameHandDir.normalized * palmLength;
-                    if (Vector3.Distance(grip, t) < 0.35f * l2)
+                    Vector3 grip = MmsVector.Sub(gameKnuckle.position
+,MmsVector.Mul(MmsVector.Normalize(gameHandDir) ,palmLength));
+                    if (MmsVector.Distance(grip, t) < 0.35f * l2)
                     {
                         t = grip;
                     }
                 }
             }
 
-            Vector3 at = t - a;
-            float dist = at.magnitude;
+            Vector3 at = MmsVector.Sub(t ,a);
+            float dist = MmsVector.Magnitude(at);
             if (dist < 1e-4f)
             {
                 AlignHand("hand_" + side);
@@ -15882,15 +17107,15 @@ namespace MikuPlayerReplacer
             if (dist > reach)
             {
                 slide = Mathf.Min(dist - reach + 0.001f, maxSlide);
-                Vector3 slideDir = at / dist;
+                Vector3 slideDir = MmsVector.Div(at ,dist);
                 if (root != null)
                 {
-                    root.position = retargetRootPos + slideDir * slide;
+                    root.position = MmsVector.Add(retargetRootPos ,MmsVector.Mul(slideDir ,slide));
                     a = upper.position;
                 }
                 else
                 {
-                    upper.position = a + slideDir * slide;
+                    upper.position = MmsVector.Add(a ,MmsVector.Mul(slideDir ,slide));
                 }
                 // Re-read both ends of the upper arm: the slide moved the whole
                 // chain, and the re-aim below must start from the arm's actual
@@ -15900,20 +17125,23 @@ namespace MikuPlayerReplacer
                 a = upper.position;
                 b = mid.position;
                 c = end.position;
-                at = t - a;
-                dist = at.magnitude;
+                at = MmsVector.Sub(t ,a);
+                dist = MmsVector.Magnitude(at);
             }
 
             // Clamp into the reachable annulus: an arm that cannot reach just points
             // straight at the target instead of stretching.
             float dd = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, l1 + l2 - 0.002f);
-            Vector3 tDir = at / dist;
+            Vector3 tDir = MmsVector.Div(at ,dist);
 
-            Vector3 perp = StablePole(side, a, b, tDir);
+            bool pdaGrip=PdaInUse();
+            Vector3 elbowReference=b;
+            if(pdaGrip){var gameUpper=SourceTransform("shoulder_"+side);var gameElbow=SourceTransform("elbow_"+side);if(gameUpper!=null&&gameElbow!=null)elbowReference=MmsVector.Add(a,MmsVector.Mul(MmsVector.Normalize((MmsVector.Sub(gameElbow.position,gameUpper.position))),l1));}
+            Vector3 perp = StablePole(side, a, elbowReference, tDir);
 
             float cosA = (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd);
             float angA = Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
-            Vector3 newB = a + (tDir * Mathf.Cos(angA) + perp * Mathf.Sin(angA)) * l1;
+            Vector3 newB = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(angA) ) ,MmsVector.Mul(perp ,Mathf.Sin(angA)))) ,l1));
 
             // The orientation the retarget gave the hand, kept for the fallback
             // write below (when there are no thumb bones to calibrate the palm
@@ -15930,7 +17158,8 @@ namespace MikuPlayerReplacer
             // a quarter turn off the handle, while rebuilding the hand from the
             // model's rest frame flipped it the other way.
             Quaternion handWorld = hasGrip
-                ? target.rotation * rest.PalmFix
+                ? MmsRotation.Mul(target.rotation ,rest.PalmFix
+)
                 : Quaternion.identity;
 
             // The hand is pinned to the game hand, so the forearm's roll has to
@@ -15943,24 +17172,25 @@ namespace MikuPlayerReplacer
             // direction; the roll the pinned wrist leaves over is handed to the
             // MMD twist group at the end of the solve, which spreads it along
             // the upper arm instead of folding it into the elbow.
-            bool chain = hasGrip && rest.HasWrist && !HoldingSeaglide();
+            bool chain = hasGrip && rest.HasWrist && !HoldingSeaglide() && !pdaGrip;
             Quaternion desiredMid = chain
-                ? handWorld * Quaternion.Inverse(rest.WristLocal)
+                ? MmsRotation.Mul(handWorld ,MmsRotation.Inverse(rest.WristLocal)
+)
                 : Quaternion.identity;
 
             {
-                Vector3 upperNow = mid.position - a;
-                if (upperNow.sqrMagnitude > 1e-8f && (newB - a).sqrMagnitude > 1e-8f)
+                Vector3 upperNow = MmsVector.Sub(mid.position ,a);
+                if (MmsVector.SqrMagnitude(upperNow) > 1e-8f && MmsVector.SqrMagnitude((MmsVector.Sub(newB ,a))) > 1e-8f)
                 {
                     // Rolling a bone about the shoulder-elbow axis moves
                     // nothing, so the elbow position is unchanged by the roll.
-                    upper.rotation = Quaternion.FromToRotation(upperNow, newB - a)
-                        * upper.rotation;
+                    upper.rotation = MmsRotation.Mul(Quaternion.FromToRotation(upperNow, MmsVector.Sub(newB ,a))
+,upper.rotation);
                 }
             }
 
             Vector3 b2 = mid.position;
-            Vector3 aim = t - b2;
+            Vector3 aim = MmsVector.Sub(t ,b2);
 
             if (chain)
             {
@@ -15971,19 +17201,19 @@ namespace MikuPlayerReplacer
                 mid.rotation = desiredMid;
                 // Read the hand's actual offset under that rotation (there may be
                 // twist bones in between) and swing the forearm onto the target.
-                Vector3 dirNow = end.position - b2;
-                if (aim.sqrMagnitude > 1e-8f && dirNow.sqrMagnitude > 1e-8f)
+                Vector3 dirNow = MmsVector.Sub(end.position ,b2);
+                if (MmsVector.SqrMagnitude(aim) > 1e-8f && MmsVector.SqrMagnitude(dirNow) > 1e-8f)
                 {
-                    mid.rotation = Quaternion.FromToRotation(dirNow, aim) * desiredMid;
+                    mid.rotation = MmsRotation.Mul(Quaternion.FromToRotation(dirNow, aim) ,desiredMid);
                 }
             }
-            else if (aim.sqrMagnitude > 1e-8f)
+            else if (MmsVector.SqrMagnitude(aim) > 1e-8f)
             {
                 // The forearm has already inherited the upper arm's swing (it is
                 // a child), so a minimal arc onto the hand target keeps the
                 // pronation this pose retargeted onto it.
                 Vector3 c2 = end.position;
-                mid.rotation = Quaternion.FromToRotation(c2 - b2, aim) * mid.rotation;
+                mid.rotation = MmsRotation.Mul(Quaternion.FromToRotation(MmsVector.Sub(c2 ,b2), aim) ,mid.rotation);
             }
 
             if (hasGrip)
@@ -15997,8 +17227,8 @@ namespace MikuPlayerReplacer
                 // bend the IK added instead of keeping its pre-IK orientation
                 // (which read as a 90 degree wrist), and the palm keeps the
                 // retargeted roll.
-                Quaternion handSwing = mid.rotation * Quaternion.Inverse(retargetMid);
-                end.rotation = handSwing * handRot;
+                Quaternion handSwing = MmsRotation.Mul(mid.rotation ,MmsRotation.Inverse(retargetMid));
+                end.rotation = MmsRotation.Mul(handSwing ,handRot);
             }
 
             if (weight < 0.9999f)
@@ -16008,11 +17238,11 @@ namespace MikuPlayerReplacer
                 // again while the weight is still fading in or out.
                 if (root != null)
                 {
-                    root.position = Vector3.Lerp(retargetRootPos, root.position, weight);
+                    root.position = MmsVector.Lerp(retargetRootPos, root.position, weight);
                 }
                 else
                 {
-                    upper.position = Vector3.Lerp(retargetUpperPos, upper.position, weight);
+                    upper.position = MmsVector.Lerp(retargetUpperPos, upper.position, weight);
                 }
                 upper.rotation = Quaternion.Slerp(retargetUpper, upper.rotation, weight);
                 mid.rotation = Quaternion.Slerp(retargetMid, mid.rotation, weight);
@@ -16030,18 +17260,18 @@ namespace MikuPlayerReplacer
             if (chain && rest.ArmTwist != null)
             {
                 Quaternion elbowWorld = mid.rotation;
-                Vector3 twistAxis = mid.position - rest.ArmTwist.position;
-                if (twistAxis.sqrMagnitude > 1e-8f)
+                Vector3 twistAxis = MmsVector.Sub(mid.position ,rest.ArmTwist.position);
+                if (MmsVector.SqrMagnitude(twistAxis) > 1e-8f)
                 {
                     twistAxis.Normalize();
-                    Quaternion invUpper = Quaternion.Inverse(upper.rotation);
+                    Quaternion invUpper = MmsRotation.Inverse(upper.rotation);
                     // Measured against the upper arm's retargeted frame, so
                     // this is exactly the roll the elbow would otherwise carry.
                     // Scaling by the IK weight keeps it fading in and out with
                     // the rest of the solved pose.
-                    float twist = weight * SignedTwist(invUpper * elbowWorld, twistAxis);
+                    float twist = weight * SignedTwist(MmsRotation.Mul(invUpper ,elbowWorld), twistAxis);
                     rest.ArmTwist.localRotation =
-                        Quaternion.AngleAxis(twist, invUpper * twistAxis);
+                        Quaternion.AngleAxis(twist, MmsRotation.Mul(invUpper ,twistAxis));
                     if (rest.ArmTwistHelpers != null && rest.ArmTwistRatios != null)
                     {
                         int n = Mathf.Min(rest.ArmTwistHelpers.Length,
@@ -16053,7 +17283,7 @@ namespace MikuPlayerReplacer
                             {
                                 helper.localRotation = Quaternion.AngleAxis(
                                     twist * rest.ArmTwistRatios[i],
-                                    invUpper * twistAxis);
+                                    MmsRotation.Mul(                                    invUpper ,twistAxis));
                             }
                         }
                     }
@@ -16063,14 +17293,14 @@ namespace MikuPlayerReplacer
                     // back so the pinned hand stays exactly where it was.
                     mid.rotation = elbowWorld;
                     float residual = SignedTwist(
-                        Quaternion.Inverse(rest.ArmTwist.rotation) * elbowWorld,
+                        MmsRotation.Mul(                        MmsRotation.Inverse(rest.ArmTwist.rotation) ,elbowWorld),
                         twistAxis);
                     twistDiag = string.Format(" twist={0:F0}/{1:F0}", twist, residual);
                 }
             }
 
             float nextLog = side == "L" ? _nextIkLogL : _nextIkLogR;
-            if ((_verbose.Value || weight > 0.5f) && Time.unscaledTime >= nextLog)
+            if (_verbose.Value && Time.unscaledTime >= nextLog)
             {
                 if (side == "L")
                 {
@@ -16085,16 +17315,16 @@ namespace MikuPlayerReplacer
                 // model's shoulder joint sits from the game's. Together with the
                 // target distance ratio this says whether the forearm fold comes
                 // from the limb proportions or from a misplaced shoulder.
-                float elbowDeg = Vector3.Angle(a - b2, t - b2);
+                float elbowDeg = Vector3.Angle(MmsVector.Sub(a ,b2), MmsVector.Sub(t ,b2));
                 Transform srcSh = SourceTransform("shoulder_" + side);
-                float shErr = srcSh != null ? Vector3.Distance(srcSh.position, a) : -1f;
+                float shErr = srcSh != null ? MmsVector.Distance(srcSh.position, a) : -1f;
                 string aimDelta = "";
                 SourceBone aimSb;
                 if (_diagSources != null &&
                     _diagSources.Bones.TryGetValue("clav_" + side + "_aim", out aimSb) &&
                     aimSb.Bone != null && aimSb.SmrTransform != null)
                 {
-                    Quaternion restWorld = aimSb.SmrTransform.rotation * aimSb.RestLocalRot;
+                    Quaternion restWorld = MmsRotation.Mul(aimSb.SmrTransform.rotation ,aimSb.RestLocalRot);
                     aimDelta = " aim=" + Quaternion.Angle(restWorld, aimSb.Bone.rotation).ToString("F0");
                 }
 
@@ -16106,14 +17336,14 @@ namespace MikuPlayerReplacer
                 if (rest != null && rest.HasWrist)
                 {
                     float modelWrist = Quaternion.Angle(rest.WristLocal,
-                        Quaternion.Inverse(mid.rotation) * end.rotation);
+                        MmsRotation.Mul(                        MmsRotation.Inverse(mid.rotation) ,end.rotation));
                     float gameWrist = -1f;
                     Transform srcElbow = SourceTransform("elbow_" + side);
                     Transform srcHand = SourceTransform("hand_" + side);
                     if (rest.HasGameWrist && srcElbow != null && srcHand != null)
                     {
                         gameWrist = Quaternion.Angle(rest.GameWristLocal,
-                            Quaternion.Inverse(srcElbow.rotation) * srcHand.rotation);
+                            MmsRotation.Mul(                            MmsRotation.Inverse(srcElbow.rotation) ,srcHand.rotation));
                     }
                     wristDiag = string.Format(" wrist={0:F0}/{1:F0}", modelWrist, gameWrist);
                 }
@@ -16125,14 +17355,14 @@ namespace MikuPlayerReplacer
                 if (rest != null && rest.HasWrist)
                 {
                     float modelElbow = Quaternion.Angle(rest.ElbowLocal,
-                        Quaternion.Inverse(upper.rotation) * mid.rotation);
+                        MmsRotation.Mul(                        MmsRotation.Inverse(upper.rotation) ,mid.rotation));
                     float gameElbow = -1f;
                     Transform srcUpper = SourceTransform("shoulder_" + side);
                     Transform srcElbow = SourceTransform("elbow_" + side);
                     if (rest.HasGameElbow && srcUpper != null && srcElbow != null)
                     {
                         gameElbow = Quaternion.Angle(rest.GameElbowLocal,
-                            Quaternion.Inverse(srcUpper.rotation) * srcElbow.rotation);
+                            MmsRotation.Mul(                            MmsRotation.Inverse(srcUpper.rotation) ,srcElbow.rotation));
                     }
                     elbowDiag = string.Format(" elbowJ={0:F0}/{1:F0}", modelElbow, gameElbow);
                 }
@@ -16142,7 +17372,7 @@ namespace MikuPlayerReplacer
                     + "elbow={6:F0} slide={7:F3} err={8:F3} shErr={9:F3}{10}{13}{14}{15} "
                     + "shMdl={11} tgt={12}",
                     side, l1, l2, dist, reach, dist / reach, elbowDeg, slide,
-                    Vector3.Distance(end.position, t), shErr, aimDelta,
+                    MmsVector.Distance(end.position, t), shErr, aimDelta,
                     a.ToString("F3"), t.ToString("F3"), wristDiag, elbowDiag,
                     twistDiag));
             }
@@ -16266,21 +17496,21 @@ namespace MikuPlayerReplacer
             {
                 return false;
             }
-            Vector3 fwd = fingers[0].position - hand.position;
-            Vector3 knuckle = fingers[3].position - fingers[2].position;
-            if (fwd.sqrMagnitude < 1e-8f || knuckle.sqrMagnitude < 1e-8f)
+            Vector3 fwd = MmsVector.Sub(fingers[0].position ,hand.position);
+            Vector3 knuckle = MmsVector.Sub(fingers[3].position ,fingers[2].position);
+            if (MmsVector.SqrMagnitude(fwd) < 1e-8f || MmsVector.SqrMagnitude(knuckle) < 1e-8f)
             {
                 return false;
             }
             fwd.Normalize();
-            axis = knuckle.normalized;
-            normal = Vector3.Cross(axis, fwd);
-            if (normal.sqrMagnitude < 1e-8f)
+            axis = MmsVector.Normalize(knuckle);
+            normal = MmsVector.Cross(axis, fwd);
+            if (MmsVector.SqrMagnitude(normal) < 1e-8f)
             {
                 return false;
             }
             normal.Normalize();
-            point = (fingers[0].position + fingers[1].position) * 0.5f;
+            point = MmsVector.Mul((MmsVector.Add(fingers[0].position ,fingers[1].position)) ,0.5f);
             return true;
         }
 
@@ -16296,13 +17526,13 @@ namespace MikuPlayerReplacer
         {
             x = Vector3.right;
             y = Vector3.up;
-            if (axis.sqrMagnitude < 1e-10f || normal.sqrMagnitude < 1e-10f)
+            if (MmsVector.SqrMagnitude(axis) < 1e-10f || MmsVector.SqrMagnitude(normal) < 1e-10f)
             {
                 return false;
             }
-            y = normal.normalized;
-            x = axis - y * Vector3.Dot(axis, y);
-            if (x.sqrMagnitude < 1e-8f)
+            y = MmsVector.Normalize(normal);
+            x = MmsVector.Sub(axis ,MmsVector.Mul(y ,MmsVector.Dot(axis, y)));
+            if (MmsVector.SqrMagnitude(x) < 1e-8f)
             {
                 return false;
             }
@@ -16370,20 +17600,20 @@ namespace MikuPlayerReplacer
                     // Same animation drives both hands; carry the body's
                     // measured frame across the hand-to-hand rotation and
                     // offset instead of guessing axes from the hand bone.
-                    Quaternion delta = fp.rotation * Quaternion.Inverse(body.rotation);
-                    pp = fp.position + delta * (bp - body.position);
-                    pa = delta * ba;
-                    pn = delta * bn;
+                    Quaternion delta = MmsRotation.Mul(fp.rotation ,MmsRotation.Inverse(body.rotation));
+                    pp = MmsVector.Add(fp.position ,MmsRotation.Mul(delta ,(MmsVector.Sub(bp ,body.position))));
+                    pa = MmsRotation.Mul(delta ,ba);
+                    pn = MmsRotation.Mul(delta ,bn);
                     fpOk = true;
                     fpSrc = "fp-delta";
                 }
             }
 
             float fpItem = fpOk && item != null
-                ? Vector3.Distance(pp, item.position) : -1f;
+                ? MmsVector.Distance(pp, item.position) : -1f;
             float bodyItem = bodyOk && item != null
-                ? Vector3.Distance(bp, item.position) : -1f;
-            float fpBody = fpOk && bodyOk ? Vector3.Distance(pp, bp) : -1f;
+                ? MmsVector.Distance(bp, item.position) : -1f;
+            float fpBody = fpOk && bodyOk ? MmsVector.Distance(pp, bp) : -1f;
 
             bool useBody = !fpOk;
             if (fpOk)
@@ -16440,18 +17670,18 @@ namespace MikuPlayerReplacer
             Vector3 elbow, Vector3 tDir, Quaternion handWorld, Vector3 target,
             float l2)
         {
-            Vector3 raw = elbow - shoulder;
-            raw -= Vector3.Dot(raw, tDir) * tDir;
-            bool hasRaw = raw.sqrMagnitude > 2.5e-4f;
+            Vector3 raw = MmsVector.Sub(elbow ,shoulder);
+            raw -= MmsVector.Mul(MmsVector.Dot(raw, tDir) ,tDir);
+            bool hasRaw = MmsVector.SqrMagnitude(raw) > 2.5e-4f;
 
             if (rest != null && rest.HasGripFrame)
             {
-                Vector3 fore = handWorld * rest.ForearmDirLocal;
-                Vector3 ideal = target - fore * l2 - shoulder;
-                ideal -= Vector3.Dot(ideal, tDir) * tDir;
-                if (ideal.sqrMagnitude > 1e-6f)
+                Vector3 fore = MmsRotation.Mul(handWorld ,rest.ForearmDirLocal);
+                Vector3 ideal = MmsVector.Sub(MmsVector.Sub(target ,MmsVector.Mul(fore ,l2 ) ) ,shoulder);
+                ideal -= MmsVector.Mul(MmsVector.Dot(ideal, tDir) ,tDir);
+                if (MmsVector.SqrMagnitude(ideal) > 1e-6f)
                 {
-                    Vector3 pole = ideal.normalized;
+                    Vector3 pole = MmsVector.Normalize(ideal);
                     if (hasRaw)
                     {
                         // Prefer the animated elbow plane: the forearm keeps
@@ -16459,26 +17689,26 @@ namespace MikuPlayerReplacer
                         // only a correction, not the primary direction. A
                         // hand-heavy mix put the elbow in odd places on the
                         // heavier tools.
-                        pole = (pole * 0.3f + raw.normalized * 0.7f).normalized;
+                        pole = MmsVector.Normalize((MmsVector.Add(MmsVector.Mul(pole ,0.3f ) ,MmsVector.Mul(MmsVector.Normalize(raw) ,0.7f))));
                     }
                     return pole;
                 }
             }
             if (hasRaw)
             {
-                return raw.normalized;
+                return MmsVector.Normalize(raw);
             }
             Vector3 down = _container != null ? -_container.up : Vector3.down;
             Vector3 outDir = _container != null ? _container.right : Vector3.right;
-            Vector3 desired = down + outDir * (side == "L" ? -0.3f : 0.3f);
-            desired -= Vector3.Dot(desired, tDir) * tDir;
-            if (desired.sqrMagnitude < 1e-6f)
+            Vector3 desired = MmsVector.Add(down ,MmsVector.Mul(outDir ,(side == "L" ? -0.3f : 0.3f)));
+            desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
+            if (MmsVector.SqrMagnitude(desired) < 1e-6f)
             {
                 Vector3 fwd = _container != null ? _container.forward : Vector3.forward;
-                desired = Vector3.Cross(tDir, fwd);
-                desired -= Vector3.Dot(desired, tDir) * tDir;
+                desired = MmsVector.Cross(tDir, fwd);
+                desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
             }
-            return desired.sqrMagnitude > 1e-8f ? desired.normalized : Vector3.up;
+            return MmsVector.SqrMagnitude(desired) > 1e-8f ? MmsVector.Normalize(desired) : Vector3.up;
         }
 
         private void SolveGripIk(string side, float weight, bool liveTarget)
@@ -16581,18 +17811,18 @@ namespace MikuPlayerReplacer
                 {
                     return;
                 }
-                modelPointWorld = end.position
-                    + end.rotation * rest.GripPointLocal;
+                modelPointWorld = MmsVector.Add(end.position
+,MmsRotation.Mul(end.rotation ,rest.GripPointLocal));
             }
-            Vector3 gripLocal = Quaternion.Inverse(end.rotation)
-                * (modelPointWorld - end.position);
+            Vector3 gripLocal = MmsRotation.Mul(MmsRotation.Inverse(end.rotation)
+,(MmsVector.Sub(modelPointWorld ,end.position)));
             string frameSrc = liveFrame ? "live" : "bind";
             // basisModel must be a world-space basis in both paths. The bind
             // fallback used to feed the hand-local axes straight in, which is
             // only right when the retargeted hand happens to be at identity.
             Quaternion modelBasis = liveFrame
-                ? Quaternion.LookRotation(Vector3.Cross(lx, ly), ly)
-                : end.rotation * Quaternion.LookRotation(Vector3.Cross(lx, ly), ly);
+                ? Quaternion.LookRotation(MmsVector.Cross(lx, ly), ly)
+                : MmsRotation.Mul(end.rotation ,Quaternion.LookRotation(MmsVector.Cross(lx, ly), ly));
 
             // The rebuilt direct-vanilla pose is what the solve fades towards,
             // so the grip never snaps the sleeve root when it engages.
@@ -16603,8 +17833,8 @@ namespace MikuPlayerReplacer
             Vector3 retRootPos = root != null ? root.position : Vector3.zero;
             Vector3 retUpperPos = upper.position;
 
-            float l1 = Vector3.Distance(upper.position, mid.position);
-            float l2 = Vector3.Distance(mid.position, end.position);
+            float l1 = MmsVector.Distance(upper.position, mid.position);
+            float l2 = MmsVector.Distance(mid.position, end.position);
             float reach = l1 + l2;
             if (l1 < 1e-4f || l2 < 1e-4f)
             {
@@ -16624,16 +17854,16 @@ namespace MikuPlayerReplacer
             if (orient)
             {
                 Quaternion basisA = Quaternion.LookRotation(
-                    Vector3.Cross(gx, gy), gy);
+                    MmsVector.Cross(gx, gy), gy);
                 // The other orientation that satisfies the same handle is a
                 // half turn about the palm-forward axis: axis and normal both
                 // flipped. Pick whichever is closer to the retargeted hand so
                 // a sign ambiguity can never spin the wrist half a turn.
                 Quaternion basisB = Quaternion.LookRotation(
-                    Vector3.Cross(gx, gy), -gy);
-                Quaternion invModel = Quaternion.Inverse(modelBasis);
-                Quaternion handA = basisA * invModel * retEnd;
-                Quaternion handB = basisB * invModel * retEnd;
+                    MmsVector.Cross(gx, gy), -gy);
+                Quaternion invModel = MmsRotation.Inverse(modelBasis);
+                Quaternion handA = MmsRotation.Mul(MmsRotation.Mul(basisA ,invModel ) ,retEnd);
+                Quaternion handB = MmsRotation.Mul(MmsRotation.Mul(basisB ,invModel ) ,retEnd);
                 handWorld = Quaternion.Angle(retEnd, handA)
                     <= Quaternion.Angle(retEnd, handB) ? handA : handB;
 
@@ -16659,30 +17889,30 @@ namespace MikuPlayerReplacer
                 ? rest.WristLocal : Quaternion.identity;
             float wristMax = _holdIkMaxWrist != null ? _holdIkMaxWrist.Value : 45f;
             float wristDev = Quaternion.Angle(wristRest,
-                Quaternion.Inverse(retMid) * handWorld);
+                MmsRotation.Mul(                MmsRotation.Inverse(retMid) ,handWorld));
             float wristClamp = 0f;
             if (orient && wristMax > 0f && wristDev > wristMax
                 && wristDev > 0.001f)
             {
                 wristClamp = wristDev - wristMax;
-                Quaternion natural = retMid * wristRest;
+                Quaternion natural = MmsRotation.Mul(retMid ,wristRest);
                 handWorld = Quaternion.Slerp(handWorld, natural,
                     wristClamp / wristDev);
             }
 
             // Palm point in the world for the final hand rotation, then the
             // wrist that puts it there.
-            Vector3 t = gamePoint - handWorld * gripLocal;
+            Vector3 t = MmsVector.Sub(gamePoint ,MmsRotation.Mul(handWorld ,gripLocal));
 
             Vector3 a = upper.position;
             Vector3 b = mid.position;
-            Vector3 want = t - a;
-            if (want.sqrMagnitude < 1e-8f)
+            Vector3 want = MmsVector.Sub(t ,a);
+            if (MmsVector.SqrMagnitude(want) < 1e-8f)
             {
                 return;
             }
-            float dist = want.magnitude;
-            Vector3 tDir = want / dist;
+            float dist = MmsVector.Magnitude(want);
+            Vector3 tDir = MmsVector.Div(want ,dist);
             float reach2 = reach - 0.002f;
 
             Vector3 pole = GripPole(side, rest, a, b, tDir, handWorld, t, l2);
@@ -16691,26 +17921,26 @@ namespace MikuPlayerReplacer
             float dd0 = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, reach2);
             float ang0 = Mathf.Acos(Mathf.Clamp(
                 (l1 * l1 + dd0 * dd0 - l2 * l2) / (2f * l1 * dd0), -1f, 1f));
-            Vector3 elbowNeed = a + (tDir * Mathf.Cos(ang0) + pole * Mathf.Sin(ang0)) * l1;
-            Quaternion swingNeed = Quaternion.FromToRotation(b - a, elbowNeed - a);
+            Vector3 elbowNeed = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(ang0) ) ,MmsVector.Mul(pole ,Mathf.Sin(ang0)))) ,l1));
+            Quaternion swingNeed = Quaternion.FromToRotation(MmsVector.Sub(b ,a), MmsVector.Sub(elbowNeed ,a));
             float needAngle = Quaternion.Angle(Quaternion.identity, swingNeed);
             float clavAngle = 0f;
             if (root != null && needAngle > 0.01f)
             {
                 clavAngle = Mathf.Min(needAngle * 0.35f, 22f);
-                root.rotation = Quaternion.Slerp(Quaternion.identity, swingNeed,
-                    clavAngle / needAngle) * root.rotation;
+                root.rotation = MmsRotation.Mul(Quaternion.Slerp(Quaternion.identity, swingNeed,
+                    clavAngle / needAngle) ,root.rotation);
                 a = upper.position;
                 b = mid.position;
-                want = t - a;
-                dist = want.magnitude;
+                want = MmsVector.Sub(t ,a);
+                dist = MmsVector.Magnitude(want);
                 if (dist < 1e-5f)
                 {
                     return;
                 }
-                tDir = want / dist;
+                tDir = MmsVector.Div(want ,dist);
                 pole = GripPole(side, rest, a, b, tDir, handWorld, t, l2);
-                pole = StablePole(side, a, a + pole * 0.1f, tDir);
+                pole = StablePole(side, a, MmsVector.Add(a ,MmsVector.Mul(pole ,0.1f)), tDir);
             }
 
             // Reach: slide the arm root along the target line, capped to a
@@ -16721,31 +17951,31 @@ namespace MikuPlayerReplacer
                 slide = Mathf.Min(dist - reach2, 0.2f * reach);
                 if (slide > 0.0005f)
                 {
-                    (root != null ? root : upper).position += tDir * slide;
+                    (root != null ? root : upper).position += MmsVector.Mul(tDir ,slide);
                     a = upper.position;
                     b = mid.position;
-                    want = t - a;
-                    dist = want.magnitude;
+                    want = MmsVector.Sub(t ,a);
+                    dist = MmsVector.Magnitude(want);
                     if (dist < 1e-5f)
                     {
                         return;
                     }
-                    tDir = want / dist;
+                    tDir = MmsVector.Div(want ,dist);
                     pole = GripPole(side, rest, a, b, tDir, handWorld, t, l2);
-                    pole = StablePole(side, a, a + pole * 0.1f, tDir);
+                    pole = StablePole(side, a, MmsVector.Add(a ,MmsVector.Mul(pole ,0.1f)), tDir);
                 }
             }
 
             float dd = Mathf.Clamp(dist, Mathf.Abs(l1 - l2) + 0.002f, reach2);
             float ang = Mathf.Acos(Mathf.Clamp(
                 (l1 * l1 + dd * dd - l2 * l2) / (2f * l1 * dd), -1f, 1f));
-            Vector3 newB = a + (tDir * Mathf.Cos(ang) + pole * Mathf.Sin(ang)) * l1;
+            Vector3 newB = MmsVector.Add(a ,MmsVector.Mul((MmsVector.Add(MmsVector.Mul(tDir ,Mathf.Cos(ang) ) ,MmsVector.Mul(pole ,Mathf.Sin(ang)))) ,l1));
 
-            Vector3 upperNow = mid.position - a;
-            if (upperNow.sqrMagnitude > 1e-8f && (newB - a).sqrMagnitude > 1e-8f)
+            Vector3 upperNow = MmsVector.Sub(mid.position ,a);
+            if (MmsVector.SqrMagnitude(upperNow) > 1e-8f && MmsVector.SqrMagnitude((MmsVector.Sub(newB ,a))) > 1e-8f)
             {
-                upper.rotation = Quaternion.FromToRotation(upperNow, newB - a)
-                    * upper.rotation;
+                upper.rotation = MmsRotation.Mul(Quaternion.FromToRotation(upperNow, MmsVector.Sub(newB ,a))
+,upper.rotation);
             }
 
             // Forearm: swing the retargeted bone just enough to point at the
@@ -16753,15 +17983,15 @@ namespace MikuPlayerReplacer
             // from the hand instead (the old chain) is what wound the sleeve
             // up when the bind palms differed.
             Vector3 b2 = mid.position;
-            Vector3 aim = t - b2;
+            Vector3 aim = MmsVector.Sub(t ,b2);
             Vector3 c2 = end.position;
-            if (aim.sqrMagnitude > 1e-8f && (c2 - b2).sqrMagnitude > 1e-8f)
+            if (MmsVector.SqrMagnitude(aim) > 1e-8f && MmsVector.SqrMagnitude((MmsVector.Sub(c2 ,b2))) > 1e-8f)
             {
                 // c2-b2 already includes the upper-arm swing, so the delta must
                 // be applied to the current forearm rotation, not retMid: with
                 // retMid the delta was computed from a different starting
                 // direction and the hand stopped short of the target.
-                mid.rotation = Quaternion.FromToRotation(c2 - b2, aim) * mid.rotation;
+                mid.rotation = MmsRotation.Mul(Quaternion.FromToRotation(MmsVector.Sub(c2 ,b2), aim) ,mid.rotation);
             }
 
             end.rotation = handWorld;
@@ -16770,13 +18000,13 @@ namespace MikuPlayerReplacer
             {
                 if (root != null)
                 {
-                    root.position = Vector3.Lerp(retRootPos, root.position, w);
+                    root.position = MmsVector.Lerp(retRootPos, root.position, w);
                     root.rotation = Quaternion.Slerp(retClav, root.rotation, w);
                 }
                 else
                 {
                     // No clavicle: the reach slide went onto the upper arm.
-                    upper.position = Vector3.Lerp(retUpperPos, upper.position, w);
+                    upper.position = MmsVector.Lerp(retUpperPos, upper.position, w);
                 }
                 upper.rotation = Quaternion.Slerp(retUpper, upper.rotation, w);
                 mid.rotation = Quaternion.Slerp(retMid, mid.rotation, w);
@@ -16806,17 +18036,17 @@ namespace MikuPlayerReplacer
                 _nextGripLogR = Time.unscaledTime + 1f;
             }
 
-            Vector3 modelPoint = end.position + end.rotation * gripLocal;
-            Quaternion frameRot = end.rotation * Quaternion.Inverse(retEnd);
-            Vector3 modelAxis = frameRot * lx;
-            Vector3 modelNormal = frameRot * ly;
-            float gripErr = Vector3.Distance(modelPoint, gamePoint);
-            float posErr = Vector3.Distance(end.position, t);
+            Vector3 modelPoint = MmsVector.Add(end.position ,MmsRotation.Mul(end.rotation ,gripLocal));
+            Quaternion frameRot = MmsRotation.Mul(end.rotation ,MmsRotation.Inverse(retEnd));
+            Vector3 modelAxis = MmsRotation.Mul(frameRot ,lx);
+            Vector3 modelNormal = MmsRotation.Mul(frameRot ,ly);
+            float gripErr = MmsVector.Distance(modelPoint, gamePoint);
+            float posErr = MmsVector.Distance(end.position, t);
             float axisErr = Vector3.Angle(modelAxis, gx);
             float palmErr = Vector3.Angle(modelNormal, gy);
-            float elbowDeg = Vector3.Angle(a - mid.position, t - mid.position);
+            float elbowDeg = Vector3.Angle(MmsVector.Sub(a ,mid.position), MmsVector.Sub(t ,mid.position));
             float finalWrist = Quaternion.Angle(wristRest,
-                Quaternion.Inverse(mid.rotation) * end.rotation);
+                MmsRotation.Mul(                MmsRotation.Inverse(mid.rotation) ,end.rotation));
             float finalPose = Mathf.Max(Quaternion.Angle(retUpper, upper.rotation),
                 Mathf.Max(Quaternion.Angle(retMid, mid.rotation),
                     Quaternion.Angle(retEnd, end.rotation)));
@@ -16826,7 +18056,7 @@ namespace MikuPlayerReplacer
             if (rest.HasGameWrist && srcElbow != null && srcHand != null)
             {
                 gameWrist = Quaternion.Angle(rest.GameWristRestLocal,
-                    Quaternion.Inverse(srcElbow.rotation) * srcHand.rotation);
+                    MmsRotation.Mul(                    MmsRotation.Inverse(srcElbow.rotation) ,srcHand.rotation));
             }
             Logger.LogInfo(string.Format(
                 "GripIK {0}: {1} mode={2} frame={3} w={4:F2} "
@@ -16853,7 +18083,7 @@ namespace MikuPlayerReplacer
         /// </summary>
         private static float SignedTwist(Quaternion q, Vector3 axis)
         {
-            if (axis.sqrMagnitude < 1e-10f)
+            if (MmsVector.SqrMagnitude(axis) < 1e-10f)
             {
                 return 0f;
             }
@@ -16883,20 +18113,20 @@ namespace MikuPlayerReplacer
                 return false;
             }
 
-            Vector3 forward = knuckle.position - hand.position;
-            Vector3 side = thumb.position - hand.position;
-            if (forward.sqrMagnitude < 1e-8f)
+            Vector3 forward = MmsVector.Sub(knuckle.position ,hand.position);
+            Vector3 side = MmsVector.Sub(thumb.position ,hand.position);
+            if (MmsVector.SqrMagnitude(forward) < 1e-8f)
             {
                 return false;
             }
             forward.Normalize();
-            side -= forward * Vector3.Dot(side, forward);
-            if (side.sqrMagnitude < 1e-8f)
+            side -= MmsVector.Mul(forward ,MmsVector.Dot(side, forward));
+            if (MmsVector.SqrMagnitude(side) < 1e-8f)
             {
                 return false;
             }
             side.Normalize();
-            frame = Quaternion.LookRotation(forward, Vector3.Cross(forward, side));
+            frame = Quaternion.LookRotation(forward, MmsVector.Cross(forward, side));
             return true;
         }
 
@@ -16919,17 +18149,17 @@ namespace MikuPlayerReplacer
             }
             bool hasPrev = left ? _hasPoleL : _hasPoleR;
 
-            Vector3 raw = elbow - a;
-            raw -= Vector3.Dot(raw, tDir) * tDir;
-            bool valid = raw.sqrMagnitude > 2.5e-4f; // > ~0.016 m off the arm line
-            Vector3 desired = valid ? raw.normalized : Vector3.zero;
+            Vector3 raw = MmsVector.Sub(elbow ,a);
+            raw -= MmsVector.Mul(MmsVector.Dot(raw, tDir) ,tDir);
+            bool valid = MmsVector.SqrMagnitude(raw) > 2.5e-4f; // > ~0.016 m off the arm line
+            Vector3 desired = valid ? MmsVector.Normalize(raw) : Vector3.zero;
 
             if (hasPrev)
             {
                 // Project last frame's pole on the current plane and never let it flip
                 // in a single frame.
-                Vector3 old = prev - Vector3.Dot(prev, tDir) * tDir;
-                if (old.sqrMagnitude > 1e-8f)
+                Vector3 old = MmsVector.Sub(prev ,MmsVector.Mul(MmsVector.Dot(prev, tDir) ,tDir));
+                if (MmsVector.SqrMagnitude(old) > 1e-8f)
                 {
                     old.Normalize();
                     if (!valid)
@@ -16940,7 +18170,7 @@ namespace MikuPlayerReplacer
                     }
                     else
                     {
-                        float dot = Vector3.Dot(old, desired);
+                        float dot = MmsVector.Dot(old, desired);
                         if (dot >= 0f)
                         {
                             desired = Vector3.Slerp(old, desired, 0.35f);
@@ -16955,22 +18185,22 @@ namespace MikuPlayerReplacer
                             // arm bent backwards for the rest of the stroke.
                             float angle = Vector3.Angle(old, desired);
                             float step = Mathf.Min(angle, 20f);
-                            Vector3 axis = Vector3.Cross(old, desired);
-                            if (axis.sqrMagnitude < 1e-8f)
+                            Vector3 axis = MmsVector.Cross(old, desired);
+                            if (MmsVector.SqrMagnitude(axis) < 1e-8f)
                             {
-                                axis = Vector3.Cross(old, tDir);
+                                axis = MmsVector.Cross(old, tDir);
                             }
-                            if (axis.sqrMagnitude < 1e-8f)
+                            if (MmsVector.SqrMagnitude(axis) < 1e-8f)
                             {
-                                axis = Vector3.Cross(old, Vector3.up);
+                                axis = MmsVector.Cross(old, Vector3.up);
                             }
-                            if (axis.sqrMagnitude < 1e-8f)
+                            if (MmsVector.SqrMagnitude(axis) < 1e-8f)
                             {
                                 desired = old;
                             }
                             else
                             {
-                                desired = Quaternion.AngleAxis(step, axis.normalized) * old;
+                                desired = MmsRotation.Mul(Quaternion.AngleAxis(step, MmsVector.Normalize(axis)) ,old);
                             }
                             if (_verbose.Value && Time.unscaledTime >= _nextPoleLog)
                             {
@@ -16984,23 +18214,23 @@ namespace MikuPlayerReplacer
                 }
             }
 
-            if (desired.sqrMagnitude < 1e-8f)
+            if (MmsVector.SqrMagnitude(desired) < 1e-8f)
             {
                 // No history and the elbow sits on the arm line: bend down, only
                 // slightly outwards. A stronger outward bias is what made both
                 // elbows splay when the aim had to fall back to this pole.
                 Vector3 down = _container != null ? -_container.up : Vector3.down;
                 Vector3 outDir = _container != null ? _container.right : Vector3.right;
-                desired = down + outDir * (left ? -0.3f : 0.3f);
-                desired -= Vector3.Dot(desired, tDir) * tDir;
-                if (desired.sqrMagnitude < 1e-6f)
+                desired = MmsVector.Add(down ,MmsVector.Mul(outDir ,(left ? -0.3f : 0.3f)));
+                desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
+                if (MmsVector.SqrMagnitude(desired) < 1e-6f)
                 {
-                    desired = Vector3.Cross(tDir, Vector3.up);
-                    desired -= Vector3.Dot(desired, tDir) * tDir;
+                    desired = MmsVector.Cross(tDir, Vector3.up);
+                    desired -= MmsVector.Mul(MmsVector.Dot(desired, tDir) ,tDir);
                 }
-                if (desired.sqrMagnitude < 1e-6f)
+                if (MmsVector.SqrMagnitude(desired) < 1e-6f)
                 {
-                    desired = Vector3.Cross(tDir, Vector3.forward);
+                    desired = MmsVector.Cross(tDir, Vector3.forward);
                 }
                 desired.Normalize();
             }
@@ -17268,20 +18498,20 @@ namespace MikuPlayerReplacer
             Transform srcElbow = SourceTransform("elbow_" + side);
             Transform mdlElbow = ModelTransform("elbow_" + side);
             float elbow = srcElbow != null && mdlElbow != null
-                ? Vector3.Distance(srcElbow.position, mdlElbow.position)
+                ? MmsVector.Distance(srcElbow.position, mdlElbow.position)
                 : -1f;
             string palm = "";
             Transform srcKnuckle = SourceTransform("hand_" + side + "_midl_base");
             Transform mdlKnuckle = ModelTransform("hand_" + side + "_midl_base");
             if (srcKnuckle != null && mdlKnuckle != null)
             {
-                palm = " palmGame=" + Vector3.Distance(srcKnuckle.position, srcHand.position).ToString("F3")
-                    + " palmModel=" + Vector3.Distance(mdlKnuckle.position, mdlHand.position).ToString("F3");
+                palm = " palmGame=" + MmsVector.Distance(srcKnuckle.position, srcHand.position).ToString("F3")
+                    + " palmModel=" + MmsVector.Distance(mdlKnuckle.position, mdlHand.position).ToString("F3");
             }
             Logger.LogInfo("Arm" + side + ": handDelta="
-                + Vector3.Distance(srcHand.position, mdlHand.position).ToString("F3")
+                + MmsVector.Distance(srcHand.position, mdlHand.position).ToString("F3")
                 + " elbowDelta=" + elbow.ToString("F3")
-                + " reach=" + Vector3.Distance(mdlElbow != null ? mdlElbow.position : mdlHand.position,
+                + " reach=" + MmsVector.Distance(mdlElbow != null ? mdlElbow.position : mdlHand.position,
                     mdlHand.position).ToString("F3")
                 + palm);
         }
@@ -17327,14 +18557,14 @@ namespace MikuPlayerReplacer
                 {
                     return 1f;
                 }
-                vanillaH += Vector3.Distance(sp.Bone.position, sc.Bone.position);
+                vanillaH += MmsVector.Distance(sp.Bone.position, sc.Bone.position);
                 int mp, mc;
                 if (!boneIndexByName.TryGetValue(chain[i, 0], out mp)
                     || !boneIndexByName.TryGetValue(chain[i, 1], out mc))
                 {
                     return 1f;
                 }
-                modelH += Vector3.Distance(bones[mp].position, bones[mc].position);
+                modelH += MmsVector.Distance(bones[mp].position, bones[mc].position);
             }
             if (modelH < 1e-4f)
             {
@@ -17391,12 +18621,12 @@ namespace MikuPlayerReplacer
                 {
                     continue;
                 }
-                float gClav = Vector3.Distance(sc.Bone.position, ss.Bone.position);
-                float gUpper = Vector3.Distance(ss.Bone.position, se.Bone.position);
-                float gFore = Vector3.Distance(se.Bone.position, sh.Bone.position);
-                float mClavLen = Vector3.Distance(mClav.position, mShoulder.position);
-                float mUpperLen = Vector3.Distance(mShoulder.position, mElbow.position);
-                float mForeLen = Vector3.Distance(mElbow.position, mHand.position);
+                float gClav = MmsVector.Distance(sc.Bone.position, ss.Bone.position);
+                float gUpper = MmsVector.Distance(ss.Bone.position, se.Bone.position);
+                float gFore = MmsVector.Distance(se.Bone.position, sh.Bone.position);
+                float mClavLen = MmsVector.Distance(mClav.position, mShoulder.position);
+                float mUpperLen = MmsVector.Distance(mShoulder.position, mElbow.position);
+                float mForeLen = MmsVector.Distance(mElbow.position, mHand.position);
                 if (mClavLen < 1e-4f || mUpperLen < 1e-4f || mForeLen < 1e-4f
                     || gClav < 1e-4f || gUpper < 1e-4f || gFore < 1e-4f)
                 {
@@ -17405,15 +18635,15 @@ namespace MikuPlayerReplacer
                 float kc = Mathf.Clamp(gClav / mClavLen, 0.85f, 1.35f);
                 float ku = Mathf.Clamp(gUpper / mUpperLen, 0.85f, 1.35f);
                 float kf = Mathf.Clamp(gFore / mForeLen, 0.85f, 1.35f);
-                Vector3 dirClav = (mShoulder.position - mClav.position).normalized;
-                Vector3 dirUpper = (mElbow.position - mShoulder.position).normalized;
-                Vector3 dirFore = (mHand.position - mElbow.position).normalized;
+                Vector3 dirClav = MmsVector.Normalize((MmsVector.Sub(mShoulder.position ,mClav.position)));
+                Vector3 dirUpper = MmsVector.Normalize((MmsVector.Sub(mElbow.position ,mShoulder.position)));
+                Vector3 dirFore = MmsVector.Normalize((MmsVector.Sub(mHand.position ,mElbow.position)));
                 // Move the joints to the wanted distances along their current
                 // directions. Children follow their parent, so do this root to
                 // tip; the hand rotation itself is untouched.
-                mShoulder.position = mClav.position + dirClav * (mClavLen * kc);
-                mElbow.position = mShoulder.position + dirUpper * (mUpperLen * ku);
-                mHand.position = mElbow.position + dirFore * (mForeLen * kf);
+                mShoulder.position = MmsVector.Add(mClav.position ,MmsVector.Mul(dirClav ,(mClavLen * kc)));
+                mElbow.position = MmsVector.Add(mShoulder.position ,MmsVector.Mul(dirUpper ,(mUpperLen * ku)));
+                mHand.position = MmsVector.Add(mElbow.position ,MmsVector.Mul(dirFore ,(mForeLen * kf)));
                 Logger.LogInfo(string.Format(
                     "Arm fit {0}: clav {1:F3}->{2:F3} (x{3:F2}), "
                     + "upper {4:F3}->{5:F3} (x{6:F2}), fore {7:F3}->{8:F3} (x{9:F2})",
@@ -17443,8 +18673,8 @@ namespace MikuPlayerReplacer
             float srcArmPitch = 0f;
             if (srcShoulder != null && srcHand != null)
             {
-                Vector3 d = srcHand.position - srcShoulder.position;
-                if (d.sqrMagnitude > 1e-8f)
+                Vector3 d = MmsVector.Sub(srcHand.position ,srcShoulder.position);
+                if (MmsVector.SqrMagnitude(d) > 1e-8f)
                 {
                     d.Normalize();
                     srcArmPitch = Mathf.Asin(d.y) * MmsMath.Rad2Deg;
@@ -17453,8 +18683,8 @@ namespace MikuPlayerReplacer
             float mdlArmPitch = 0f;
             if (mdlShoulder != null && mdlHand != null)
             {
-                Vector3 d = mdlHand.position - mdlShoulder.position;
-                if (d.sqrMagnitude > 1e-8f)
+                Vector3 d = MmsVector.Sub(mdlHand.position ,mdlShoulder.position);
+                if (MmsVector.SqrMagnitude(d) > 1e-8f)
                 {
                     d.Normalize();
                     mdlArmPitch = Mathf.Asin(d.y) * MmsMath.Rad2Deg;
@@ -17463,9 +18693,9 @@ namespace MikuPlayerReplacer
             float srcAimLift = 0f;
             if (srcClav != null && srcAim != null && srcShoulder != null)
             {
-                Vector3 c = srcAim.position - srcClav.position;
-                Vector3 u = srcShoulder.position - srcAim.position;
-                if (c.sqrMagnitude > 1e-8f && u.sqrMagnitude > 1e-8f)
+                Vector3 c = MmsVector.Sub(srcAim.position ,srcClav.position);
+                Vector3 u = MmsVector.Sub(srcShoulder.position ,srcAim.position);
+                if (MmsVector.SqrMagnitude(c) > 1e-8f && MmsVector.SqrMagnitude(u) > 1e-8f)
                 {
                     srcAimLift = Vector3.Angle(c, u);
                 }
@@ -17473,9 +18703,9 @@ namespace MikuPlayerReplacer
             float mdlAimLift = 0f;
             if (mdlClav != null && mdlClavC != null && mdlShoulder != null)
             {
-                Vector3 c = mdlClavC.position - mdlClav.position;
-                Vector3 u = mdlShoulder.position - mdlClavC.position;
-                if (c.sqrMagnitude > 1e-8f && u.sqrMagnitude > 1e-8f)
+                Vector3 c = MmsVector.Sub(mdlClavC.position ,mdlClav.position);
+                Vector3 u = MmsVector.Sub(mdlShoulder.position ,mdlClavC.position);
+                if (MmsVector.SqrMagnitude(c) > 1e-8f && MmsVector.SqrMagnitude(u) > 1e-8f)
                 {
                     mdlAimLift = Vector3.Angle(c, u);
                 }
@@ -17503,16 +18733,16 @@ namespace MikuPlayerReplacer
                 Camera cam = Camera.main;
                 if (cam != null)
                 {
-                    Vector3 d = vanilla.position - cam.transform.position;
-                    if (d.sqrMagnitude > 1e-8f)
+                    Vector3 d = MmsVector.Sub(vanilla.position ,cam.transform.position);
+                    if (MmsVector.SqrMagnitude(d) > 1e-8f)
                     {
-                        vPitch = Mathf.Asin(Mathf.Clamp(d.normalized.y, -1f, 1f))
+                        vPitch = Mathf.Asin(Mathf.Clamp(MmsVector.Normalize(d).y, -1f, 1f))
                             * MmsMath.Rad2Deg;
                     }
                 }
                 if (mdlHand != null)
                 {
-                    mGap = Vector3.Distance(mdlHand.position, vanilla.position);
+                    mGap = MmsVector.Distance(mdlHand.position, vanilla.position);
                 }
             }
             ArmRest rest = _armRest[side == "L" ? 0 : 1];
@@ -17654,7 +18884,7 @@ namespace MikuPlayerReplacer
             BonePair p = new BonePair();
             p.Source = sb.Bone;
             p.SmrTransform = sb.SmrTransform;
-            p.SourceRestLocalInverse = Quaternion.Inverse(sb.RestLocalRot);
+            p.SourceRestLocalInverse = MmsRotation.Inverse(sb.RestLocalRot);
             p.Target = bones[targetIndex];
             p.TargetRestRot = targetRest[targetIndex];
             p.Depth = depths[targetIndex];
@@ -17737,7 +18967,7 @@ namespace MikuPlayerReplacer
                         }
                         break;
                     }
-                    rest = t.localRotation * rest;
+                    rest = MmsRotation.Mul(t.localRotation ,rest);
                     t = t.parent;
                 }
                 if (parentPair >= 0 && parentPair >= i)
@@ -17767,12 +18997,17 @@ namespace MikuPlayerReplacer
 #endif
         }
 
+        private bool RuntimeRigReady()
+        {
+            if(!_built||_data==null||_pairs==null||_container==null)return false;
+            foreach(var pair in _pairs)if(pair.Source==null||pair.Target==null){_built=false;_nextTry=0;return false;}
+            if(_sourceLocalOk&&_sourceRoots!=null)foreach(var root in _sourceRoots)if(root==null){_built=false;_nextTry=0;return false;}
+            return true;
+        }
+
         public void FrameLate()
         {
-            if (_data == null || _pairs == null || _container == null)
-            {
-                return;
-            }
+            if(!RuntimeRigReady())return;
 
             try
             {
@@ -17792,7 +19027,7 @@ namespace MikuPlayerReplacer
                         else if (_handAtPlayerLateFrame == Time.frameCount &&
                                  Time.unscaledTime >= _nextLagLog)
                         {
-                            float lag = Vector3.Distance(_handAtPlayerLate, probeHand.position);
+                            float lag = MmsVector.Distance(_handAtPlayerLate, probeHand.position);
                             if (lag > 0.001f)
                             {
                                 _nextLagLog = Time.unscaledTime + 1f;
@@ -17972,7 +19207,7 @@ namespace MikuPlayerReplacer
                 {
                     Transform smr = _smrTransforms[s];
                     _smrInv[s] = smr != null
-                        ? Quaternion.Inverse(smr.rotation)
+                        ? MmsRotation.Inverse(smr.rotation)
                         : Quaternion.identity;
                 }
                 // Each source world rotation is composed from localRotation calls
@@ -17997,7 +19232,7 @@ namespace MikuPlayerReplacer
                         Quaternion parentWorld = p.SourceParentPair >= 0
                             ? _sourceWorld[p.SourceParentPair]
                             : _sourceRootWorld[p.SourceRootIndex];
-                        srcWorld = parentWorld * p.SourceParentRest * p.Source.localRotation;
+                        srcWorld = MmsRotation.Mul(MmsRotation.Mul(parentWorld ,p.SourceParentRest ) ,p.Source.localRotation);
                     }
                     else
                     {
@@ -18010,7 +19245,7 @@ namespace MikuPlayerReplacer
                     {
                         _sourceWorld[i] = srcWorld;
                     }
-                    _deltas[i] = _smrInv[p.SmrIndex] * srcWorld * p.SourceRestLocalInverse;
+                    _deltas[i] = MmsRotation.Mul(MmsRotation.Mul(_smrInv[p.SmrIndex] ,srcWorld ) ,p.SourceRestLocalInverse);
                 }
                 // Prototype uses FullBodyBipedIK for a right-hand world target.
                 // Its late solve may also rotate the chest/neck/hips. Those
@@ -18225,7 +19460,7 @@ namespace MikuPlayerReplacer
                 for (int i = 0; i < _pairs.Length; i++)
                 {
                     BonePair p = _pairs[i];
-                    Quaternion targetRot = containerRot * _deltas[i] * p.TargetRestRot;
+                    Quaternion targetRot = MmsRotation.Mul(MmsRotation.Mul(containerRot ,_deltas[i] ) ,p.TargetRestRot);
                     // The free arm is never crossfaded: while a one-handed item
                     // is taken out or holstered the game's animation for it is
                     // already the right one, and blending it from the captured
@@ -18274,10 +19509,10 @@ namespace MikuPlayerReplacer
                         // pose changes move it. (_modelYaw is the visual heading;
                         // the container carries the authored mesh Yaw on top.)
                         Vector3 localHead = pv.InverseTransformPoint(headSrc);
-                        Vector3 anchor = pv.position + Quaternion.Euler(0f, _modelYaw, 0f) * localHead;
-                        headSrc = Vector3.Lerp(headSrc, anchor, _faceDetach);
+                        Vector3 anchor = MmsVector.Add(pv.position ,MmsRotation.Mul(Quaternion.Euler(0f, _modelYaw, 0f) ,localHead));
+                        headSrc = MmsVector.Lerp(headSrc, anchor, _faceDetach);
                     }
-                    _container.position += headSrc - _headBone.position;
+                    _container.position += MmsVector.Sub(headSrc ,_headBone.position);
                 }
 
                 // Turn skid: while the heading is detached and changing, the body
@@ -18287,7 +19522,7 @@ namespace MikuPlayerReplacer
                 // game's own body and collision stay exactly where they were.
                 if (_faceDetach > 0.0001f && Mathf.Abs(_lean) > 0.0001f)
                 {
-                    _container.position -= _container.right * (_lean * 0.12f * _faceDetach);
+                    _container.position -= MmsVector.Mul(_container.right ,(_lean * 0.12f * _faceDetach));
                 }
 
                 // The vanilla body skeleton never pitches (the view direction lives
@@ -18297,9 +19532,13 @@ namespace MikuPlayerReplacer
                 ApplyFirstPersonHeadLook();
                 // Align the eyes after the final head rotation, including swim
                 // pitch. Aligning first leaves the camera behind the neck.
-                var eyeCamera=Camera.main;
-                if(_hasModelEyeAnchor && _viewApplied==0 && _faceDetach<.001f && !CinematicActive() && eyeCamera!=null)
-                    _container.position+=eyeCamera.transform.position-eyeCamera.transform.forward*.02f-_headBone.TransformPoint(_modelEyeHeadLocal);
+                if (!DetachedCamera && !ForceFirstPersonCinematic() && _hasModelEyeAnchor && _headBone != null && _viewApplied == 0
+                    && _faceDetach < .001f && !CinematicActive() && !VrIsActive
+                    && TryGetPlayerViewPose(out var eyePosition, out var eyeRotation))
+                    _container.position += MmsVector.Sub(MmsVector.Sub(eyePosition ,MmsVector.Mul((MmsRotation.Mul(eyeRotation ,Vector3.forward)) ,.02f
+)
+)
+,_headBone.TransformPoint(_modelEyeHeadLocal));
 
 #if ANDROID_PORT
                 if (_latePass) PerformanceProbe.Split(PerformanceProbe.Head);
@@ -18554,8 +19793,8 @@ namespace MikuPlayerReplacer
                     if (modelGrip && _holdArmIk != null && _holdArmIk.Value
                         && _itemPullWeight > 0.0001f)
                     {
-                        Vector3 targetR = PalmPoint("R", false) + _itemPullVec;
-                        Vector3 targetL = PalmPoint("L", false) + _itemPullVec;
+                        Vector3 targetR = MmsVector.Add(PalmPoint("R", false) ,_itemPullVec);
+                        Vector3 targetL = MmsVector.Add(PalmPoint("L", false) ,_itemPullVec);
                         UpdateModelArms(true, HeldItemUsesLeftHand(),
                             targetR, targetL);
                     }
@@ -18607,7 +19846,7 @@ namespace MikuPlayerReplacer
                     if (srcHand != null && mdlHand != null)
                     {
                         string text = "Trace: handPosErr="
-                            + Vector3.Distance(srcHand.position, mdlHand.position).ToString("F3")
+                            + MmsVector.Distance(srcHand.position, mdlHand.position).ToString("F3")
                             + " handRotErr=" + Quaternion.Angle(srcHand.rotation, mdlHand.rotation).ToString("F1");
                         Inventory inv = Inventory.main;
                         InventoryItem held = inv != null && inv.quickSlots != null
@@ -18616,7 +19855,7 @@ namespace MikuPlayerReplacer
                         {
                             Transform ht = held.item.transform;
                             Vector3 local = mdlHand.InverseTransformPoint(ht.position);
-                            Quaternion localRot = Quaternion.Inverse(mdlHand.rotation) * ht.rotation;
+                            Quaternion localRot = MmsRotation.Mul(MmsRotation.Inverse(mdlHand.rotation) ,ht.rotation);
                             Vector3 e = localRot.eulerAngles;
                             text += " itemLocal=(" + local.x.ToString("F3") + ","
                                 + local.y.ToString("F3") + "," + local.z.ToString("F3") + ")"
@@ -18625,8 +19864,8 @@ namespace MikuPlayerReplacer
                             Camera cam = Camera.main;
                             if (cam != null)
                             {
-                                text += " itemCam=" + Vector3.Distance(cam.transform.position, ht.position).ToString("F3")
-                                    + " handCam=" + Vector3.Distance(cam.transform.position, mdlHand.position).ToString("F3");
+                                text += " itemCam=" + MmsVector.Distance(cam.transform.position, ht.position).ToString("F3")
+                                    + " handCam=" + MmsVector.Distance(cam.transform.position, mdlHand.position).ToString("F3");
                             }
                         }
                         Logger.LogInfo(text);
@@ -18636,14 +19875,7 @@ namespace MikuPlayerReplacer
                 // Debug: park the model a few metres ahead so it can be inspected.
                 // Both passes re-anchor the container to the head first, so the offset
                 // has to be applied in both of them; it does not accumulate.
-                if (_showcase.Value > 0f)
-                {
-                    Camera cam = Camera.main;
-                    if (cam != null)
-                    {
-                        _container.position += cam.transform.forward * _showcase.Value;
-                    }
-                }
+                if (_showcase.Value > 0f) _container.position += MmsVector.Mul(ViewForward() ,_showcase.Value);
 
                 // Twintail physics. Only from the last pass of the frame: FrameLate runs
                 // twice, once right after Player.LateUpdate and once at the very end after
@@ -18656,9 +19888,11 @@ namespace MikuPlayerReplacer
                     // The hands are final here (every solver above has run), so the
                     // wrist roll they carry can be spread over the forearm with the
                     // model's own MMD twist group.
+                    UpdateVehicleHandIk();
                     ApplyWristTwist(_armRest[0]);
                     ApplyWristTwist(_armRest[1]);
-                    SimulateCloth(Time.deltaTime);
+                    if(_lastClothFrame!=Time.frameCount){_lastClothFrame=Time.frameCount;SimulateCloth(Time.deltaTime);}
+                    else {foreach(var chain in _clothChains)PoseClothChain(chain,0f);ReapplyGameNativeHair();}
 #if ANDROID_PORT
                     PerformanceProbe.Split(PerformanceProbe.Cloth);
 #endif
@@ -18764,6 +19998,7 @@ namespace MikuPlayerReplacer
         /// </summary>
         internal Transform SecondPersonForward()
         {
+            if (DetachedCamera || ForceFirstPersonCinematic()) return null;
             if (!_camMoved || _viewApplied != 2 || _viewBlend <= 0.0001f)
             {
                 return null;
@@ -18782,7 +20017,7 @@ namespace MikuPlayerReplacer
                 _viewProbe = go.transform;
             }
             Transform parent = camT.parent;
-            Quaternion rot = parent != null ? parent.rotation * _camBaseLocalRot : _camBaseLocalRot;
+            Quaternion rot = parent != null ? MmsRotation.Mul(parent.rotation ,_camBaseLocalRot ) : _camBaseLocalRot;
             _viewProbe.SetPositionAndRotation(camT.position, rot);
             return _viewProbe;
         }
@@ -18899,6 +20134,7 @@ namespace MikuPlayerReplacer
 
         internal void BeginSwimFacingCameraSwap()
         {
+            if (DetachedCamera || ForceFirstPersonCinematic()) return;
             if (_swimCamT != null)
             {
                 return;
@@ -18987,7 +20223,7 @@ namespace MikuPlayerReplacer
             // spine, and orbiting the camera dragged the hair and skirt along.
             // GetMoveDirection() is the raw stick/WASD state (zero when input is
             // cleared) and includes the up/down swim axis.
-            Vector3 moveInput = GameInput.GetMoveDirection();
+            Vector3 moveInput = DetachedCamera ? Vector3.zero : GameInput.GetMoveDirection();
             // Input alone is not enough: with an item in hand (the seaglide
             // especially) the player keeps gliding for a second or two after the
             // stick is released, and treating that as idle froze the head follow
@@ -19002,12 +20238,18 @@ namespace MikuPlayerReplacer
             if (idlePlayer != null)
             {
                 Vector3 pos = idlePlayer.transform.position;
-                PlayerController controller = idlePlayer.GetComponent<PlayerController>();
+                PlayerController controller = _cachedPlayerController;
+                if (controller == null || _cachedControllerPlayer != idlePlayer)
+                {
+                    controller = idlePlayer.GetComponent<PlayerController>();
+                    _cachedPlayerController = controller;
+                    _cachedControllerPlayer = idlePlayer;
+                }
                 if (controller != null)
                 {
-                    speed = controller.velocity.magnitude;
+                    speed = MmsVector.Magnitude(controller.velocity);
                 }
-                if ((pos - _idleRefPos).sqrMagnitude > 0.09f)
+                if (MmsVector.SqrMagnitude((MmsVector.Sub(pos ,_idleRefPos))) > 0.09f)
                 {
                     travelled = true;
                     _idleRefPos = pos;
@@ -19021,7 +20263,7 @@ namespace MikuPlayerReplacer
                     _idleRefTime = Time.time;
                 }
             }
-            bool movingNow = moveInput.sqrMagnitude >= 0.01f || travelled;
+            bool movingNow = MmsVector.SqrMagnitude(moveInput) >= 0.01f || travelled;
             if (movingNow)
             {
                 // IdleDelay is the grace period after the last stroke: for that
@@ -19049,7 +20291,7 @@ namespace MikuPlayerReplacer
             {
                 _viewIdleLogged = _viewIdle;
                 Logger.LogInfo("View idle " + (_viewIdle ? "on" : "off")
-                    + " input=" + moveInput.magnitude.ToString("F2")
+                    + " input=" + MmsVector.Magnitude(moveInput).ToString("F2")
                     + " speed=" + speed.ToString("F2")
                     + " travelled=" + travelled
                     + " holding=" + HoldingItem());
@@ -19289,7 +20531,7 @@ namespace MikuPlayerReplacer
                 Transform pv = _container.parent;
                 Vector3 f = pv != null ? pv.forward : _container.forward;
                 f.y = 0f;
-                if (f.sqrMagnitude > 1e-6f)
+                if (MmsVector.SqrMagnitude(f) > 1e-6f)
                 {
                     _modelYaw = Mathf.Atan2(f.x, f.z) * MmsMath.Rad2Deg;
                 }
@@ -19299,7 +20541,7 @@ namespace MikuPlayerReplacer
             PlayerController pc = player != null ? player.playerController : null;
             Vector3 v = pc != null ? pc.velocity : Vector3.zero;
             v.y = 0f;
-            float speed = v.magnitude;
+            float speed = MmsVector.Magnitude(v);
             // In water PlayerController.velocity comes from the rigidbody, so the
             // direction only changes on the physics tick (50 Hz by default). Step
             // the yaw straight towards it and the model turns in visible chunks at
@@ -19307,7 +20549,7 @@ namespace MikuPlayerReplacer
             // hysteresis so a slowly drifting body does not turn on the spot.
             if (speed > (_moveDirValid ? 0.12f : 0.3f))
             {
-                Vector3 dir = v / speed;
+                Vector3 dir = MmsVector.Div(v ,speed);
                 if (!_moveDirValid)
                 {
                     _moveDir = dir;
@@ -19315,8 +20557,8 @@ namespace MikuPlayerReplacer
                 }
                 else
                 {
-                    _moveDir = Vector3.Lerp(_moveDir, dir, 1f - Mathf.Exp(-dt / 0.07f));
-                    if (_moveDir.sqrMagnitude > 1e-6f)
+                    _moveDir = MmsVector.Lerp(_moveDir, dir, 1f - Mathf.Exp(-dt / 0.07f));
+                    if (MmsVector.SqrMagnitude(_moveDir) > 1e-6f)
                     {
                         _moveDir.Normalize();
                     }
@@ -19363,7 +20605,7 @@ namespace MikuPlayerReplacer
             Quaternion parentRot = pv != null ? pv.rotation
                 : _container.parent != null ? _container.parent.rotation
                 : _container.rotation;
-            Quaternion follow = parentRot * local;
+            Quaternion follow = MmsRotation.Mul(parentRot ,local);
             // A positive roll about the model's forward axis drops the left side,
             // so lean the other way: a right turn (positive yaw rate) banks right.
             Quaternion free = Quaternion.Euler(0f, _modelYaw + yaw, -_lean * 14f);
@@ -19446,14 +20688,15 @@ namespace MikuPlayerReplacer
 #endif
         }
 
-        private void UpdateViewCamera()
+        private void UpdateViewCamera(bool readInput = true)
         {
+            if (DetachedCamera) return;
 #if !ANDROID_PORT
             // The mobile build runs the Input System package with the legacy
             // UnityEngine.Input backend disabled: any Input.* call throws
             // InvalidOperationException there. Android cycles the view from the
             // PDA button or the two-finger hold instead.
-            if (Input.GetKeyDown(KeyCode.F5))
+            if (readInput && Input.GetKeyDown(KeyCode.F5))
             {
                 CycleCameraView();
             }
@@ -19466,9 +20709,19 @@ namespace MikuPlayerReplacer
             }
             Transform camT = cam.transform;
 
-            if (CinematicActive())
+            bool forceFirstPerson = ForceFirstPersonCinematic();
+            if (!forceFirstPerson && UpdateVrCamera(cam)) return;
+            bool cinematic = CinematicActive();
+            Player player = Player.main;
+            MainCameraControl cameraControl = MainCameraControl.main;
+            // The chair keeps the cinematic flag set while the pilot can freely look around.
+            bool cyclopsPilot = IsCyclopsPilot(player) && (!cinematic || cameraControl != null && cameraControl.lookAroundMode);
+            cinematic = cinematic && !cyclopsPilot;
+            if (!cyclopsPilot || _viewMode == 0) _cyclopsCameraMode = 0;
+            bool retainThird = cinematic && _viewMode == 1 && !forceFirstPerson;
+            if (forceFirstPerson || cinematic && !retainThird)
             {
-                ReleaseCinematicView(cam);
+                UpdateCinematicEyeCamera(cam, forceFirstPerson);
                 return;
             }
 
@@ -19482,9 +20735,9 @@ namespace MikuPlayerReplacer
             }
 
             bool allowed = _viewMode != 0 && Player.main != null
-                && Player.main.motorMode != Player.MotorMode.Vehicle;
+                && (retainThird || cyclopsPilot || player.motorMode != Player.MotorMode.Vehicle);
             PDA pda = Player.main != null ? Player.main.GetPDA() : null;
-            if (pda != null && pda.isInUse)
+            if (pda != null && pda.isInUse && !retainThird)
             {
                 allowed = false;
             }
@@ -19518,6 +20771,12 @@ namespace MikuPlayerReplacer
                     want != 0 ? 1f : 0f, Time.deltaTime / 0.25f);
             }
 
+            if (retainThird)
+            {
+                _viewApplied = 1;
+                _viewBlend = 1f;
+            }
+
 #if ANDROID_PORT
             if (_viewApplied != _loggedViewApplied)
             {
@@ -19549,8 +20808,8 @@ namespace MikuPlayerReplacer
             // has to be restored when the view returns to first person. Compare LOCAL
             // rotations: the parent (the player's body) rotates all the time, and a world
             // comparison would mistake that for the game writing the camera.
-            if (_viewApplied == 2 && _camMoved && _camMovedT == camT
-                && Quaternion.Angle(camT.localRotation, _camAppliedLocalRot) > 0.5f)
+            if ((_viewApplied == 2 || cyclopsPilot) && _camMoved && _camMovedT == camT
+                && Quaternion.Angle(camT.localRotation, _camAppliedLocalRot) > (cyclopsPilot ? .02f : .5f))
             {
                 _camBaseLocalRot = camT.localRotation;
             }
@@ -19558,9 +20817,12 @@ namespace MikuPlayerReplacer
             // The camera's own orientation as the game set it, in world space. In second
             // person the camera is placed along this direction and turned around to face
             // the character, so the player keeps looking where they were looking.
+            if (cyclopsPilot && _camMoved && _camMovedT == camT && MmsVector.SqrMagnitude((MmsVector.Sub(camT.localPosition ,_camAppliedLocalPos))) > .000001f)
+                _camBaseLocalPos = camT.localPosition;
             Transform camParent = camT.parent;
             Quaternion baseRot = camParent != null
-                ? camParent.rotation * _camBaseLocalRot
+                ? MmsRotation.Mul(camParent.rotation ,_camBaseLocalRot
+)
                 : _camBaseLocalRot;
 
             Transform pivotT = _headSourceBone != null ? _headSourceBone : _headBone;
@@ -19579,22 +20841,27 @@ namespace MikuPlayerReplacer
             // direction has to come from the camera's own orientation, not from the
             // player root: in a first-person game the root's forward is the body's
             // facing, which is not where the player is looking.
-            Vector3 dir = behind ? -camT.forward : baseRot * Vector3.forward;
+            Vector3 dir = behind ? -(cyclopsPilot ? MmsRotation.Mul(baseRot ,Vector3.forward ) : camT.forward) : MmsRotation.Mul(baseRot ,Vector3.forward);
 
             // The shoulder offset moves the camera sideways in the view's own
             // plane, so the character sits off-centre and the crosshair still
             // points where the game is aiming.
-            Vector3 sideDir = baseRot * Vector3.right;
-            Vector3 offset = dir * (_thirdPersonDistance.Value * blend)
-                             + Vector3.up * (_thirdPersonHeight.Value * blend)
-                             + sideDir * (behind && _thirdPersonSide != null
-                                 ? _thirdPersonSide.Value * blend : 0f);
+            Vector3 sideDir = MmsRotation.Mul(baseRot ,Vector3.right);
+            Vector3 offset = MmsVector.Add(MmsVector.Add(MmsVector.Mul(dir ,(Mathf.Max(1f, _thirdPersonDistance.Value) * blend)
+)
+,MmsVector.Mul(Vector3.up ,(_thirdPersonHeight.Value * blend)
+)
+)
+,MmsVector.Mul(sideDir ,(behind && _thirdPersonSide != null
+                                 ? _thirdPersonSide.Value * blend : 0f)));
 
             // Pull the camera in when there is terrain or a base behind/in front.
-            float len = offset.magnitude;
-            if (len > 0.01f)
+            float len = MmsVector.Magnitude(offset);
+            if (cyclopsPilot)
+                offset = ConstrainCyclopsCameraOffset(player.currentSub, _viewApplied, pivot, offset);
+            else if (len > 0.01f)
             {
-                int n = Physics.SphereCastNonAlloc(pivot, 0.2f, offset / len, _camHits, len,
+                int n = Physics.SphereCastNonAlloc(pivot, 0.2f, MmsVector.Div(offset ,len), _camHits, len,
                     ~0, QueryTriggerInteraction.Ignore);
                 float nearest = len;
                 for (int i = 0; i < n; i++)
@@ -19611,18 +20878,19 @@ namespace MikuPlayerReplacer
                 }
                 if (nearest < len)
                 {
-                    offset = offset / len * Mathf.Max(0.35f, nearest - 0.05f);
+                    offset = MmsVector.Mul(MmsVector.Div(offset ,len ) ,Mathf.Max(0.35f, nearest - 0.05f));
                 }
             }
 
-            camT.position = pivot + offset;
+            camT.position = MmsVector.Add(pivot ,offset);
+            if (cyclopsPilot && behind) camT.rotation = baseRot;
             if (!behind)
             {
                 // Look back at the character, easing out of the game's own orientation.
-                Vector3 lookDir = pivot - camT.position;
-                if (lookDir.sqrMagnitude > 1e-6f)
+                Vector3 lookDir = MmsVector.Sub(pivot ,camT.position);
+                if (MmsVector.SqrMagnitude(lookDir) > 1e-6f)
                 {
-                    Quaternion look = Quaternion.LookRotation(lookDir, baseRot * Vector3.up);
+                    Quaternion look = Quaternion.LookRotation(lookDir, MmsRotation.Mul(baseRot ,Vector3.up));
                     camT.rotation = Quaternion.Slerp(baseRot, look, blend);
                 }
                 _camAppliedLocalRot = camT.localRotation;
@@ -19666,51 +20934,20 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            bool hide = _viewApplied != 0 && _viewBlend > 0.25f;
-            if (hide == _maskHidden)
-            {
-                return;
-            }
-            _maskHidden = hide;
-            Renderer[] renders = _maskRenderers;
-            if (renders == null || renders.Length == 0)
-            {
-                _maskRenderers = renders = _playerMask.GetComponentsInChildren<Renderer>(true);
-            }
-            for (int i = 0; i < renders.Length; i++)
-            {
-                Renderer r = renders[i];
-                if (r != null)
-                {
-                    r.enabled = !hide;
-                }
-            }
+            Player player = Player.main;
+            Vehicle vehicle = player != null ? player.GetVehicle() : null;
+            bool mountedCockpit = vehicle is SeaMoth || vehicle is Exosuit;
+            bool modelVisible = (_container != null && _container.gameObject.activeInHierarchy) || _switchVisual != null;
+            bool hide = mountedCockpit || modelVisible &&
+                (DetachedCamera || PdaInUse() || MaskVisibilityState.ShouldHide(CinematicActive(), _viewApplied, _viewBlend));
+            if(_maskVisibility==null)_maskVisibility=new MaskVisibilityState();
+            _maskVisibility.Apply(_maskRenderers,hide);_maskHidden=hide;
         }
 
-        /// <summary>
-        /// Puts the mask overlay back on screen. Used when the model is torn down
-        /// (master switch, host destroyed) while one of the third-person views was
-        /// hiding it, so the game keeps its first-person mask afterwards.
-        /// </summary>
         private void RestoreMask()
         {
-            if (!_maskHidden)
-            {
-                return;
-            }
-            _maskHidden = false;
-            if (_maskRenderers == null)
-            {
-                return;
-            }
-            for (int i = 0; i < _maskRenderers.Length; i++)
-            {
-                Renderer r = _maskRenderers[i];
-                if (r != null)
-                {
-                    r.enabled = true;
-                }
-            }
+            if(_maskVisibility!=null)_maskVisibility.Restore();
+            _maskHidden=false;
         }
 
         private static string ViewName(int mode)
@@ -19813,7 +21050,7 @@ namespace MikuPlayerReplacer
             {
                 return "none";
             }
-            Vector3 e = (Quaternion.Inverse(root.rotation) * t.rotation).eulerAngles;
+            Vector3 e = (MmsRotation.Mul(MmsRotation.Inverse(root.rotation) ,t.rotation)).eulerAngles;
             return string.Format("({0:F0},{1:F0},{2:F0})", e.x, e.y, e.z);
         }
 
@@ -19863,6 +21100,7 @@ namespace MikuPlayerReplacer
 
         private void Start()
         {
+            UpdateVrCinematicOptions();
             Logger.LogInfo("Start called. activeInHierarchy=" + gameObject.activeInHierarchy);
         }
 
@@ -19873,6 +21111,10 @@ namespace MikuPlayerReplacer
 
         private void OnDisable()
         {
+#if !ANDROID_PORT
+            if (_renderDiagnostics != null) _renderDiagnostics.enabled = false;
+#endif
+            StopVrView();RestoreMask();
             RestoreAdaptiveEquipItem();
             Logger.LogInfo("OnDisable called.");
         }
@@ -19894,6 +21136,7 @@ namespace MikuPlayerReplacer
 
         private void OnDestroy()
         {
+            StopVrView();ReleasePhysicsDebug();ReleaseWaterSystem();
             Logger.LogInfo("OnDestroy called (BepInEx manager).");
             HandleHostDestroyed();
             NativeVrmLoader.ReleaseAll();
@@ -19966,7 +21209,7 @@ namespace MikuPlayerReplacer
 #endif
     internal sealed class AdaptiveItemRestoreHost : MonoBehaviour
     {
-        private void Update() { MikuPlayerReplacerPlugin.RestoreAdaptiveItemForFrame(); }
+        private void Update() { MikuPlayerReplacerPlugin.RestoreVrTrackingForGame(); MikuPlayerReplacerPlugin.RestoreAdaptiveItemForFrame(); }
         private void OnDisable() { MikuPlayerReplacerPlugin.RestoreAdaptiveItemForFrame(); }
     }
 
@@ -20064,7 +21307,7 @@ namespace MikuPlayerReplacer
             {
                 return true;
             }
-            Transform probe = ((MikuPlayerReplacerPlugin)box).SecondPersonForward();
+            Transform probe = MikuPlayerReplacerPlugin.FreecamActorAim ?? ((MikuPlayerReplacerPlugin)box).SecondPersonForward();
             if (probe == null)
             {
                 return true;

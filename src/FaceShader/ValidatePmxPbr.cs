@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -82,7 +82,7 @@ public static class ValidatePmxPbr
         string models="G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models";int discovered=0;
         foreach(string name in new[]{"_可露凯衣装泳装","_可露凯速度之星_by_少女前线2：追放_26e724638f2399a35f38e6eac5555d90","拟花夜蛉ver1.2","YYB Miku"})
         {
-            var pmx=Directory.GetFiles(Path.Combine(models,name),"*.pmx",SearchOption.AllDirectories).First();
+            var pmx=Directory.GetFiles(Directory.GetDirectories(models,"*",SearchOption.AllDirectories).First(folder=>Path.GetFileName(folder)==name),"*.pmx",SearchOption.AllDirectories).First();
             var parsed=type("PmxReader").GetMethod("Read").Invoke(null,new object[]{pmx});int count=0;
             foreach(var item in (IList)Get(parsed,"Materials"))
             {

@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Reflection.Emit;
 using HarmonyLib;
 using UnityEngine;
@@ -12,7 +12,8 @@ namespace MikuPlayerReplacer
         {
             var camera=MainCamera.camera;var p=_instanceBox as MikuPlayerReplacerPlugin;
             if(camera==null)return null;
-            if(p==null||!p.MasterEnabled||!p._built||p._viewApplied!=1||p._viewBlend<.99f||CinematicActive()||p.PdaInUse()||Player.main==null||Player.main.motorMode==Player.MotorMode.Vehicle)return camera.transform;
+            if(DetachedCamera||ForceFirstPersonCinematic())return camera.transform;
+            if(p==null||!p.MasterEnabled||!p._built||p._container==null||!p._container.gameObject.activeInHierarchy||(p._hasModelEyeAnchor&&p._headBone==null)||p._viewApplied!=1||p._viewBlend<.99f||CinematicActive()||p.PdaInUse()||Player.main==null||Player.main.motorMode==Player.MotorMode.Vehicle)return camera.transform;
             if(_interactionAim==null){var go=new GameObject("MMS interaction aim");go.hideFlags=HideFlags.HideAndDontSave;go.transform.SetParent(p._container,false);_interactionAim=go.transform;}
             Vector3 origin=p._hasModelEyeAnchor?p._headBone.TransformPoint(p._modelEyeHeadLocal):p._headSourceBone!=null?p._headSourceBone.position:Player.main.transform.position;
             Vector3 aim=camera.transform.position+camera.transform.forward*100f;float nearest=100f;

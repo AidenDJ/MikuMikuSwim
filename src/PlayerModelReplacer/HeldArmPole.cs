@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 
 namespace MikuPlayerReplacer
 {
@@ -25,7 +25,7 @@ namespace MikuPlayerReplacer
         {
             Vector3 safe=Anatomical(side,direction,torso);candidate=Vector3.ProjectOnPlane(candidate,direction);
             if(candidate.sqrMagnitude<1e-8f)return safe;candidate.Normalize();float alignment=Vector3.Dot(candidate,safe);
-            Vector3 limited=alignment<=0?safe:alignment>=.5f?candidate:Vector3.RotateTowards(safe,candidate,Mathf.PI/3,0).normalized;
+            Vector3 limited=alignment<=0?safe:alignment>=.5f?candidate:Vector3.RotateTowards(safe,candidate,MmsMath.PI/3,0).normalized;
             if(Vector3.Dot(direction,torso*Vector3.up)>.65f)
             {Vector3 ventral=Vector3.ProjectOnPlane(torso*Vector3.forward,direction);if(ventral.sqrMagnitude>1e-8f&&Vector3.Dot(limited,ventral)<0)return safe;}
             return limited;

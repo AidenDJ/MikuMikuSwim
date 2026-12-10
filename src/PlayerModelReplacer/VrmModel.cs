@@ -375,7 +375,7 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
-            float half = yawDegrees * Mathf.Deg2Rad * 0.5f;
+            float half = yawDegrees * MmsMath.Deg2Rad * 0.5f;
             Quaternion r = new Quaternion(0f, Mathf.Sin(half), 0f, Mathf.Cos(half));
             Quaternion inv = Inv(r);
             // Bind rotations are conjugated below, so their local collider

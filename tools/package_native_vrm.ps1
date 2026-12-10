@@ -75,6 +75,18 @@ $hairV2=Join-Path $root 'docs\hair-system-v2-20261115.md'
 if(Test-Path -LiteralPath $hairV2){Copy-Item -LiteralPath $hairV2 -Destination (Join-Path $stage 'HAIR-SYSTEM-V2.md')}
 $rollback=Join-Path $root 'docs\hair-structure-rollback-20261115.md'
 if(Test-Path -LiteralPath $rollback){Copy-Item -LiteralPath $rollback -Destination (Join-Path $stage 'HAIR-ROLLBACK-CURRENT.md')}
+$catalogAsync=Join-Path $root 'docs\catalog-local-settings-emission-async-20261119.md'
+if(Test-Path -LiteralPath $catalogAsync){Copy-Item -LiteralPath $catalogAsync -Destination (Join-Path $stage 'CATALOG-LOCAL-SETTINGS-EMISSION-ASYNC.md')}
+$partGlow=Join-Path $root 'docs\part-glow-donation-root-contact-20261119.md'
+if(Test-Path -LiteralPath $partGlow){Copy-Item -LiteralPath $partGlow -Destination (Join-Path $stage 'PART-GLOW-APPLY-ROOT-CONTACT.md')}
+$rebuildMatch=Join-Path $root 'docs\preferred-hair-rebuild-visibility-emission-match-20261119.md'
+if(Test-Path -LiteralPath $rebuildMatch){Copy-Item -LiteralPath $rebuildMatch -Destination (Join-Path $stage 'PREFERRED-HAIR-REBUILD-VISIBILITY-EMISSION.md')}
+$pdaHairShadow=Join-Path $root 'docs\pda-hair-shadow-async-20261120.md'
+if(Test-Path -LiteralPath $pdaHairShadow){Copy-Item -LiteralPath $pdaHairShadow -Destination (Join-Path $stage 'PDA-HAIR-SHADOW-ASYNC.md')}
+$actualContact=Join-Path $root 'docs\actual-contact-build-area-light-20261120.md'
+if(Test-Path -LiteralPath $actualContact){Copy-Item -LiteralPath $actualContact -Destination (Join-Path $stage 'ACTUAL-CONTACT-BUILD-AREA-LIGHT.md')}
+$energyLab=Join-Path $root 'docs\hair-contact-energy-lab-20261120.md'
+if(Test-Path -LiteralPath $energyLab){Copy-Item -LiteralPath $energyLab -Destination (Join-Path $stage 'HAIR-CONTACT-ENERGY-LAB.md')}
 $zip=Join-Path $root "dist\$Name.zip"
 if(Test-Path -LiteralPath $zip){throw "Package already exists: $zip"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal

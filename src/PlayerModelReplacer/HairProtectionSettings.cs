@@ -1,0 +1,33 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine;
+using UnityEngine.Rendering;
+namespace MikuPlayerReplacer {
+ public sealed partial class MikuPlayerReplacerPlugin {
+  private readonly Dictionary<string,float> _hairProtectionByModel=new Dictionary<string,float>(StringComparer.Ordinal);
+  private ModelData _previewHairData;private bool _showHairProtection;private int _protectionMaskHash=int.MinValue;
+  private readonly List<Renderer> _protectionOverlays=new List<Renderer>();private readonly List<Mesh> _protectionMeshes=new List<Mesh>();private Material _protectionMaterial;
+  private string HairSettingsId{get{return string.IsNullOrEmpty(_previewModelId)?_currentModelId:_previewModelId;}}
+  private float HairProtectionFor(string id){if(string.IsNullOrEmpty(id))return .04f;float value;if(_hairProtectionByModel.TryGetValue(id,out value))return value;foreach(var entry in _modelCatalog)if(entry.Id==id){value=ModelLocalSettings.HairProtection(ModelLocalSettings.Read(entry.PmxPath));_hairProtectionByModel[id]=value;return value;}return .04f;}
+  internal float HairRootProtectionLength{get{return HairProtectionFor(HairSettingsId);}}
+  internal bool ShowHairProtection{get{return _showHairProtection;}set{_showHairProtection=value;RefreshHairProtectionPreview(true);}}
+  internal void SetHairRootProtection(float value){string id=HairSettingsId;if(string.IsNullOrEmpty(id))return;_hairProtectionByModel[id]=Mathf.Clamp(Mathf.Round(value*10000f)/10000f,0,.2f);MarkLocalSettingsDirty(id);MarkConfigDirty();RefreshHairProtectionPreview(false);}
+  internal void ApplyHairRootProtection(){if(_gameNativeHair==null||HairSettingsId!=_currentModelId||_diagBones==null)return;var positions=_diagBones.Select(b=>b.localPosition).ToArray();var rotations=_diagBones.Select(b=>b.localRotation).ToArray();try{for(int i=0;i<_diagBones.Length;i++){_diagBones[i].localPosition=_data.Bones[i].LocalPos;_diagBones[i].localRotation=_data.Bones[i].LocalRot;}RefreshSparseHairWeights();BuildGameNativeHair(_diagBones);}finally{for(int i=0;i<_diagBones.Length;i++){_diagBones[i].localPosition=positions[i];_diagBones[i].localRotation=rotations[i];}}}
+  private void ClearHairProtectionPreview(){if(_previewModelRenderers!=null)_previewModelRenderers=_previewModelRenderers.Where(r=>!_protectionOverlays.Contains(r)).ToArray();foreach(var renderer in _protectionOverlays)if(renderer!=null){renderer.gameObject.SetActive(false);Destroy(renderer.gameObject);}_protectionOverlays.Clear();foreach(var mesh in _protectionMeshes)if(mesh!=null)Destroy(mesh);_protectionMeshes.Clear();if(_protectionMaterial!=null)Destroy(_protectionMaterial);_protectionMaterial=null;_protectionMaskHash=int.MinValue;}
+  private static bool PreviewHeadBody(ModelData data,int index){var d=data.MmdHair;int raw=d.Bodies[index].Bone;if(raw<0||raw>=d.BoneMap.Length)return false;int bone=d.BoneMap[raw];for(int k=0;bone>=0&&bone<data.Bones.Count&&k<data.Bones.Count;k++,bone=data.Bones[bone].Parent)if(data.Bones[bone].Name=="head_rig")return true;return false;}
+  private void RefreshHairProtectionPreview(bool force){
+   var data=_previewHairData;if(!_showHairProtection||_previewRoot==null||data==null||data.MmdHair==null){ClearHairProtectionPreview();return;}
+   var d=data.MmdHair;var profile=new PmxHairStrands(d);var roots=new HashSet<int>();foreach(var joint in d.Joints){int a=joint.RigidA,b=joint.RigidB;if(a<0||b<0||a>=d.Bodies.Length||b>=d.Bodies.Length)continue;if(profile.Dynamic(d,a)&&!profile.Dynamic(d,b)&&PreviewHeadBody(data,b))roots.Add(a);if(profile.Dynamic(d,b)&&!profile.Dynamic(d,a)&&PreviewHeadBody(data,a))roots.Add(b);}
+   var protectedBones=new HashSet<int>();int hash=17;float length=HairRootProtectionLength;for(int i=0;i<d.Bodies.Length;i++)if(profile.Dynamic(d,i)&&roots.Contains(profile.Root[i])&&profile.Arc[i]<=length){int raw=d.Bodies[i].Bone;if(raw>=0&&raw<d.BoneMap.Length){protectedBones.Add(d.BoneMap[raw]);hash=unchecked(hash*31+i);}}
+   for(int i=0;i<d.Bodies.Length;i++)if(profile.SparseRoot(d,i)){hash=unchecked(hash*31+Mathf.RoundToInt(length*10000f));break;}
+   if(!force&&hash==_protectionMaskHash)return;ClearHairProtectionPreview();_protectionMaskHash=hash;
+   var shader=Shader.Find("Hidden/Internal-Colored");if(shader==null)return;_protectionMaterial=new Material(shader);_protectionMaterial.SetColor("_Color",Color.white);_protectionMaterial.SetInt("_Cull",(int)CullMode.Off);_protectionMaterial.SetInt("_ZWrite",0);_protectionMaterial.SetInt("_ZTest",(int)CompareFunction.LessEqual);_protectionMaterial.renderQueue=3050;
+   var filters=_previewRoot.GetComponentsInChildren<MeshFilter>(true).Where(f=>f.sharedMesh!=null).ToArray();foreach(var filter in filters){int mi=data.Meshes.FindIndex(m=>m.Name==filter.sharedMesh.name);if(mi<0)continue;var md=data.Meshes[mi];var selected=new bool[md.Weights.Length];var sparseBones=new Dictionary<int,int>();for(int i=0;i<d.Bodies.Length;i++)if(profile.SparseRoot(d,i)&&length<d.Bodies[i].Size.y*.08f*.95f)sparseBones[d.BoneMap[d.Bodies[i].Bone]]=i;for(int v=0;v<selected.Length;v++){var w=md.Weights[v];int[] ids={w.boneIndex0,w.boneIndex1,w.boneIndex2,w.boneIndex3};float[] ws={w.weight0,w.weight1,w.weight2,w.weight3};float amount=0;for(int k=0;k<4;k++){int body;if(sparseBones.TryGetValue(ids[k],out body)){if(Vector3.Dot(md.Vertices[v]-profile.BonePoint(d,body),profile.Direction(d,body))<=length)amount+=ws[k];}else if(protectedBones.Contains(ids[k]))amount+=ws[k];}selected[v]=amount>.3f;}
+    var indices=new List<int>();for(int si=0;si<md.Indices.Length;si++){if(data.Materials[md.SubMeshMaterials[si]].AuthoredHiddenHead)continue;var slot=md.Indices[si];for(int k=0;k<slot.Length;k+=3)if(selected[slot[k]]&&selected[slot[k+1]]&&selected[slot[k+2]]){indices.Add(slot[k]);indices.Add(slot[k+1]);indices.Add(slot[k+2]);}}if(indices.Count==0)continue;
+    var vertices=(Vector3[])md.Vertices.Clone();if(md.Normals!=null)for(int i=0;i<vertices.Length;i++)vertices[i]+=md.Normals[i]*.0005f;var mesh=new Mesh{indexFormat=IndexFormat.UInt32,vertices=vertices};var colors=new Color[vertices.Length];for(int i=0;i<colors.Length;i++)colors[i]=new Color(1f,.45f,.04f,1);mesh.colors=colors;mesh.SetTriangles(indices.ToArray(),0);mesh.RecalculateBounds();_protectionMeshes.Add(mesh);var go=new GameObject("MMS hair protection preview");go.layer=PdaModelTab.PreviewLayer;go.transform.SetParent(filter.transform,false);go.AddComponent<MeshFilter>().sharedMesh=mesh;var renderer=go.AddComponent<MeshRenderer>();renderer.sharedMaterial=_protectionMaterial;renderer.enabled=false;renderer.shadowCastingMode=ShadowCastingMode.Off;_protectionOverlays.Add(renderer);
+   }
+   _previewModelRenderers=_previewModelRenderers.Concat(_protectionOverlays).ToArray();
+  }
+ }
+}

@@ -108,6 +108,8 @@ namespace MikuPlayerReplacer
         public string Name, EnglishName;
         public int Bone, Mode;
         public int Group;
+        // Normalized excluded groups. The PMX uint16 stores Bullet INCLUDED
+        // groups verbatim; PMXEditor's non-collision checkboxes invert that UI.
         public int NonCollisionMask;
         public int Shape;             // 0 sphere, 1 box, 2 capsule
         public Vector3 Size;
@@ -510,7 +512,9 @@ namespace MikuPlayerReplacer
                     body.Name=MetadataText(br,utf8); body.EnglishName=MetadataText(br,utf8);
                     body.Bone=ReadIndex(br,boneSize);
                     body.Group=br.ReadByte();
-                    body.NonCollisionMask=br.ReadUInt16();
+                    // three.js MMDParser reads groupTarget as uint16 and MMDPhysics
+                    // passes it directly to Bullet.addRigidBody(group, mask).
+                    body.NonCollisionMask=(~br.ReadUInt16())&0xffff;
                     body.Shape=br.ReadByte();
                     body.Size=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
                     body.Position=new Vector3(br.ReadSingle(),br.ReadSingle(),br.ReadSingle());
@@ -789,6 +793,7 @@ namespace MikuPlayerReplacer
             return name;
         }
 
+        internal static bool IsHumanoidBone(PmxBone bone){return bone!=null&&(MapBone(bone.Name)!=null||MapBone(bone.EnglishName)!=null);}
         private static string MapBone(string name)
         {
             bool viaD;
@@ -930,6 +935,12 @@ namespace MikuPlayerReplacer
 
         private static string StripDeformSuffix(string canon)
         {
+            if(canon.EndsWith(".L",StringComparison.Ordinal)||canon.EndsWith(".R",StringComparison.Ordinal))
+            {
+                string side=canon.Substring(canon.Length-2),stem=canon.Substring(0,canon.Length-2);
+                if(stem=="足元")return "足"+side;
+                if(stem=="ひざ元"||stem=="ひざ補助元")return "ひざ"+side;
+            }
             if (canon.Length >= 3 &&
                 (canon.EndsWith(".L") || canon.EndsWith(".R")) &&
                 canon[canon.Length - 3] == 'D')
@@ -1089,7 +1100,7 @@ namespace MikuPlayerReplacer
                 var settings=SoftBoneSettings.Create(kind,body.RotationDamping);
                 // Conservative swing envelope inside the authored joint's widest
                 // angular range. This is secondary bone motion, not a Bullet port.
-                float range=Mathf.Max(attached.RotationMin.magnitude,attached.RotationMax.magnitude)*Mathf.Rad2Deg;
+                float range=Mathf.Max(attached.RotationMin.magnitude,attached.RotationMax.magnitude)*MmsMath.Rad2Deg;
                 settings.Limit=Mathf.Min(settings.Limit,range);
                 if(attached.SpringRotation.sqrMagnitude>1e-6f)settings.Frequency=Mathf.Clamp(Mathf.Sqrt(attached.SpringRotation.magnitude/Mathf.Max(.1f,body.Mass)),6f,18f);
                 if(result[i]==null || settings.Limit<result[i].Limit)result[i]=settings;
@@ -1211,6 +1222,16 @@ namespace MikuPlayerReplacer
                 {int p=source.Bones[i].Parent;if(kinds[i]==0&&mapped[i]==null&&!source.Bones[i].Ik&&p>=0&&p<n&&kinds[p]!=0){kinds[i]=kinds[p];changed=true;}}
                 if(!changed)break;
             }
+            // YYB long hair uses 右/左HZ*, HA*, HB*, HC* bones. They are parented
+            // to the head but are not named with the usual 髪/HAIR keywords, so
+            // the generic pass leaves them undriven and the long cards hang.
+            if((source.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0)
+                for(int i=0;i<n;i++)
+                {
+                    string nm=source.Bones[i].Name;
+                    if(nm!=null && nm.Length>=3 && (nm[0]=='右'||nm[0]=='左')
+                        && nm[1]=='H' && char.IsLetter(nm[2])) kinds[i]|=MotionHair;
+                }
             return kinds;
         }
         static int StructuralRoot(int[] parent,int v){while(parent[v]!=v){parent[v]=parent[parent[v]];v=parent[v];}return v;}
@@ -1610,6 +1631,10 @@ namespace MikuPlayerReplacer
                 else if(accessory[i]>=required) kind=MotionAccessory;
                 bool hasChain=children[i]!=null && children[i].Count>0;
                 if(kind!=0 && kind!=MotionHair && (!hasChain && !dynamic[i] || anchored[i] && !dynamic[i])) kind=0;
+                // A129 kept name/geometry for the kind, but long hair still has
+                // to be driven by its authored MMD chains. Without the rigid-body
+                // ownership pass those bones never become strand chains and the
+                // long hair is left rigid.
                 if(kind==0 && dynamic[i]) kind=physicalName[i];
                 if(kind==0 && dynamic[i])
                 {
@@ -1632,7 +1657,9 @@ namespace MikuPlayerReplacer
                     bool nearHead=hasHead && toHead.sqrMagnitude<height*height*0.0225f
                         && (attachment==null || attachment.StartsWith("miku_",StringComparison.Ordinal));
                     if((attachment=="head_rig" || nearHead) && links>=2 && reach>=height*0.05f)
-                        kind=MotionHair | (reach<height*0.14f?MotionLightHair:0);
+                        // Only the fringe/ahoge names are leashed. Short chains
+                        // elsewhere (side locks, buns) simulate without a limit.
+                        kind=MotionHair;
                     else if(links>=3 && reach>=height*0.05f && (attachment=="hips" || attachment=="lower_body") && minY<hips-height*0.02f)
                         kind=MotionSkirt;
                     else if(links>=3 && reach>=height*0.06f && attachment!=null
@@ -2000,6 +2027,17 @@ namespace MikuPlayerReplacer
             Vector3[] worldPos = new Vector3[boneCount];
             ApplyRigidBodyPlacement(src, secondaryMotion, physicsDriven, worldPos);
             int[] physicsParent = BuildPhysicsParents(src, secondaryMotion, physicsDriven, keep, worldPos);
+            // A deform copy may survive because an accessory is parented to it.
+            // Folding only its skin weights left this retained transform static,
+            // so e.g. a shoelace anchor stayed behind while the calf animated.
+            var followsCanonical=new bool[boneCount];
+            for(int i=0;i<boneCount;i++)if(keep[i]&&keeper[i]!=i&&keep[keeper[i]])
+            {
+                int canonical=keeper[i];bool cycle=false;
+                for(int ancestor=canonical,guard=0;ancestor>=0&&ancestor<boneCount&&guard++<boneCount;ancestor=physicsParent[ancestor]>=0?physicsParent[ancestor]:src.Bones[ancestor].Parent)if(ancestor==i){cycle=true;break;}
+                if(!cycle){physicsParent[i]=canonical;followsCanonical[i]=true;}
+            }
+
 
             // VRM bind rotations, conjugated into game space (the same 180 degree Y
             // rotation the positions get from ToGame). PMX leaves this null.
@@ -2156,6 +2194,7 @@ namespace MikuPlayerReplacer
             }
             if(hasLeftEye&&hasRightEye){model.HasEyeAnchor=true;model.EyePosition=(leftEye+rightEye)*.5f;}
             model.VrmSource = src.AlreadyUnitySpace;
+            model.PreserveYybHairLayout=(src.Name ?? "").IndexOf("YYB",StringComparison.OrdinalIgnoreCase)>=0;
             model.HasAuthoredSpringDefinition = src.VrmSpringDefined;
             model.HasNativeHairPhysics=HasNativeHairPhysicsFromKinds(src,secondaryMotion);
             // Lattice cloth rigs point their bones' joints at the ring below; that
@@ -2204,7 +2243,7 @@ namespace MikuPlayerReplacer
                     newParent = newIndex[parentPmx];
                 }
                 b.Parent = newParent;
-                if (pb.InheritsRotation && pb.InheritParent >= 0 &&
+                if (!followsCanonical[i] && pb.InheritsRotation && pb.InheritParent >= 0 &&
                     pb.InheritParent < boneCount && newIndex[pb.InheritParent] >= 0)
                 {
                     b.InheritsRotation = true;
@@ -2258,7 +2297,7 @@ namespace MikuPlayerReplacer
 
             if(!src.AlreadyUnitySpace && src.RigidBodies.Count>0)
                 model.MmdHair=new MmdHairDefinition(src.RigidBodies.ToArray(),src.Joints.ToArray(),(int[])resolve.Clone(),
-                    Array.ConvertAll(secondaryMotion,kind=>(kind&MotionHair)!=0),(bool[])anchoredByJoint.Clone());
+                    Array.ConvertAll(secondaryMotion,kind=>(kind&MotionHair)!=0),(bool[])anchoredByJoint.Clone()){SourceBones=src.Bones.ToArray(),PhysicsParents=(int[])physicsParent.Clone()};
 
             // ---- materials
             for (int i = 0; i < src.Materials.Count; i++)
@@ -2275,6 +2314,8 @@ namespace MikuPlayerReplacer
                 // Keep the directory part: tex/hair.png and spa/hair.png are
                 // different files and MMD resolves them relative to the model.
                 m.Texture = TexturePaths.Normalize(pm.Texture);
+                m.Sphere=TexturePaths.Normalize(pm.Sphere);m.SphereMode=pm.SphereMode;
+                m.PmxSpecular=new Color(pm.Specular.x,pm.Specular.y,pm.Specular.z,1);m.PmxSpecularPower=pm.SpecularStrength;
                 m.Cull = pm.NoCull ? 0 : 2;
                 m.Diffuse = new Color(pm.Diffuse.x, pm.Diffuse.y, pm.Diffuse.z, 1f);
                 m.Alpha = Mathf.Clamp01(pm.Alpha);

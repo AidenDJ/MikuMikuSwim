@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -448,7 +448,7 @@ namespace MikuPlayerReplacer
     // ------------------------------------------------------------------
     // The model page itself.
     // ------------------------------------------------------------------
-    internal sealed class PdaModelTab : uGUI_PDATab
+    internal sealed partial class PdaModelTab : uGUI_PDATab
     {
         // Vanilla Subnautica uses 0..7 for its own pages, so 8 is the first free
         // value. It is only a starting point: another mod may claim it, and two
@@ -517,11 +517,14 @@ namespace MikuPlayerReplacer
         private Toggle _tgLimbCollision;
         private Toggle _tgShowHair;
         private Toggle _tgMutePlayer;
+        private Toggle _tgEmissionSceneLight;
 #if ANDROID_PORT
         private Button _viewModeButton;
         private Text _viewModeText;
 #endif
-        private Slider _slFringe;
+        private Slider _slFringe,_slHairRootHide,_slHairProtection;
+        private Text _valHairProtection;private Toggle _tgHairProtection;
+        private Text _valHairRootHide;
         private Slider _slStiffness;
         private Slider _slGravity;
         private Slider _slDamping;
@@ -532,7 +535,9 @@ namespace MikuPlayerReplacer
         private Slider _slSkirtClearance;
         private Slider _slAirGravity;
         private Slider _slAirDamping;
-        private Slider _slGlow;
+        private Slider _slGlow,_slAuthoredEmission,_slEmissionFill;
+        private Text _valEmissionFill;
+        private Text _valAuthoredEmission;
         private Slider _slHeadLook;
         private Slider _slIdleDelay;
         private Slider _slPoseTransition;
@@ -556,10 +561,12 @@ namespace MikuPlayerReplacer
             internal GameObject Root;
             internal string Material;
             internal Text Label;
-            internal Toggle Hide, Glow;
-            internal Image HideCheck, GlowCheck;
+            internal Toggle Hide, Glow,Light;
+            internal Image HideCheck, GlowCheck,LightCheck;
+            internal Slider Strength,LightStrength;internal Text StrengthValue,LightStrengthValue;
         }
         private readonly List<MaterialRowView> _materialRows = new List<MaterialRowView>();
+        private string _modelBrowsePath="",_modelBrowseKey;
         private readonly List<Button> _modelButtons = new List<Button>();
         private readonly List<Text> _modelLabels = new List<Text>();
         private readonly List<LayoutElement> _modelRowLayouts = new List<LayoutElement>();
@@ -1125,7 +1132,7 @@ namespace MikuPlayerReplacer
             MikuPlayerReplacerPlugin p = Plugin;
             _lastGeneration = !ReferenceEquals(p, null) ? p.BuildGeneration : -1;
             _lastModelId = !ReferenceEquals(p, null) ? p.ActiveModelId : null;
-            if (!ReferenceEquals(p, null) && !p.PreviewBuilt && p.ModelCount > 0)
+            if (!ReferenceEquals(p, null) && !p.PreviewBuilt && !p.ApplyingModel && p.ModelCount > 0)
             {
                 // First open: preload the model that is currently worn so the page
                 // always starts with something on screen.
@@ -1156,6 +1163,7 @@ namespace MikuPlayerReplacer
 
         public override void OnClosePDA()
         {
+            ReleaseController();
             _open = false;
             Show(false);
 #if ANDROID_PORT
@@ -1210,7 +1218,7 @@ namespace MikuPlayerReplacer
 #endif
             if (!IsShowing)
             {
-                return;
+                ReleaseController();return;
             }
             if (UiText.English != _uiEnglish)
             {
@@ -1236,6 +1244,7 @@ namespace MikuPlayerReplacer
                 _lastGeneration = p.BuildGeneration;
                 _lastModelId = p.ActiveModelId;
                 _lastPreviewGeneration = p.PreviewGeneration;
+                RefreshTunableValues();
                 BuildModelList();
                 BuildMaterialList();
             }
@@ -1245,7 +1254,7 @@ namespace MikuPlayerReplacer
             // model back as soon as that happens; it reuses the worn assets, so it is
             // cheap. Only once per build, so a model that cannot be previewed does not
             // retry every frame.
-            if (!p.PreviewBuilt && !p.PreviewPending && !p.PreviewRequested && p.IsModelBuilt && p.ModelCount > 0 &&
+            if (!p.ApplyingModel && !p.PreviewBuilt && !p.PreviewPending && !p.PreviewRequested && p.IsModelBuilt && p.ModelCount > 0 &&
                 p.BuildGeneration != _lastAutoPreviewGen)
             {
                 _lastAutoPreviewGen = p.BuildGeneration;
@@ -1257,6 +1266,7 @@ namespace MikuPlayerReplacer
             }
 
             UpdateStatus();
+            UpdateController();
 
             bool canRender = PdaPreviewPolicy.Show(p.PreviewBuilt,_hasPreviewFrame);
             if (_previewImage != null && _previewImage.enabled != canRender)
@@ -1893,6 +1903,7 @@ namespace MikuPlayerReplacer
 
         private void OnDestroy()
         {
+            ReleaseController();
             if (_camera != null)
             {
                 _camera.targetTexture = null;
@@ -2085,6 +2096,7 @@ namespace MikuPlayerReplacer
             _materialContent = null;
             _tuneContent = null;
             PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
+            _modelBrowseKey=null;
             _materialRows.Clear();
             _materialListKey = null;
             BuildUi();
@@ -2098,9 +2110,16 @@ namespace MikuPlayerReplacer
         /// <summary>One collapsible group in the tuning list. The rows stay direct
         /// children of the scroll content (so the existing layout group keeps
         /// working); collapsing simply deactivates them.</summary>
+        private Dictionary<GameObject,TuningFeature> _tuningFeatures=new Dictionary<GameObject,TuningFeature>();
+        private List<TuneSection> _tuningSections=new List<TuneSection>();
+        private bool TunableAvailable(GameObject row){TuningFeature feature;return _tuningFeatures==null||!_tuningFeatures.TryGetValue(row,out feature)||(!ReferenceEquals(Plugin,null)&&Plugin.HasTuningFeature(feature));}
+        private static GameObject TuningRowRoot(GameObject row){return row!=null&&row.GetComponent<Slider>()!=null&&row.transform.parent!=null&&row.transform.parent.name=="SliderRow"?row.transform.parent.gameObject:row;}
+        private void TuningRule(GameObject row,TuningFeature feature){row=TuningRowRoot(row);if(row!=null)_tuningFeatures[row]=feature;}
         private sealed class TuneSection
         {
             internal Text State;
+            internal GameObject Header;
+            internal Func<GameObject,bool> Available;
             internal readonly List<GameObject> Rows = new List<GameObject>();
             internal bool Expanded;
         }
@@ -2128,6 +2147,7 @@ namespace MikuPlayerReplacer
 
             TuneSection section = new TuneSection();
             section.State = state;
+            section.Header=header.gameObject;section.Available=TunableAvailable;if(_tuningSections==null)_tuningSections=new List<TuneSection>();_tuningSections.Add(section);
             section.Expanded = expanded;
             button.onClick.AddListener(MmsDelegates.Act(() => SetSectionExpanded(section, !section.Expanded)));
             return section;
@@ -2142,6 +2162,7 @@ namespace MikuPlayerReplacer
 
         private static void AddRow(TuneSection section, GameObject row)
         {
+            row=TuningRowRoot(row);
             if (row == null)
             {
                 return;
@@ -2153,6 +2174,7 @@ namespace MikuPlayerReplacer
         private static void SetSectionExpanded(TuneSection section, bool expanded)
         {
             section.Expanded = expanded;
+            if(section.Header!=null)section.Header.SetActive(section.Rows.Exists(row=>row!=null&&(section.Available==null||section.Available(row))));
             if (section.State != null)
             {
                 section.State.text = SectionStateLabel(expanded);
@@ -2161,7 +2183,7 @@ namespace MikuPlayerReplacer
             {
                 if (section.Rows[i] != null)
                 {
-                    section.Rows[i].SetActive(expanded);
+                    section.Rows[i].SetActive(expanded&&(section.Available==null||section.Available(section.Rows[i])));
                 }
             }
             if (section.Rows.Count > 0 && section.Rows[0] != null)
@@ -2173,6 +2195,7 @@ namespace MikuPlayerReplacer
 
         private void BuildTunables()
         {
+            if(_tuningFeatures==null)_tuningFeatures=new Dictionary<GameObject,TuningFeature>();else _tuningFeatures.Clear();if(_tuningSections==null)_tuningSections=new List<TuneSection>();else _tuningSections.Clear();
             MikuPlayerReplacerPlugin p = Plugin;
             if (ReferenceEquals(p, null) || _tuneContent == null)
             {
@@ -2186,18 +2209,23 @@ namespace MikuPlayerReplacer
                 UiText.T("头发物理", "Hair physics"),
                 p.HairPhysics.Value, OnHairPhysicsChanged);
             AddRow(hair, _tgHairPhysics.gameObject);
-            _tgCollision = NewToggle(_tuneContent,
-                UiText.T("头发碰撞", "Hair collision"),
-                p.HairCollision.Value, OnHairCollisionChanged);
-            AddRow(hair, _tgCollision.gameObject);
-            _tgLimbCollision = NewToggle(_tuneContent,
-                UiText.T("四肢碰撞", "Limb collision"),
-                p.LimbCollision.Value, OnLimbCollisionChanged);
-            AddRow(hair, _tgLimbCollision.gameObject);
             _tgShowHair = NewToggle(_tuneContent,
-                UiText.T("第一人称显示双马尾", "Twintails in first person"),
+                UiText.T("第一人称显示长发", "Long hair in first person"),
                 p.ShowHair.Value, OnShowHairChanged);
             AddRow(hair, _tgShowHair.gameObject);
+            _slHairRootHide=NewSliderRow(_tuneContent,UiText.T("PMX 发根隐藏", "PMX root hide (mm)"),0f,5000f,p.HairRootHideLength.Value*10000f,out _valHairRootHide,OnHairRootHideChanged);
+            _valHairRootHide.fontSize=12;
+            _slHairRootHide.wholeNumbers=true;_valHairRootHide.text=(p.HairRootHideLength.Value*1000f).ToString("0.0")+" mm";
+            AddRow(hair,_slHairRootHide.gameObject);
+            _slHairProtection=NewSliderRow(_tuneContent,UiText.T("PMX 发根保护长度","PMX root protection"),0f,2000f,p.HairRootProtectionLength*10000f,out _valHairProtection,value=>{p.SetHairRootProtection(value/10000f);_valHairProtection.text=(p.HairRootProtectionLength*1000f).ToString("0.0")+" mm";});_slHairProtection.wholeNumbers=true;_valHairProtection.fontSize=12;_valHairProtection.text=(p.HairRootProtectionLength*1000f).ToString("0.0")+" mm";AddRow(hair,_slHairProtection.gameObject);
+            _tgHairProtection=NewToggle(_tuneContent,UiText.T("预览标出保护段（橙色）","Highlight protected roots (orange)"),p.ShowHairProtection,value=>p.ShowHairProtection=value);AddRow(hair,_tgHairProtection.gameObject);
+            var applyProtection=NewButton(_tuneContent,UiText.T("应用发根保护设置","Apply root protection"),RowColor,16);applyProtection.onClick.AddListener(MmsDelegates.Act(()=>p.ApplyHairRootProtection()));AddRow(hair,applyProtection.gameObject);
+            Text contactsValue;
+            var contacts=NewSliderRow(_tuneContent,UiText.T("头发碰撞精度（低值更快）","Hair contact samples (lower = faster)"),2f,4f,p.HairContactSamples.Value,out contactsValue,value=>{p.HairContactSamples.Value=Mathf.RoundToInt(value);p.MarkConfigDirty();});
+            contacts.wholeNumbers=true;AddRow(hair,contacts.gameObject);
+            Text precisionValue;
+            var precision=NewSliderRow(_tuneContent,UiText.T("自动头发分段（重新应用生效）","Auto hair segments (reapply)"),4f,16f,p.HairSegments.Value,out precisionValue,value=>{p.HairSegments.Value=Mathf.RoundToInt(value);p.MarkConfigDirty();});
+            precision.wholeNumbers=true;AddRow(hair,precision.gameObject);
             _slFringe = NewSliderRow(_tuneContent,
                 UiText.T("刘海摆动", "Fringe sway"), 0f, 2f,
                 p.FringeSway.Value, out _valFringe, OnFringeChanged);
@@ -2207,7 +2235,7 @@ namespace MikuPlayerReplacer
                 p.HairStiffness.Value, out _valStiffness, OnStiffnessChanged);
             AddRow(hair, _slStiffness.gameObject);
             _slGravity = NewSliderRow(_tuneContent,
-                UiText.T("头发重力", "Hair gravity"), 0f, 20f,
+                UiText.T("水下重力", "Underwater gravity"), 0f, 20f,
                 p.HairGravity.Value, out _valGravity, OnGravityChanged);
             AddRow(hair, _slGravity.gameObject);
             _slDamping = NewSliderRow(_tuneContent,
@@ -2215,13 +2243,23 @@ namespace MikuPlayerReplacer
                 p.HairDamping.Value, out _valDamping, OnDampingChanged);
             AddRow(hair, _slDamping.gameObject);
             _slFlow = NewSliderRow(_tuneContent,
-                UiText.T("暗流强度", "Current strength"), 0f, 1f,
+                UiText.T("附加水流强度", "Extra movement flow"), 0f, 1f,
                 p.HairFlow.Value, out _valFlow, OnFlowChanged);
             AddRow(hair, _slFlow.gameObject);
             _slTwist = NewSliderRow(_tuneContent,
                 UiText.T("扭转跟随", "Twist follow"), 0.3f, 20f,
                 p.HairTwistFollow.Value, out _valTwist, OnTwistChanged);
             AddRow(hair, _slTwist.gameObject);
+
+            TuneSection collisions=NewSection(_tuneContent,UiText.T("碰撞","Collisions"),false);
+            _tgCollision = NewToggle(_tuneContent,
+                UiText.T("头发碰撞", "Hair collision"),
+                p.HairCollision.Value, OnHairCollisionChanged);
+            AddRow(collisions, _tgCollision.gameObject);
+            _tgLimbCollision = NewToggle(_tuneContent,
+                UiText.T("四肢碰撞", "Limb collision"),
+                p.LimbCollision.Value, OnLimbCollisionChanged);
+            AddRow(collisions, _tgLimbCollision.gameObject);
 
             TuneSection cloth = NewSection(_tuneContent,
                 UiText.T("裙子与衣服", "Skirt & clothing"), false);
@@ -2310,11 +2348,33 @@ namespace MikuPlayerReplacer
                 p.PoseTransition.Value, out _valPoseTransition, OnPoseTransitionChanged);
             AddRow(view, _slPoseTransition.gameObject);
 
+            TuneSection waterEffects=NewSection(_tuneContent,UiText.T("表面湿润","Surface wetness"),false);
+            var waterToggle=NewToggle(_tuneContent,UiText.T("出水后保持湿润","Wet surface after leaving water"),p.SurfaceWetnessEnabled,v=>p.SurfaceWetnessEnabled=v);
+            AddRow(waterEffects,waterToggle.gameObject);
             TuneSection glow = NewSection(_tuneContent, UiText.T("发光", "Glow"), false);
+            _tgEmissionSceneLight=NewToggle(_tuneContent,UiText.T("光照", "Lighting"),p.EmissionSceneLight.Value,value=>{p.EmissionSceneLight.Value=value;p.MarkConfigDirty();});
+            AddRow(glow,_tgEmissionSceneLight.gameObject);
+            _slEmissionFill=NewSliderRow(_tuneContent,UiText.T("整体补光", "Fill light"),0f,1f,p.EmissionFill.Value,out _valEmissionFill,OnEmissionFillChanged);
+            AddRow(glow,_slEmissionFill.gameObject);
+            _slAuthoredEmission=NewSliderRow(_tuneContent,UiText.T("原生自发光倍率", "Authored emission multiplier"),0f,3f,p.AuthoredEmission.Value,out _valAuthoredEmission,OnAuthoredEmissionChanged);
+            AddRow(glow,_slAuthoredEmission.gameObject);
             _slGlow = NewSliderRow(_tuneContent,
                 UiText.T("发光强度", "Glow strength"), 0f, 3f,
                 p.HighlightGlow.Value, out _valGlow, OnGlowChanged);
             AddRow(glow, _slGlow.gameObject);
+
+            foreach(var row in hair.Rows)TuningRule(row,TuningFeature.Hair);
+            foreach(var row in cloth.Rows)TuningRule(row,TuningFeature.Cloth);
+            foreach(var row in accessory.Rows)TuningRule(row,TuningFeature.Accessories);
+            foreach(var row in surface.Rows)TuningRule(row,TuningFeature.Physics);
+            foreach(var row in new[]{_slGravity.gameObject,_slDamping.gameObject,_slFlow.gameObject})TuningRule(row,TuningFeature.Physics);
+            TuningRule(_tgCollision.gameObject,TuningFeature.Hair);TuningRule(_tgLimbCollision.gameObject,TuningFeature.LegacyContact);
+            TuningRule(_tgSkirtPhysics.gameObject,TuningFeature.Skirt);TuningRule(_tgClothesPhysics.gameObject,TuningFeature.Clothes);
+            foreach(var row in new[]{contacts.gameObject,precision.gameObject,_slFringe.gameObject,_slStiffness.gameObject,_slTwist.gameObject})TuningRule(row,TuningFeature.LegacyHair);
+            foreach(var row in new[]{_slHairProtection.gameObject,_tgHairProtection.gameObject,applyProtection.gameObject})TuningRule(row,TuningFeature.PmxRoots);
+            TuningRule(_slHairRootHide.gameObject,TuningFeature.PmxVisibility);
+            TuningRule(_slAuthoredEmission.gameObject,TuningFeature.AuthoredEmission);
+            foreach(var section in _tuningSections)SetSectionExpanded(section,section.Expanded);
 
             TuneSection audio = NewSection(_tuneContent, UiText.T("音效", "Audio"), false);
             _tgMutePlayer = NewToggle(_tuneContent,
@@ -2337,6 +2397,8 @@ namespace MikuPlayerReplacer
             hintLe.minHeight = 22f;
         }
 
+        private void OnHairRootHideChanged(float value)
+        {var p=Plugin;if(ReferenceEquals(p,null))return;p.HairRootHideLength.Value=Mathf.Round(value)/10000f;_valHairRootHide.text=(p.HairRootHideLength.Value*1000f).ToString("0.0")+" mm";p.RefreshHairRootVisibility();p.MarkConfigDirty();}
         private void OnFringeChanged(float value)
         {
             MikuPlayerReplacerPlugin p = Plugin;
@@ -2477,6 +2539,10 @@ namespace MikuPlayerReplacer
             }
         }
 
+        private void OnEmissionFillChanged(float value)
+        {var p=Plugin;if(ReferenceEquals(p,null))return;p.EmissionFill.Value=value;p.RefreshGlow();p.MarkConfigDirty();}
+        private void OnAuthoredEmissionChanged(float value)
+        {var p=Plugin;if(ReferenceEquals(p,null))return;p.AuthoredEmission.Value=value;p.RefreshGlow();p.MarkConfigDirty();}
         private void OnGlowChanged(float value)
         {
             MikuPlayerReplacerPlugin p = Plugin;
@@ -2667,7 +2733,11 @@ namespace MikuPlayerReplacer
             {
                 return;
             }
+            if(_tuningSections!=null)foreach(var section in _tuningSections)SetSectionExpanded(section,section.Expanded);
+            if(_slHairProtection!=null)_slHairProtection.SetValueWithoutNotify(p.HairRootProtectionLength*10000f);if(_valHairProtection!=null)_valHairProtection.text=(p.HairRootProtectionLength*1000f).ToString("0.0")+" mm";
             SetSlider(_slFringe, _valFringe, p.FringeSway.Value);
+            if(_slHairRootHide!=null)_slHairRootHide.SetValueWithoutNotify(p.HairRootHideLength.Value*10000f);
+            if(_valHairRootHide!=null)_valHairRootHide.text=(p.HairRootHideLength.Value*1000f).ToString("0.0")+" mm";
             SetSlider(_slStiffness, _valStiffness, p.HairStiffness.Value);
             SetSlider(_slGravity, _valGravity, p.HairGravity.Value);
             SetSlider(_slDamping, _valDamping, p.HairDamping.Value);
@@ -2679,6 +2749,8 @@ namespace MikuPlayerReplacer
             SetSlider(_slAirGravity, _valAirGravity, p.AirGravity.Value);
             SetSlider(_slAirDamping, _valAirDamping, p.AirDamping.Value);
             SetSlider(_slGlow, _valGlow, p.HighlightGlow.Value);
+            SetSlider(_slAuthoredEmission,_valAuthoredEmission,p.AuthoredEmission.Value);
+            SetSlider(_slEmissionFill,_valEmissionFill,p.EmissionFill.Value);
             SetSlider(_slHeadLook, _valHeadLook, p.HeadLook.Value);
             SetSlider(_slIdleDelay, _valIdleDelay, p.IdleDelay.Value);
             SetSlider(_slPoseTransition, _valPoseTransition, p.PoseTransition.Value);
@@ -2691,6 +2763,7 @@ namespace MikuPlayerReplacer
             SetToggle(_tgLimbCollision, p.LimbCollision.Value);
             SetToggle(_tgShowHair, p.ShowHair.Value);
             SetToggle(_tgMutePlayer, p.MutePlayerSounds.Value);
+            SetToggle(_tgEmissionSceneLight,p.EmissionSceneLight.Value);
         }
 
         private static void SetSlider(Slider slider, Text valueText, float value)
@@ -2797,6 +2870,7 @@ namespace MikuPlayerReplacer
                 if (_modelButtons.Count == 0 && _modelContent.childCount > 0) return;
                 ClearChildren(_modelContent);
                 PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
+            _modelBrowseKey=null;
                 // The mod no longer ships a model, so an empty list is a normal
                 // first-run state and has to say what to do about it.
                 Text empty = NewText(_modelContent,
@@ -2811,40 +2885,29 @@ namespace MikuPlayerReplacer
                 emptyLayout.minHeight = 96f;
                 return;
             }
-            if (_modelButtons.Count != p.ModelCount)
+            var folders=new List<string>();for(int i=0;i<p.ModelCount;i++)folders.Add(p.ModelFolderAt(i));
+            _modelBrowsePath=ModelFolderBrowser.ExistingFolder(folders,_modelBrowsePath);
+            var rows=ModelFolderBrowser.Rows(folders,_modelBrowsePath);
+            string key=p.CatalogRevision+"|"+_modelBrowsePath;
+            if(_modelBrowseKey!=key||_modelButtons.Count!=rows.Count)
             {
-                ClearChildren(_modelContent);
-                PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);
-                for (int i = 0; i < p.ModelCount; i++)
+                ClearChildren(_modelContent);PdaModelRows.Reset(_modelButtons,_modelLabels,_modelRowLayouts);_modelBrowseKey=key;
+                foreach(var entry in rows)
                 {
-                    int index = i;
-                    Button b = NewButton(_modelContent, "", RowColor, TouchFont(16));
-                    LayoutElement le = b.gameObject.AddComponent<LayoutElement>();
-                    le.preferredHeight = le.minHeight = TouchRow(34f);
-                    b.onClick.AddListener(MmsDelegates.Act(() => OnModelClicked(index)));
-                    _modelButtons.Add(b);
-                    Text rowText = b.GetComponentInChildren<Text>();
-                    PdaModelRows.Configure(rowText,le);
-                    // Left aligned so a truncated tail never hides the name's start.
-                    rowText.alignment = TextAnchor.MiddleLeft;
-                    _modelLabels.Add(rowText);
-                    _modelRowLayouts.Add(le);
+                    var item=entry;Button button=NewButton(_modelContent,"",RowColor,TouchFont(16));
+                    var layout=button.gameObject.AddComponent<LayoutElement>();layout.preferredHeight=layout.minHeight=TouchRow(34f);
+                    button.onClick.AddListener(MmsDelegates.Act(()=>{if(item.ModelIndex>=0)OnModelClicked(item.ModelIndex);else{_modelBrowsePath=item.Folder;_modelBrowseKey=null;BuildModelList();}}));
+                    var text=button.GetComponentInChildren<Text>();PdaModelRows.Configure(text,layout);text.alignment=TextAnchor.MiddleLeft;
+                    _modelButtons.Add(button);_modelLabels.Add(text);_modelRowLayouts.Add(layout);
                 }
             }
             LayoutRebuilder.ForceRebuildLayoutImmediate(_modelContent);
-            for (int i = 0; i < p.ModelCount; i++)
+            for(int row=0;row<rows.Count;row++)
             {
-                bool worn = p.IsActiveModel(i);
-                bool highlighted = p.PreviewModelIndex == i;
-                string label = (highlighted ? "● " : "○ ") + p.ModelLabelAt(i);
-                if (worn)
-                {
-                    label += UiText.T("（已穿戴）", " (worn)");
-                }
-                _modelLabels[i].text = label;
-                _modelButtons[i].targetGraphic.color = highlighted ? RowActiveColor : RowColor;
-                FitModelRow(i, label);
-                if (MikuPlayerReplacerPlugin.VerboseLoggingEnabled()) LogRowDiagnostics(i, label, _modelLabels[i]);
+                var item=rows[row];bool selected=item.ModelIndex>=0&&p.PreviewModelIndex==item.ModelIndex;
+                string label=item.ModelIndex>=0?(selected?"● ":"○ ")+p.ModelFileAt(item.ModelIndex):item.Label;
+                if(item.ModelIndex>=0&&p.IsActiveModel(item.ModelIndex))label+=UiText.T("（已穿戴）"," (worn)");
+                _modelLabels[row].text=label;_modelButtons[row].targetGraphic.color=selected?RowActiveColor:RowColor;FitModelRow(row,label);
             }
         }
 
@@ -2860,6 +2923,7 @@ namespace MikuPlayerReplacer
                 return;
             }
             p.PreviewModelAt(index);
+            RefreshTunableValues();
             ResetPreviewView();
             BuildModelList();
             BuildMaterialList();
@@ -2899,7 +2963,8 @@ namespace MikuPlayerReplacer
             {
                 MaterialPart part = _parts[i];
                 key.Append('\n').Append(part.Name).Append('\t').Append(part.Texture)
-                    .Append(p.IsPartHidden(part.Name)).Append(p.IsPartGlowing(part.Name));
+                    .Append(p.IsPartHidden(part.Name)).Append(p.IsPartGlowing(part.Name)).Append(p.PartGlowStrength(part.Name))
+                    .Append(p.IsPartLightEnabled(part.Name)).Append(p.PartLightStrength(part.Name)).Append(p.CanPartGlow(part.Name));
             }
             string nextKey = key.ToString();
             if (_materialListKey == nextKey) return;
@@ -2917,6 +2982,8 @@ namespace MikuPlayerReplacer
                 if (i == _materialRows.Count) NewMaterialRow();
                 MaterialRowView row = _materialRows[i];
                 row.Material = part.Name;
+                bool supportsGlow=p.CanPartGlow(part.Name);row.Glow.gameObject.SetActive(supportsGlow);row.Light.gameObject.SetActive(supportsGlow);row.Strength.transform.parent.gameObject.SetActive(supportsGlow);row.LightStrength.transform.parent.gameObject.SetActive(supportsGlow);
+                var layout=row.Root.GetComponent<LayoutElement>();layout.preferredHeight=layout.minHeight=TouchRow(supportsGlow?86f:26f);var hideRect=row.Hide.GetComponent<RectTransform>();hideRect.offsetMin=new Vector2(hideRect.offsetMin.x,supportsGlow?TouchRow(60f):0f);hideRect.offsetMax=new Vector2(supportsGlow?-(TouchBox>18f?196f:152f):0f,hideRect.offsetMax.y);
                 row.Label.text = label;
                 bool hidden = p.IsPartHidden(part.Name);
                 bool glow = p.IsPartGlowing(part.Name);
@@ -2924,6 +2991,9 @@ namespace MikuPlayerReplacer
                 row.Glow.SetIsOnWithoutNotify(glow);
                 row.HideCheck.enabled = hidden;
                 row.GlowCheck.enabled = glow;
+                row.Light.SetIsOnWithoutNotify(p.IsPartLightEnabled(part.Name));row.LightCheck.enabled=p.IsPartLightEnabled(part.Name);
+                row.Strength.SetValueWithoutNotify(p.PartGlowStrength(part.Name));row.StrengthValue.text=p.PartGlowStrength(part.Name).ToString("0.00")+"×";
+                row.LightStrength.SetValueWithoutNotify(p.PartLightStrength(part.Name));row.LightStrengthValue.text=p.PartLightStrength(part.Name).ToString("0.00")+"×";
                 if (!row.Root.activeSelf) row.Root.SetActive(true);
             }
             for (int i = _parts.Count; i < _materialRows.Count; i++)
@@ -2939,16 +3009,16 @@ namespace MikuPlayerReplacer
             MaterialRowView view = new MaterialRowView();
             view.Root = row.gameObject;
             LayoutElement le = row.gameObject.AddComponent<LayoutElement>();
-            le.preferredHeight = TouchRow(26f);
-            le.minHeight = TouchRow(26f);
+            le.preferredHeight = TouchRow(86f);
+            le.minHeight = TouchRow(86f);
             _materialRows.Add(view);
 
             RectTransform hideRt = NewRect("Hide", row);
 #if ANDROID_PORT
             // The tick boxes grew with the rows, so both cells are wider here.
-            Stretch(hideRt, 0f, 0f, 96f, 0f);
+            Stretch(hideRt, 0f, 0f, 196f, 0f);
 #else
-            Stretch(hideRt, 0f, 0f, 78f, 0f);
+            Stretch(hideRt, 0f, 0f, 152f, 0f);
 #endif
             // Long material names stop at the glow cell instead of running
             // underneath it.
@@ -2975,7 +3045,7 @@ namespace MikuPlayerReplacer
 #else
             glowRt.sizeDelta = new Vector2(74f, 0f);
 #endif
-            glowRt.anchoredPosition = Vector2.zero;
+            glowRt.anchoredPosition = new Vector2(-glowRt.sizeDelta.x,0);
             view.Glow = BuildToggleParts(glowRt, UiText.T("发光", "Glow"), false,
                 delegate(bool glow)
                 {
@@ -2987,6 +3057,18 @@ namespace MikuPlayerReplacer
                     _previewDirty = true;
                 }, 15);
             view.GlowCheck = glowRt.Find("Box/Check").GetComponent<Image>();
+            hideRt.offsetMin=new Vector2(hideRt.offsetMin.x,TouchRow(60f));
+            glowRt.offsetMin=new Vector2(glowRt.offsetMin.x,TouchRow(60f));
+            RectTransform lightRt=NewRect("Lighting",row);lightRt.anchorMin=new Vector2(1,0);lightRt.anchorMax=Vector2.one;lightRt.pivot=new Vector2(1,.5f);lightRt.sizeDelta=new Vector2(glowRt.sizeDelta.x,0);lightRt.anchoredPosition=Vector2.zero;lightRt.offsetMin=new Vector2(lightRt.offsetMin.x,TouchRow(60f));
+            view.Light=BuildToggleParts(lightRt,UiText.T("光照","Lighting"),true,value=>{var plugin=Plugin;if(!ReferenceEquals(plugin,null))plugin.SetPartLightEnabled(view.Material,value);},15);
+            view.LightCheck=lightRt.Find("Box/Check").GetComponent<Image>();
+            view.Strength=NewSliderRow(row,UiText.T("部位发光倍率", "Part emission scale"),0f,3f,1f,out view.StrengthValue,
+                value=>{var plugin=Plugin;if(!ReferenceEquals(plugin,null))plugin.SetPartGlowStrength(view.Material,value);view.StrengthValue.text=value.ToString("0.00")+"×";_previewDirty=true;});
+            var strengthRow=view.Strength.transform.parent.GetComponent<RectTransform>();
+            strengthRow.anchorMin=new Vector2(0,0);strengthRow.anchorMax=new Vector2(1,0);strengthRow.pivot=new Vector2(.5f,0);strengthRow.sizeDelta=new Vector2(0,TouchRow(30f));strengthRow.anchoredPosition=new Vector2(0,TouchRow(30f));
+            view.LightStrength=NewSliderRow(row,UiText.T("光照倍率","Lighting scale"),0f,3f,1f,out view.LightStrengthValue,
+                value=>{var plugin=Plugin;if(!ReferenceEquals(plugin,null))plugin.SetPartLightStrength(view.Material,value);view.LightStrengthValue.text=value.ToString("0.00")+"×";});
+            var lightStrengthRow=view.LightStrength.transform.parent.GetComponent<RectTransform>();lightStrengthRow.anchorMin=new Vector2(0,0);lightStrengthRow.anchorMax=new Vector2(1,0);lightStrengthRow.pivot=new Vector2(.5f,0);lightStrengthRow.sizeDelta=new Vector2(0,TouchRow(30f));lightStrengthRow.anchoredPosition=Vector2.zero;
         }
 
         private void OnShowAllClicked()

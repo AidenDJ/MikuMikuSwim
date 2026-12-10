@@ -107,10 +107,38 @@ namespace MikuPlayerReplacer
         }
     }
 
+    internal static class PmxSphereRendering
+    {
+        public static bool Supported(MaterialData data)
+        {return !string.IsNullOrEmpty(data.Sphere)&&(data.SphereMode==1||data.SphereMode==2);}
+        public static void Bind(Material material,MaterialData data,Func<string,Texture2D> load)
+        {
+            if(!Supported(data))return;
+            var map=load(data.Sphere);
+            if(map==null){if(NativeVrmLoader.Log!=null)NativeVrmLoader.Log("PMX sphere FAILED material="+data.Name+" mode="+data.SphereMode+" reference="+data.Sphere);return;}
+            if(NativeVrmLoader.Log!=null)NativeVrmLoader.Log("PMX sphere bound material="+data.Name+" mode="+data.SphereMode+" reference="+data.Sphere+" size="+map.width+"x"+map.height);
+            material.SetTexture("_MMSSphereMap",map);material.SetFloat("_MMSSphereMode",data.SphereMode);
+        }
+        public static Material Create(MaterialData data,Shader shader,Func<string,Texture2D> load,bool blend,float cutoff)
+        {
+            var plain=new MaterialData{Name=data.Name,Texture=data.Texture,Diffuse=data.Diffuse,Alpha=data.Alpha,Cull=data.Cull,Pbr=new PmxPbrData{Metallic=0,Roughness=1}};
+            var material=PmxPbrRendering.Create(plain,shader,load(data.Texture),(path,linear)=>null,p=>null,blend,cutoff);
+            material.SetOverrideTag("MMS_PmxPBR","");material.SetOverrideTag("MMS_PmxSphere","1");material.name="Miku_Sphere_"+data.Name;
+            material.SetFloat("_MMSSphereUseSpecular",1);material.SetColor("_MMSSphereSpecular",data.PmxSpecular);
+            material.SetFloat("_Glossiness",1-Mathf.Pow(2f/(Mathf.Max(0,data.PmxSpecularPower)+2f),.25f));
+            Bind(material,data,load);return material;
+        }
+    }
     internal static class PmxPbrRendering
     {
+        public static Material CreateDiffuse(MaterialData data,Shader shader,Texture2D texture,bool blend,float cutoff)
+        {
+            var plain=new MaterialData{Name=data.Name,Texture=data.Texture,Diffuse=data.Diffuse,Alpha=data.Alpha,Cull=data.Cull,Pbr=new PmxPbrData{Metallic=0,Roughness=1}};
+            var material=Create(plain,shader,texture,(path,linear)=>null,p=>null,blend,cutoff);
+            material.SetOverrideTag("MMS_PmxDiffuse","1");return material;
+        }
         public static bool IsCompatible(Material material,MaterialData data)
-        {return data.Pbr!=null&&material!=null&&material.shader!=null&&material.shader.name=="MMS/NativePBR"&&material.GetTag("MMS_PmxPBR",false)=="1";}
+        {return (data.Pbr!=null||PmxSphereRendering.Supported(data)||(material!=null&&material.GetTag("MMS_PmxDiffuse",false)=="1"))&&material!=null&&material.shader!=null&&material.shader.name=="MMS/NativePBR"&&(material.GetTag("MMS_PmxPBR",false)=="1"||material.GetTag("MMS_PmxSphere",false)=="1");}
         private sealed class EmissionState {public Color Color;public Texture Map;}
         private static readonly Dictionary<Material,EmissionState> Emissions=new Dictionary<Material,EmissionState>();
         public static Material Create(MaterialData data,Shader shader,Texture diffuse,Func<string,bool,Texture2D> load,Func<PmxPbrData,Texture2D> packed,bool blend,float cutoff)
@@ -132,10 +160,13 @@ namespace MikuPlayerReplacer
             return m;
         }
         public static void Glow(Material material,bool selected,float strength)
+        {GlowWithEmission(material,selected,strength,1f);}
+        public static void GlowWithEmission(Material material,bool selected,float strength,float authoredScale)
         {
             EmissionState original;if(!Emissions.TryGetValue(material,out original))return;
-            var color=original.Color*(selected?1+Mathf.Max(0,strength):1);Texture map=original.Map;
-            if(selected&&strength>0&&original.Color.maxColorComponent==0){color=Color.white*strength;map=material.mainTexture;}
+            var color=original.Color*Mathf.Max(0,authoredScale);Texture map=original.Map;
+            if(material.HasProperty("_MMSMaterialGlow"))material.SetFloat("_MMSMaterialGlow",selected?Mathf.Max(0,strength):0f);
+            else if(selected&&strength>0){color=(material.HasProperty("_Color")?material.color:Color.white)*strength;map=material.mainTexture;}
             material.SetTexture("_EmissionMap",map);material.SetColor("_EmissionColor",color);
             if(color.maxColorComponent>0)material.EnableKeyword("_EMISSION");else material.DisableKeyword("_EMISSION");
         }
@@ -143,27 +174,27 @@ namespace MikuPlayerReplacer
         {
             var material=new Material(shader);var maps=new[]{p.Packed,p.MetallicMap,p.RoughnessMap,p.SmoothnessMap,p.Occlusion};int width=1,height=1;
             string[] names={"_Packed","_Metal","_Rough","_Smooth","_AO"};
-            RenderTexture target=null;var active=RenderTexture.active;bool srgb=GL.sRGBWrite;
+            RenderTexture target=null;var active=RenderTexture.active;bool srgb=MmsGraphics.SRGBWrite;
             try
             {
                 for(int i=0;i<maps.Length;i++)if(maps[i]!=null){var map=load(maps[i],true);material.SetTexture(names[i],map);material.SetFloat(names[i]+"On",1);width=Math.Max(width,map.width);height=Math.Max(height,map.height);}
-                material.SetFloat("_Layout",p.Layout=="ORM"?1:0);material.SetFloat("_Metallic",p.Metallic);material.SetFloat("_Roughness",p.Roughness);
-                target=RenderTexture.GetTemporary(width,height,0,RenderTextureFormat.ARGB32,RenderTextureReadWrite.Linear);GL.sRGBWrite=false;
+                material.SetFloat("_Layout",p.Layout=="ZMD_P"?2:p.Layout=="ORM"?1:0);material.SetFloat("_Metallic",p.Metallic);material.SetFloat("_Roughness",p.Roughness);
+                target=RenderTexture.GetTemporary(width,height,0,RenderTextureFormat.ARGB32,RenderTextureReadWrite.Linear);MmsGraphics.SRGBWrite=false;
                 Graphics.Blit(Texture2D.whiteTexture,target,material);RenderTexture.active=target;
                 var output=new Texture2D(width,height,TextureFormat.RGBA32,true,true);
                 try{output.ReadPixels(new Rect(0,0,width,height),0,0);output.Apply(true,true);return output;}
                 catch{UnityEngine.Object.Destroy(output);throw;}
             }
-            finally{RenderTexture.active=active;GL.sRGBWrite=srgb;if(target!=null)RenderTexture.ReleaseTemporary(target);UnityEngine.Object.Destroy(material);}
+            finally{RenderTexture.active=active;MmsGraphics.SRGBWrite=srgb;if(target!=null)RenderTexture.ReleaseTemporary(target);UnityEngine.Object.Destroy(material);}
         }
         public static Texture2D Load(string path,bool linear,bool flipNormalY=false,bool normal=false)
         {
-            byte[] bytes=File.ReadAllBytes(path);NativeMemoryBudget.Require(CompactVrmTextureDeserializer.EstimateDecodeBytes(bytes));
+            byte[] bytes=File.ReadAllBytes(path);NativeMemoryBudget.Require((long)MmsGraphics.EstimateDecodeBytes(bytes));
             Texture2D texture=null;
             try
             {
                 string ext=Path.GetExtension(path).ToLowerInvariant();
-                if(ext==".tga"||ext==".bmp"||ext==".dds")
+                if(ext==".tga"||ext==".bmp"||ext==".dds"||ext==".sph"||ext==".spa")
                 {
                     var decoded=TextureDecoder.Decode(bytes);if(decoded==null)throw new InvalidDataException("Unsupported PBR image: "+path);
                     try{texture=new Texture2D(decoded.width,decoded.height,TextureFormat.RGBA32,true,linear);texture.SetPixels32(decoded.GetPixels32());texture.Apply();}
@@ -171,16 +202,16 @@ namespace MikuPlayerReplacer
                 }
                 else{texture=new Texture2D(2,2,TextureFormat.RGBA32,true,linear);if(!texture.LoadImage(bytes))throw new InvalidDataException("Invalid PBR image: "+path);}
                 if(normal)
-                {var pixels=texture.GetPixels32();for(int i=0;i<pixels.Length;i++){pixels[i].a=255;if(flipNormalY)pixels[i].g=(byte)(255-pixels[i].g);}texture.SetPixels32(pixels);texture.Apply();}
+                {var source=texture.GetPixels32();var pixels=new Color32[source.Length];for(int n=0;n<pixels.Length;n++)pixels[n]=source[n];for(int i=0;i<pixels.Length;i++){pixels[i].a=255;if(flipNormalY)pixels[i].g=(byte)(255-pixels[i].g);}texture.SetPixels32(pixels);texture.Apply();}
                 int limit=NativeVrmLoader.TextureLimit(NativeMemoryBudget.AvailableCommit());
                 if(texture.width>limit||texture.height>limit)
                 {
                     float ratio=(float)limit/Math.Max(texture.width,texture.height);int w=Math.Max(1,(int)(texture.width*ratio)),h=Math.Max(1,(int)(texture.height*ratio));
-                    var target=RenderTexture.GetTemporary(w,h,0,RenderTextureFormat.ARGB32,linear?RenderTextureReadWrite.Linear:RenderTextureReadWrite.sRGB);var active=RenderTexture.active;bool srgb=GL.sRGBWrite;
+                    var target=RenderTexture.GetTemporary(w,h,0,RenderTextureFormat.ARGB32,linear?RenderTextureReadWrite.Linear:RenderTextureReadWrite.sRGB);var active=RenderTexture.active;bool srgb=MmsGraphics.SRGBWrite;
                     Texture2D resized=null;
-                    try{GL.sRGBWrite=!linear&&QualitySettings.activeColorSpace==UnityEngine.ColorSpace.Linear;Graphics.Blit(texture,target);RenderTexture.active=target;resized=new Texture2D(w,h,TextureFormat.RGBA32,true,linear);resized.ReadPixels(new Rect(0,0,w,h),0,0);resized.Apply(true,true);}
+                    try{MmsGraphics.SRGBWrite=!linear&&QualitySettings.activeColorSpace==UnityEngine.ColorSpace.Linear;Graphics.Blit(texture,target);RenderTexture.active=target;resized=new Texture2D(w,h,TextureFormat.RGBA32,true,linear);resized.ReadPixels(new Rect(0,0,w,h),0,0);resized.Apply(true,true);}
                     catch{if(resized!=null)UnityEngine.Object.Destroy(resized);throw;}
-                    finally{RenderTexture.active=active;GL.sRGBWrite=srgb;RenderTexture.ReleaseTemporary(target);}
+                    finally{RenderTexture.active=active;MmsGraphics.SRGBWrite=srgb;RenderTexture.ReleaseTemporary(target);}
                     UnityEngine.Object.Destroy(texture);texture=resized;
                 }
                 else texture.Apply(true,true);

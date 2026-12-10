@@ -31,9 +31,22 @@ public static class ValidateAuthoredHairCollision
                 var resolve=collisionType.GetMethod("Resolve");Vector3 result=end;
                 for(int frame=0;frame<100;frame++)result=(Vector3)resolve.Invoke(collision,new object[]{bones[1],origin,result,.3f,rest});
                 if(Mathf.Abs(Vector3.Distance(origin,result)-.3f)>1e-5f)throw new Exception("Authored collision stretches hair");
+                Vector3 unchanged=(Vector3)collisionType.GetMethod("ResolveRestSurface").Invoke(collision,new object[]{bones[1],origin,end,.3f,origin,end,Vector3.zero,Vector3.zero,0f});
+                if(Vector3.Distance(unchanged,end)>1e-5f)throw new Exception("Authored resting overlap injects a collision impulse");
+                var cachedRest=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});
+                Vector3 clearEnd=origin+root.transform.TransformDirection(Vector3.up)*.3f;
+                collisionType.GetMethod("CaptureRestSurface").Invoke(cachedRest,new object[]{bones[1],origin,clearEnd,Vector3.zero,Vector3.zero,0f});
+                Vector3 protectedEnd=(Vector3)collisionType.GetMethod("ResolveRestSurface").Invoke(cachedRest,new object[]{bones[1],origin,end,.3f,origin,end,Vector3.zero,Vector3.zero,0f});
+                if(Vector3.Distance(protectedEnd,end)<.001f)throw new Exception("Animated head pose replaced the bind contact tolerance");
+
+
                 bool deeper=(bool)collisionType.GetMethod("Deeper").Invoke(collision,new object[]{bones[1],(origin+result)*.5f,origin});
                 if(deeper)throw new Exception("Authored shape still contains segment midpoint");
                 if(!(bool)collisionType.GetMethod("Deeper").Invoke(collision,new object[]{bones[1],root.transform.position,origin}))throw new Exception("Fringe can rotate deeper into head");
+                Vector3 sweep=(Vector3)collisionType.GetMethod("SafeDisplacement").Invoke(collision,new object[]{bones[1],origin,end-origin});
+                if(root.transform.InverseTransformPoint(origin+sweep).x>-.07f)throw new Exception("Safe displacement tunneled through convex body with both endpoints outside");
+                Vector3 tangent=root.transform.TransformVector(Vector3.up*.03f);Vector3 slid=(Vector3)collisionType.GetMethod("SafeDisplacement").Invoke(collision,new object[]{bones[1],origin,tangent});if(Vector3.Distance(slid,tangent)>1e-6f)throw new Exception("Tangential contact was incorrectly blocked");
+                Debug.Log("AUTHORED_SWEPT_CONTACT_PASS shape="+shape+" pitch="+pitch);
                 // Mask excludes group zero; the identical candidate must remain untouched.
                 Set(bodies.GetValue(1),"NonCollisionMask",1);
                 var maskedCollision=Activator.CreateInstance(collisionType,new object[]{definition,bones,root.transform});
@@ -122,8 +135,8 @@ public static class ValidateAuthoredHairCollision
             Debug.Log("HAIR_LOWER_ISLAND_PASS nearby=attached distant=separate root=preserved");
             var reader=asm.GetType("MikuPlayerReplacer.PmxReader");var converter=asm.GetType("MikuPlayerReplacer.PmxConverter");
             string catalog="G:/Subnautica/BepInEx/plugins/PlayerModelReplacer/Models";
-            var paths=Directory.GetFiles(catalog+"/YYB Hatsune Miku_10th new model","*.pmx").ToList();
-            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装","YYB Miku","拟花夜蛉ver1.2"})paths.Add(Directory.GetFiles(catalog+"/"+folder,"*.pmx",SearchOption.AllDirectories).First());
+            var paths=Directory.GetFiles(Directory.GetDirectories(catalog,"YYB Hatsune Miku_10th new model",SearchOption.AllDirectories).First(),"*.pmx").ToList();
+            foreach(string folder in new[]{"Nikke-Rapi","琳奈_泳装","YYB Miku","拟花夜蛉ver1.2"})paths.Add(Directory.GetFiles(Directory.GetDirectories(catalog,folder,SearchOption.AllDirectories).First(),"*.pmx",SearchOption.AllDirectories).First());
             foreach(string path in paths)
             {
                 var source=reader.GetMethod("Read").Invoke(null,new object[]{path});
@@ -162,6 +175,17 @@ public static class ValidateAuthoredHairCollision
                     bones[i]=new GameObject((string)type.GetField("Name").GetValue(info)).transform;bones[i].SetParent(parent>=0?bones[parent]:root.transform,false);
                     bones[i].localPosition=(Vector3)type.GetField("LocalPos").GetValue(info);bones[i].localRotation=(Quaternion)type.GetField("LocalRot").GetValue(info);
                 }
+                var geometryCheck=asm.GetType("MikuPlayerReplacer.LongHairGeometry");int fallbackVertices=0;
+                foreach(var mesh in (IList)data.GetType().GetField("Meshes").GetValue(data))
+                {
+                    if((int)mesh.GetType().GetField("Role").GetValue(mesh)!=1)continue;
+                    var mask=(bool[])geometryCheck.GetMethod("HairMask").Invoke(null,new object[]{data,mesh,null});
+                    Transform head=bones.FirstOrDefault(bone=>bone.name=="head_rig");
+                    var fallbackPlan=geometryCheck.GetMethod("Build").Invoke(null,new object[]{mesh,mask,head.position});
+                    fallbackVertices+=(int)fallbackPlan.GetType().GetField("VertexCount").GetValue(fallbackPlan);
+                }
+                if((Path.GetFileName(Path.GetDirectoryName(path))=="YYB Miku"||Path.GetFileName(path).Contains("拟花"))&&fallbackVertices<1000)throw new Exception("Unsupported long hair has no actual fallback geometry");
+                Debug.Log("ACTUAL_HAIR_FALLBACK_PASS "+Path.GetFileName(path)+" vertices="+fallbackVertices);
                 int explicitLong=0,inferred=0;
                 for(int i=0;i<meta.Count;i++)
                 {

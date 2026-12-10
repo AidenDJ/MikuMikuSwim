@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading.Tasks;
@@ -40,7 +40,7 @@ namespace MikuPlayerReplacer
         }
 
         public static bool IsMmdImage(string path)
-        {string ext=Path.GetExtension(path).ToLowerInvariant();return ext==".bmp"||ext==".tga"||ext==".dds";}
+        {string ext=Path.GetExtension(path).ToLowerInvariant();return ext==".bmp"||ext==".tga"||ext==".dds"||ext==".sph"||ext==".spa";}
 
         public static void StartTexturePrefetch(string path, string modelId)
         {
@@ -68,13 +68,13 @@ namespace MikuPlayerReplacer
             {
                 PrefetchJob job = _prefetchJobs[i];
                 Texture2D tex=null;
-                if(IsMmdImage(job.Path))
+                if(BackgroundImage.IsAsyncDecodable(job.Path))
                 {
                     if(job.RawTask==null)
                     {
                         if(_rawPrefetch!=null)continue;
                         _rawPrefetch=job;
-                        job.RawTask=Task.Run(()=>TextureDecoder.DecodePixels(File.ReadAllBytes(job.Path)));
+                        job.RawTask=BackgroundImage.Read(job.Path);
                         job.RawTask.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
                         continue;
                     }

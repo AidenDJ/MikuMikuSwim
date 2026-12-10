@@ -1,4 +1,4 @@
-本模组不附带任何模型。把 MMD 模型放进这个文件夹，每个模型建一个子文件夹：
+模型目录位于 BepInEx/plugins/PlayerModelReplacer/Models/。支持 .pmx 和 .vrm，可放在此目录根部或各级子目录。请自备模型，并保留 PMX 贴图的相对路径。例如：
 
   Models\YYB Miku\
       model.pmx          <- 模型本体（只有一个 pmx 时文件名随意）

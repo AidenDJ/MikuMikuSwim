@@ -1,4 +1,6 @@
-# MMS（MikuMikuSwim）· 深海迷航主角模型替换
+﻿# MMS（MikuMikuSwim）· 深海迷航主角模型替换
+
+当前正式版：**0.1.6-hotfix**。[更新日志](docs/changelog-0.1.6-hotfix.md) · [源码构建说明](docs/source-0.1.6-hotfix.md)。旧版归档保留。
 
 **MMS = MikuMikuSwim**。用 BepInEx 插件把《深海迷航》(Subnautica) 的第一人称主角换成一个完整的 MMD 模型（初音未来等）。
 不是简单挂在相机上：插件在运行时读取游戏主角的 64 根骨骼，把 **55 根骨骼（含双腿、双臂和全部手指）**
@@ -125,8 +127,9 @@
 
 ## 换成别的模型（PDA 模型页）
 
-本模组不附带任何模型，直接读取标准 MMD 的 `.pmx` 模型。在插件目录下建 `Models\`
-（安装包里只有一份说明文件，没有模型），**每个模型一个子文件夹**：
+0.1.6 安装包会创建 `BepInEx/plugins/PlayerModelReplacer/Models/`。可把自己的 `.pmx` 或 `.vrm` 文件直接放在该目录，也支持角色子文件夹和多层分类目录。PMX 的配套贴图请保留原来的相对路径。
+
+下面是一个 PMX 示例。
 
 ```
 BepInEx\plugins\PlayerModelReplacer\Models\
@@ -311,7 +314,7 @@ BepInEx\plugins\PlayerModelReplacer\Models\
 | `[Model] Yaw` | `0` | 模型额外水平旋转角度 |
 | `[Model] OffsetX/Y/Z` | `0` | 额外位置微调 |
 | `[Rendering] UseGameSuitShader` | `true` | 用游戏自带的潜水服材质（MarmosetUBER）构建模型材质，跟随游戏环境光，背光面不会全黑（推荐保持开启；关闭会退回 Unity Standard） |
-| `[Rendering] EmissionFill` | `0.12` | 全身的**微弱**自发光：把反照率贴图按此比例接到自发光通道，整个人（包括头发、衣服、皮肤）都会微微亮着，深水里不会变成纯黑。`0` 关闭；`0.1`–`0.15` 是“微光”；`0.3` 以上会把颜色冲淡、显得发平 |
+| `[Rendering] EmissionFill` | `0.1` | 全身的**微弱**自发光：把反照率贴图按此比例接到自发光通道，整个人（包括头发、衣服、皮肤）都会微微亮着，深水里不会变成纯黑。`0` 关闭；`0.1`–`0.15` 是“微光”；`0.3` 以上会把颜色冲淡、显得发平 |
 | `[Rendering] GlowMaterials` | 空 | 旧版内置模型用的发光材质列表，现在已经不再生效（升级安装里仍会看到这一项）。发光改在模型页右侧逐材质勾选，按模型保存在 `GlowPartsByModel` 里；发光保留贴图本身的颜色，所以各部位各发各的光 |
 | `[Rendering] HighlightGlow` | `1.0` | 勾了“发光”的材质的发光强度。`0` 关闭、`1` 按满亮度发光、`1.5` 以上开始过曝发白；模型页“发光”组里的滑块与之联动 |
 | `[Rendering] DecalOffset` | `0` | 旧版内置模型“01”贴片的偏移，现在不再生效 |
@@ -355,7 +358,7 @@ BepInEx\plugins\PlayerModelReplacer\Models\
 | `[Physics] HairDamping` | `10.0` | 水的黏性阻力（1/s）。水比空气稠密得多，所以默认值偏高：停下之后头发几乎立刻不再自己晃，10–14 接近湿发的观感；低于 6 会开始“Q弹” |
 | `[Physics] HairFlow` | `0.03` | 水下暗流的强度：一股很慢的波沿发丝从根传到梢，站着不动时头发也会自己轻轻飘动。`0` 完全静止 |
 | `[Physics] HairTwistFollow` | `2.0` | 马尾的**静止曲率**跟随身体转身的速度（1/s）。骨骼朝向现在以绑定姿势为基准、滚转沿链条平行传递，所以这个值不再影响发片自身转动；它只决定转身时发梢原来的弯曲造型多快甩到新方向。垂挂饰品（领带、背带）的扭转也以它为基准：最上一节按约 3.2 倍速度跟上胸口，越往下越慢，到末端约为 1 倍。越小越松越“重”，越大越紧跟身体 |
-| `[Physics] FringeSway` | `0.35` | 刘海/鬓角（前髪、もみあげ、側髪、アホ毛）的摆动幅度倍率：同时缩放它们的活动范围和暗流。`0` 时和模型原始造型完全一致、`1` 是原来的完整轻摆、`2` 夸张摆动。双马尾和长发束不受影响。可在 PDA 模型页里实时拖动 |
+| `[Physics] FringeSway` | `0.15` | 刘海/发髻/鬓角（前髪、もみあげ、側髪、アホ毛、bangs、发髻）的摆动幅度倍率：同时缩放它们的活动范围和暗流。`0` 时和模型原始造型完全一致、`1` 是原来的完整轻摆、`2` 夸张摆动。双马尾和长发束不受影响。可在 PDA 模型页里实时拖动 |
 | `[Debug] VerboseLogging` | `false` | 输出骨骼/贴图等详细日志 |
 | `[Debug] GlowTest` | `false` | 调试用：材质自发光红色 |
 | `[Debug] ShowcaseDistance` | `0` | **仅调试用**：把模型推到镜头前方若干米，方便观察模型；正常游戏请保持 `0`，否则看起来会像第三人称 |
@@ -381,7 +384,7 @@ BepInEx\plugins\PlayerModelReplacer\Models\
 - 高光不够亮：加大 `HighlightGlow`（1.5–2）；觉得整张脸都发亮就减到 0.5 或直接 0。
 - 室内/洞穴里角色偏暗：模型已经通过 `SkyApplier` 读取基地/潜艇的室内环境光和所在水域的生物群系光照，
   和游戏原本的身体一致；如果还是觉得暗，可以稍微加大 `EmissionFill`（0.15–0.2），代价是高光会更亮。
-- 刘海/鬓角摆得太多或太少：拖 PDA 模型页里的“刘海摆动”，默认 `0.35`。
+- 刘海/鬓角摆得太多或太少：拖 PDA 模型页里的“刘海摆动”，默认 `0.15`。
 
 > 如果你之前装过旧版本，`HairStiffness` 的含义已经改成“弯曲刚度”、`HairFlow` 的单位也变了，
 > 建议删掉旧的 `com.miku.subnautica.playerreplacer.cfg` 让它按新默认值重新生成。
@@ -638,7 +641,7 @@ BepInEx\plugins\PlayerModelReplacer\Models\
   效果和早期“把整张 4K 贴图复制一份、按系数缩放后烘焙成辉光贴图”完全一样，但不再为每个材质
   多占一份显存、也不再多做一次全图 CPU 缩放和上传。
   另外 `EmissionFill` 给**所有**材质（含头发和皮肤）叠一层很弱的自发光，全身保留一点微光；
-  它之前一直没生效，所以默认值从 0.5 降到 0.12，避免通道打通后把颜色冲淡。
+  它之前一直没生效，所以默认值设为 0.1，避免通道打通后把颜色冲淡。
 - 关键的一行开关：MarmosetUBER **只有在材质启用 `MARMO_EMISSION` 关键字时才会采样
   `_Illum`**，而游戏潜水服材质默认没开。插件克隆材质后会显式 `EnableKeyword("MARMO_EMISSION")`，
   否则整条发光通道（补光和高光都算）会被静默忽略。启动日志里会打一行
@@ -749,5 +752,11 @@ bash tools/build_plugin.sh
 - 依赖 [BepInEx 5](https://github.com/BepInEx/BepInEx)（LGPL-2.1）与 Harmony；PMX 2.1 字段布局参考
   [OpenMMD 的格式说明](https://github.com/dskjal/OpenMMD/blob/main/docs/specification/pmx2.1-specification.md)。
 - MMS / MikuMikuSwim 与 Crypton Future Media 无关；初音未来等角色名称与形象归其权利人所有。
+- 特别感谢 **DankDC** 和 **Aquaヅ** 在 VRM 模型与材质支持上的帮助。
 
 [0.1.6 performance and source build notes](docs/performance.md)
+
+
+### 模型目录分类
+
+PDA 模型列表按 `Models` 实际目录分层显示，可进入子目录或返回上级。例如把模型放在 `Models/MMD/YYB/model.pmx` 或 `Models/VRM/芙宁娜/model.vrm`，保留其配套贴图目录，然后刷新列表。进入文件夹不会应用模型；点击模型文件可预览，再使用应用按钮。也支持直接放在 `Models` 根目录的 PMX/VRM 文件。

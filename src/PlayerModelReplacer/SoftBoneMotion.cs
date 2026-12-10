@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using UnityEngine;
@@ -35,53 +35,55 @@ namespace MikuPlayerReplacer
         private readonly Quaternion _rest;
         private readonly Vector3 _axis;
         private Vector3 _lastPosition,_lastVelocity,_angle,_velocity;
-        private Quaternion _lastRotation;
+        private Quaternion _lastRotation,_lastPose;
         private bool _ready;
         public SoftBoneMotion(Transform bone,SoftBoneSettings settings,Vector3 axis,int depth)
         {
             Bone=bone;Settings=new SoftBoneSettings {Kind=settings.Kind,Damping=settings.Damping,
                 Frequency=settings.Frequency,Limit=settings.Limit/(settings.Kind==1?(depth+1):((depth+1)*(depth+1)))};
             _rest=bone.localRotation;
-            _axis=axis.sqrMagnitude>1e-8f?(_rest*axis.normalized):(_rest*Vector3.forward);
+            _axis=MmsVector.SqrMagnitude(axis)>1e-8f?(MmsRotation.Mul(_rest,MmsVector.Normalize(axis))):(MmsRotation.Mul(_rest,Vector3.forward));
         }
         public void Step(float dt,bool enabled)
         {
             if(Bone==null || Bone.parent==null)return;
+            if(enabled&&dt<=0f&&_ready){Bone.localRotation=_lastPose;return;}
             Transform parent=Bone.parent;
             Vector3 position=Bone.position;Quaternion rotation=parent.rotation;
-            if(!enabled || !_ready || dt<=0f || dt>.1f || (position-_lastPosition).sqrMagnitude>.5625f
+            if(!enabled || !_ready || dt<=0f || dt>.1f || MmsVector.SqrMagnitude((MmsVector.Sub(position,_lastPosition)))>.5625f
                 || Quaternion.Angle(rotation,_lastRotation)>100f)
             {
                 _angle=_velocity=_lastVelocity=Vector3.zero;_ready=true;
-                _lastPosition=position;_lastRotation=rotation;Bone.localRotation=_rest;return;
+                _lastPosition=position;_lastRotation=rotation;Bone.localRotation=_rest;_lastPose=_rest;return;
             }
-            Vector3 speed=(position-_lastPosition)/dt;
-            Vector3 acceleration=Vector3.ClampMagnitude((speed-_lastVelocity)/dt,50f);
-            Quaternion turn=Quaternion.Inverse(_lastRotation)*rotation;
+            Vector3 speed=MmsVector.Div((MmsVector.Sub(position,_lastPosition)),dt);
+            Vector3 acceleration=MmsVector.ClampMagnitude(MmsVector.Div((MmsVector.Sub(speed,_lastVelocity)),dt),50f);
+            Quaternion turn=MmsRotation.Mul(MmsRotation.Inverse(_lastRotation),rotation);
             if(turn.w<0f)turn=new Quaternion(-turn.x,-turn.y,-turn.z,-turn.w);
             float degrees;Vector3 turnAxis;turn.ToAngleAxis(out degrees,out turnAxis);
-            Vector3 turnSpeed=degrees<.001f?Vector3.zero:Vector3.ClampMagnitude(turnAxis*(degrees/dt),720f);
+            Vector3 turnSpeed=degrees<.001f?Vector3.zero:MmsVector.ClampMagnitude(MmsVector.Mul(turnAxis,(degrees/dt)),720f);
             // Parent-local acceleration avoids feeding continuous forward speed
             // into the spring. Constant swimming therefore settles to rest.
-            Vector3 drive=-Vector3.Cross(_axis,parent.InverseTransformDirection(acceleration))
-                *(Settings.Kind==1?65f:90f)-turnSpeed*(Settings.Kind==1?2f:3f);
+            Vector3 drive=MmsVector.Sub(MmsVector.Mul(-MmsVector.Cross(_axis,parent.InverseTransformDirection(acceleration))
+,(Settings.Kind==1?65f:90f)),MmsVector.Mul(turnSpeed,(Settings.Kind==1?2f:3f)));
             int steps=Mathf.Max(1,Mathf.CeilToInt(dt*120f));float h=dt/steps,w=Settings.Frequency;
             for(int i=0;i<steps;i++)
             {
-                _velocity+=(drive-_angle*(w*w)-_velocity*(2f*Settings.Damping*w))*h;
-                _angle+=_velocity*h;
-                if(_angle.sqrMagnitude>Settings.Limit*Settings.Limit)
+                _velocity+=MmsVector.Mul((MmsVector.Sub(MmsVector.Sub(drive,MmsVector.Mul(_angle,(w*w))),MmsVector.Mul(_velocity,(2f*Settings.Damping*w)))),h);
+                _angle+=MmsVector.Mul(_velocity,h);
+                if(MmsVector.SqrMagnitude(_angle)>Settings.Limit*Settings.Limit)
                 {
-                    _angle=Vector3.ClampMagnitude(_angle,Settings.Limit);
+                    _angle=MmsVector.ClampMagnitude(_angle,Settings.Limit);
                     // Remove outward velocity with the pose correction, so a
                     // limit never stores an impulse for the following frame.
-                    if(_angle.sqrMagnitude>1e-10f)
-                    {Vector3 outward=_angle.normalized;float v=Vector3.Dot(_velocity,outward);if(v>0f)_velocity-=outward*v;}
+                    if(MmsVector.SqrMagnitude(_angle)>1e-10f)
+                    {Vector3 outward=MmsVector.Normalize(_angle);float v=MmsVector.Dot(_velocity,outward);if(v>0f)_velocity-=MmsVector.Mul(outward,v);}
                     else _velocity=Vector3.zero;
                 }
             }
-            float angle=_angle.magnitude;
-            Bone.localRotation=(angle>1e-5f?Quaternion.AngleAxis(angle,_angle/angle):Quaternion.identity)*_rest;
+            float angle=MmsVector.Magnitude(_angle);
+            Bone.localRotation=MmsRotation.Mul((angle>1e-5f?Quaternion.AngleAxis(angle,MmsVector.Div(_angle,angle)):Quaternion.identity),_rest);
+            _lastPose=Bone.localRotation;
             _lastPosition=position;_lastRotation=rotation;_lastVelocity=speed;
         }
     }

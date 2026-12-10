@@ -134,3 +134,7 @@ if 'Name "MMS_DEFERRED"' not in source:
 ''')
     source=source.replace('        // Forward Base\n',''.join(passes)+'\n        // Forward Base\n',1)
     shader.write_text(source,encoding='utf-8')
+
+# Preserve the independent model-fill channel after SDK preparation.
+import runpy
+runpy.run_path(str(Path(__file__).resolve().parent / "patch_model_fill_shaders.py"))

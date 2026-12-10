@@ -1,4 +1,6 @@
-# MMS — MikuMikuSwim
+﻿# MMS — MikuMikuSwim
+
+Current release: **0.1.6-hotfix**. [Changelog](docs/changelog-0.1.6-hotfix-en.md) · [Source build notes](docs/source-0.1.6-hotfix.md). Previous archives are preserved.
 
 A BepInEx 5 plugin for **Subnautica** that replaces the player character with a full MMD
 (PMX) model. It is not a camera-attached prop: the plugin reads the game player's skeleton
@@ -39,7 +41,7 @@ Version 0.1.3 model compatibility fixes are unchanged below.
    Subnautica\BepInEx\plugins\PlayerModelReplacer\Models\README.txt
    ```
 
-3. Put each model in its own folder under `Models\`, for example:
+3. The 0.1.6 archive creates `BepInEx/plugins/PlayerModelReplacer/Models/`. Add your own `.pmx` or `.vrm` files at the root or in nested folders. Keep PMX textures at their original relative paths. For example, put each model in its own folder under `Models\`, for example:
 
    ```
    Models\MyModel\

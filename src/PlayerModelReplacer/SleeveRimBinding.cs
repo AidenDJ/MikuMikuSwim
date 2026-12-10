@@ -53,13 +53,10 @@ namespace MikuPlayerReplacer
             float existing;weights.TryGetValue(target,out existing);weights[target]=existing+amount;
             var sorted=new List<KeyValuePair<int,float>>(weights);sorted.Sort((a,b)=>b.Value.CompareTo(a.Value));
             float sum=0;for(int i=0;i<Math.Min(4,sorted.Count);i++)sum+=sorted[i].Value;
-            var output=new BoneWeight();
+            var pickedBones=new int[4];var pickedWeights=new float[4];
             for(int i=0;i<Math.Min(4,sorted.Count);i++)
-            {int bone=sorted[i].Key;float value=sorted[i].Value/sum;
-                if(i==0){output.boneIndex0=bone;output.weight0=value;}
-                if(i==1){output.boneIndex1=bone;output.weight1=value;}
-                if(i==2){output.boneIndex2=bone;output.weight2=value;}
-                if(i==3){output.boneIndex3=bone;output.weight3=value;}}
+            {pickedBones[i]=sorted[i].Key;pickedWeights[i]=sorted[i].Value/sum;}
+            var output=MmsBoneWeight.Create(pickedBones[0],pickedBones[1],pickedBones[2],pickedBones[3],pickedWeights[0],pickedWeights[1],pickedWeights[2],pickedWeights[3]);
             return output;
         }
     }

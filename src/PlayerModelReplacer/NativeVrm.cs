@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -28,6 +28,12 @@ namespace MikuPlayerReplacer
         public readonly Dictionary<int,FirstPersonFlag> ViewFlags=new Dictionary<int,FirstPersonFlag>();
         public int HeadIndex;
         public int NeckIndex=-1;
+        // Humanoid eye nodes, resolved on the cloned player hierarchy. The
+        // first-person pivot must use the actual eye point; the source eye
+        // position is stored in the importer's parent space, which can carry a
+        // 180 degree yaw that the cloned root does not share.
+        public int LeftEyeIndex=-1;
+        public int RightEyeIndex=-1;
         public readonly HashSet<Mesh> Meshes=new HashSet<Mesh>();
         public void Dispose()
         {
@@ -113,16 +119,19 @@ namespace MikuPlayerReplacer
             MaterialSources[material]=source;material.SetOverrideTag("MMS_NativeVRM","1");
         }
         public static void ApplyGlow(Material material,bool selected,float strength)
+        {ApplyGlowWithEmission(material,selected,strength,1f);}
+        public static void ApplyGlowWithEmission(Material material,bool selected,float strength,float authoredScale)
         {
             Material source;if(!MaterialSources.TryGetValue(material,out source)||source==null)return;
             material.CopyPropertiesFromMaterial(source);material.SetOverrideTag("MMS_NativeVRM","1");
-            if(!selected||!material.HasProperty("_EmissionColor"))return;
+            if(!material.HasProperty("_EmissionColor"))return;
             Texture emission=source.HasProperty("_EmissionMap")?source.GetTexture("_EmissionMap"):null;
-            Color color=source.GetColor("_EmissionColor");
-            if(emission==null){emission=source.mainTexture;color=Color.white*Mathf.Max(0,strength);}
-            else color*=1f+Mathf.Max(0,strength);
+            Color original=source.GetColor("_EmissionColor"),color=original*Mathf.Max(0,authoredScale);
+            if(material.HasProperty("_MMSMaterialGlow"))material.SetFloat("_MMSMaterialGlow",selected?Mathf.Max(0,strength):0f);
+            else if(selected){emission=source.mainTexture;color=(source.HasProperty("_Color")?source.color:Color.white)*Mathf.Max(0,strength);}
             if(material.HasProperty("_EmissionMap"))material.SetTexture("_EmissionMap",emission);
-            material.SetColor("_EmissionColor",color);material.EnableKeyword("_EMISSION");
+            material.SetColor("_EmissionColor",color);
+            if(color.maxColorComponent>0)material.EnableKeyword("_EMISSION");else material.DisableKeyword("_EMISSION");
         }
         public static void Forget(NativeVrmAsset asset){Assets.Remove(asset);}
         public static void ReleaseAll(){foreach(var a in Assets.ToArray())a.Dispose();}
@@ -201,13 +210,16 @@ namespace MikuPlayerReplacer
                 if(Log!=null)Log("VRM native buffer: "+new FileInfo(path).Length/1048576+" -> "+new FileInfo(prepared).Length/1048576+" MB");
                 if(Log!=null)Log("VRM texture limits: color="+textureLimit+" normalMaximum="+normalLimit+" quality="+(PreserveOriginal4K?"authored4k":"adaptive"));
                 preparedMs=timing.ElapsedMilliseconds;
-                // Disk I/O can run on a worker. Parsing also creates Unity native
-                // buffers, so return to the Unity context before allocating them.
-                var bytes=incremental?await Task.Run(()=>File.ReadAllBytes(prepared)):File.ReadAllBytes(prepared);
-                guard();var parsed=new GlbLowLevelParser(path,bytes).Parse();
+                // The low-level parser uses managed JSON and persistent native
+                // buffers only. Keep disk I/O, JSON and buffer copying on a worker;
+                // importers still create all Unity scene objects on the main thread.
+                byte[] bytes=null;
+                guard();
+                var parsed=incremental?await Task.Run(()=>{bytes=File.ReadAllBytes(prepared);return new GlbLowLevelParser(path,bytes).Parse();}):new GlbLowLevelParser(path,bytes=File.ReadAllBytes(prepared)).Parse();
                 parsedMs=timing.ElapsedMilliseconds;
                 using(parsed)
                 {
+                    guard();
                     IAwaitCaller caller=incremental?(IAwaitCaller)(budget=new BudgetCaller(new RuntimeOnlyAwaitCaller())):new ImmediateCaller();
                     var vrm10=Vrm10Data.Parse(parsed);
                     if(vrm10!=null)
@@ -272,12 +284,21 @@ namespace MikuPlayerReplacer
         }
         internal static void ValidateOpaqueState(Material material)
         {
-            // Preserve authored transparent materials. Reassert native MToon's
-            // opaque state instead of inheriting any stale exported blend flags.
-            if(material.shader.name!="VRM/MToon"||!material.HasProperty("_BlendMode")||material.GetFloat("_BlendMode")!=0)return;
-            material.SetInt("_SrcBlend",(int)BlendMode.One);material.SetInt("_DstBlend",(int)BlendMode.Zero);
-            material.SetInt("_ZWrite",1);material.DisableKeyword("_ALPHABLEND_ON");material.DisableKeyword("_ALPHATEST_ON");material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
-            material.SetOverrideTag("RenderType","Opaque");material.renderQueue=(int)RenderQueue.Geometry;
+            if(material==null||material.shader==null)return;
+            bool modern=material.shader.name=="VRM10/MToon10";
+            bool legacy=material.shader.name=="VRM/MToon";
+            if(!modern&&!legacy)return;
+            string property=modern?"_AlphaMode":"_BlendMode";
+            if(!material.HasProperty(property))return;int mode=Mathf.RoundToInt(material.GetFloat(property));
+            if(mode!=0&&mode!=1)return; // Preserve genuine BLEND eyes and overlays.
+            string prefix=modern?"_M_":"_";
+            material.SetInt(prefix+"SrcBlend",(int)BlendMode.One);material.SetInt(prefix+"DstBlend",(int)BlendMode.Zero);material.SetInt(prefix+"ZWrite",1);
+            // MASK is a hard cutout. Alpha-to-coverage made atlas mip alpha
+            // look translucent in multisampled/forward portions of the game.
+            material.SetInt(prefix+"AlphaToMask",0);
+            material.DisableKeyword("_ALPHABLEND_ON");material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            if(mode==1)material.EnableKeyword("_ALPHATEST_ON");else material.DisableKeyword("_ALPHATEST_ON");
+            material.SetOverrideTag("RenderType",mode==1?"TransparentCutout":"Opaque");material.renderQueue=mode==1?(int)RenderQueue.AlphaTest:(int)RenderQueue.Geometry;
         }
         private sealed class DormantImporter10:Vrm10Importer
         {
@@ -346,8 +367,17 @@ namespace MikuPlayerReplacer
             }
             if(!roles.Values.Contains("head_rig")||!roles.Values.Contains("hips"))throw new InvalidDataException("Native humanoid bone mapping is incomplete");
             var used=new HashSet<string>();asset.BonePaths=new int[nodes.Length][];
+            var head=animator.GetBoneTransform(HumanBodyBones.Head);
             var leftEye=animator.GetBoneTransform(HumanBodyBones.LeftEye);var rightEye=animator.GetBoneTransform(HumanBodyBones.RightEye);
-            if(leftEye!=null && rightEye!=null){data.HasEyeAnchor=true;var center=(leftEye.position+rightEye.position)*.5f;data.EyePosition=instance.transform.parent!=null?instance.transform.parent.InverseTransformPoint(center):center;}
+            if(head!=null && leftEye!=null && rightEye!=null)
+            {
+                data.HasEyeAnchor=true;
+                // Keep the landmark in the head's own space. Saving it in the
+                // importer parent space flipped Z on VRM 0.x roots and made the
+                // first-person pivot six centimetres sit behind the head.
+                data.EyePosition=head.InverseTransformPoint((leftEye.position+rightEye.position)*.5f);
+                asset.LeftEyeIndex=indices[leftEye];asset.RightEyeIndex=indices[rightEye];
+            }
             asset.HeadIndex=indices[animator.GetBoneTransform(HumanBodyBones.Head)];
             var neck=animator.GetBoneTransform(HumanBodyBones.Neck);if(neck!=null)asset.NeckIndex=indices[neck];
             for(int i=0;i<nodes.Length;i++)
@@ -421,6 +451,7 @@ namespace MikuPlayerReplacer
         private readonly List<Action<float>> _physics=new List<Action<float>>();
         private readonly List<SoftBoneMotion> _softBones=new List<SoftBoneMotion>();
         private readonly List<Mesh> _ownedMeshes=new List<Mesh>();
+        private readonly List<Material> _ownedMaterials=new List<Material>();
         private readonly List<Mesh> _registeredMeshes=new List<Mesh>();
         private FastSpringBoneBuffer _spring10;
         private FastSpringBoneBufferCombiner _combiner10;
@@ -432,6 +463,10 @@ namespace MikuPlayerReplacer
         public void BindSpecular(Func<Texture> cube,Func<Vector4> decode)
         {if(_lighting!=null)_lighting.BindSpecular(cube,decode);}
         private int _physicsFrame=-1;
+        // Kept for models whose neck opening is still in view after the
+        // neck-pivot look. Off while testing the pivot path so the two effects
+        // stay distinguishable.
+        private const bool NativeNeckCapEnabled=false;
         private bool _firstPerson;
         private bool _viewLogged;
         public Renderer FirstRenderer {get{return _visibility.Select(v=>v.Renderer).OfType<SkinnedMeshRenderer>().OrderByDescending(r=>r.bounds.size.sqrMagnitude).FirstOrDefault();}}
@@ -464,7 +499,7 @@ namespace MikuPlayerReplacer
             }
             if(head==null)head=asset.Resolve(root.transform,asset.HeadIndex);
             if(neck==null&&asset.NeckIndex>=0)neck=asset.Resolve(root.transform,asset.NeckIndex);
-            binding.BuildNativeViews(root,head,layer);
+            binding.BuildNativeViews(root,head,neck,layer);
             var vrm10=root.GetComponent<Vrm10Instance>();
             if(vrm10!=null){vrm10.UpdateType=Vrm10Instance.UpdateTypes.None;vrm10.enabled=false;}
             var source10=asset.Instance.GetComponent<Vrm10Instance>();
@@ -571,7 +606,7 @@ namespace MikuPlayerReplacer
             while(components.Length<=ordinal){node.gameObject.AddComponent(type);components=node.GetComponents(type);}
             return components[ordinal];
         }
-        private void BuildNativeViews(GameObject root,Transform maskRoot,int layer)
+        private void BuildNativeViews(GameObject root,Transform maskRoot,Transform neck,int layer)
         {
             var mapped=new Dictionary<Transform,int>();for(int i=0;i<Asset.BonePaths.Length;i++)mapped[Asset.Resolve(root.transform,i)]=i;
             foreach(var item in _visibility.ToArray())
@@ -589,12 +624,109 @@ namespace MikuPlayerReplacer
                 if(mesh.triangles.Length==0){if(Application.isPlaying)Destroy(mesh);else DestroyImmediate(mesh);continue;}
                 var go=new GameObject("_headless_"+skin.name);go.layer=layer;go.transform.SetParent(skin.transform,false);
                 var visible=go.AddComponent<SkinnedMeshRenderer>();visible.sharedMesh=mesh;visible.sharedMaterials=skin.sharedMaterials;
-                visible.bones=skin.bones;visible.rootBone=skin.rootBone;visible.localBounds=skin.localBounds;visible.updateWhenOffscreen=true;
+                visible.bones=skin.bones;visible.rootBone=skin.rootBone;visible.localBounds=skin.localBounds;visible.updateWhenOffscreen=false;
                 _ownedMeshes.Add(mesh);_visibility.Add(new Visibility{Renderer=visible,First=true,Third=false});
+                // The head/neck eraser cuts a hole in the neck. Seal it with the
+                // same boundary-cap algorithm the PMX path uses, so looking down
+                // sees skin instead of the body interior. The cap follows the
+                // remaining neck ring and is first-person only.
+                if(NativeNeckCapEnabled)
+                {
+                    try{BuildNeckCap(skin,mesh,erase.Length,maskRoot,neck,layer);}
+                    catch(Exception error){Debug.LogWarning("MMS native neck cap failed on "+skin.name+": "+error);}
+                }
             }
             if(!_visibility.Any(v=>!v.First))throw new InvalidDataException("Native first-person view has no head mask; refusing to expose the unmasked model");
         }
+        private void BuildNeckCap(SkinnedMeshRenderer skin,Mesh erased,int eraseBones,Transform head,Transform neck,int layer)
+        {
+            if(skin==null||erased==null||head==null||neck==null||skin.sharedMesh==null)return;
+            int triangles=0;for(int s=0;s<erased.subMeshCount;s++)triangles+=erased.GetTriangles(s).Length/3;
+            if(triangles<64)return;
+            var body=new MeshData{Name="NativeNeckCapBody",Vertices=erased.vertices,Uvs=erased.uv,
+                Weights=erased.boneWeights,Indices=new int[erased.subMeshCount][],SubMeshMaterials=new int[erased.subMeshCount]};
+            if(body.Weights==null||body.Weights.Length!=body.Vertices.Length)return;
+            if(body.Uvs==null||body.Uvs.Length!=body.Vertices.Length)return;
+            for(int s=0;s<erased.subMeshCount;s++)
+            {
+                body.Indices[s]=erased.GetTriangles(s);
+                body.SubMeshMaterials[s]=s;
+            }
+            // Every source vertex is a valid seam key; Build only uses positions
+            // to decide which erased vertices share the head/neck boundary.
+            var headKeys=new MeshData{Vertices=skin.sharedMesh.vertices};
+            Vector3 neckLocal=skin.transform.InverseTransformPoint(neck.position);
+            Vector3 headLocal=skin.transform.InverseTransformPoint(head.position);
+            MeshData cap=NeckCapGeometry.Build(body,headKeys,neckLocal,headLocal);
+            if(cap==null)
+            {
+                if(triangles>=1000)Debug.Log("MMS native neck cap: no closed neck seam on "+skin.name+" tris="+triangles+" eraseBones="+eraseBones+" neck="+neckLocal.ToString("F3")+" head="+headLocal.ToString("F3"));
+                return;
+            }
+            Mesh capMesh=new Mesh();
+            capMesh.name="NativeNeckCap_"+skin.name;
+            capMesh.vertices=cap.Vertices;
+            capMesh.uv=cap.Uvs;
+            capMesh.boneWeights=cap.Weights;
+            capMesh.bindposes=skin.sharedMesh.bindposes;
+            capMesh.subMeshCount=cap.Indices.Length;
+            var capMaterials=new Material[cap.Indices.Length];
+            Material[] sourceMaterials=skin.sharedMaterials;
+            for(int i=0;i<cap.Indices.Length;i++)
+            {
+                capMesh.SetTriangles(cap.Indices[i],i);
+                int slot=cap.SubMeshMaterials[i];
+                Material source=slot>=0&&slot<sourceMaterials.Length?sourceMaterials[slot]:null;
+                Material material=BuildNeckCapMaterial(source);
+                _ownedMaterials.Add(material);
+                capMaterials[i]=material;
+            }
+            capMesh.RecalculateNormals();
+            capMesh.RecalculateBounds();
+            var go=new GameObject("NativeNeckCap_"+skin.name);
+            go.layer=layer;
+            go.transform.SetParent(skin.transform,false);
+            var renderer=go.AddComponent<SkinnedMeshRenderer>();
+            renderer.sharedMesh=capMesh;renderer.sharedMaterials=capMaterials;
+            renderer.bones=skin.bones;renderer.rootBone=skin.rootBone;renderer.localBounds=skin.localBounds;
+            renderer.updateWhenOffscreen=true;renderer.shadowCastingMode=ShadowCastingMode.Off;
+            renderer.receiveShadows=false;renderer.enabled=false;
+            _ownedMeshes.Add(capMesh);
+            _visibility.Add(new Visibility{Renderer=renderer,First=true,Third=false});
+            Debug.Log("MMS native neck cap: "+skin.name+" -> "+cap.Vertices.Length+" seam vertices, "+cap.Indices.Length+" rings");
+        }
+        private static Material BuildNeckCapMaterial(Material source)
+        {
+            Shader shader=Shader.Find("Standard");
+            if(shader==null)shader=source!=null?source.shader:null;
+            if(shader==null)return null;
+            var material=new Material(shader);
+            material.name=(source!=null?source.name:"neck")+"_NeckCap";
+            Texture texture=source!=null?source.mainTexture:null;
+            if(texture==null&&source!=null&&source.HasProperty("_BaseMap"))texture=source.GetTexture("_BaseMap");
+            if(texture!=null)material.mainTexture=texture;
+            Color color=source!=null&&source.HasProperty("_Color")?source.color:
+                source!=null&&source.HasProperty("_BaseColor")?source.GetColor("_BaseColor"):Color.white;
+            color.a=1f;
+            material.color=color;
+            material.SetFloat("_Glossiness",0f);
+            material.SetFloat("_SpecularHighlights",0f);
+            material.SetInt("_SrcBlend",(int)BlendMode.One);
+            material.SetInt("_DstBlend",(int)BlendMode.Zero);
+            material.SetInt("_ZWrite",1);
+            material.SetInt("_Cull",(int)CullMode.Off);
+            material.DisableKeyword("_ALPHATEST_ON");
+            material.DisableKeyword("_ALPHABLEND_ON");
+            material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            material.renderQueue=(int)RenderQueue.Geometry;
+            return material;
+        }
         public void SetFirstPerson(bool first)
+        {
+            if(_viewLogged && _firstPerson==first)return;
+            ApplyVisibility(first);
+        }
+        private void ApplyVisibility(bool first)
         {
             bool changed=!_viewLogged||_firstPerson!=first;
             _firstPerson=first;
@@ -611,11 +743,12 @@ namespace MikuPlayerReplacer
                 NativeVrmLoader.Log("Native view: firstPerson="+first+" visible="+_visibility.Count(v=>first?v.First:v.Third)+" hidden="+_visibility.Count(v=>first?!v.First:!v.Third));
             _viewLogged=true;
         }
-        public void RestoreVisibility(){SetFirstPerson(_firstPerson);}
+        public void RestoreVisibility(){ApplyVisibility(_firstPerson);}
         public void Simulate(float deltaTime)
         {
             if(_physicsFrame==Time.frameCount)return;_physicsFrame=Time.frameCount;
             if(_lighting!=null)_lighting.Apply();
+            if(deltaTime<=0f)return;
             foreach(var update in _physics)update(Mathf.Clamp(deltaTime,0f,.05f));
             if(_constraints10!=null)foreach(var constraint in _constraints10)constraint.Process();
             if(_scheduler10!=null)_scheduler10.Schedule(Mathf.Clamp(deltaTime,0f,.05f)).Complete();
@@ -633,6 +766,11 @@ namespace MikuPlayerReplacer
             {
                 if(Application.isPlaying)UnityEngine.Object.Destroy(mesh);
                 else UnityEngine.Object.DestroyImmediate(mesh);
+            }
+            foreach(var material in _ownedMaterials)if(material!=null)
+            {
+                if(Application.isPlaying)UnityEngine.Object.Destroy(material);
+                else UnityEngine.Object.DestroyImmediate(material);
             }
         }
     }
